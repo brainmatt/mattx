@@ -36,6 +36,8 @@
 #include <signal.h>
 #include <sched.h>      // For unshare()
 #include <sys/syscall.h>
+#include <sys/socket.h>   // 0041d: SO_RCVTIMEO on the netlink socket
+#include <sys/time.h>
 
 // Safe fallback just in case the glibc headers are weird
 #ifndef SYS_clone
@@ -54,9 +56,9 @@
 // Match the kernel's new MAX_FDS ---
 #define MAX_FDS 256
 #define MAX_GANG_THREADS 16
-// MUST match mattx.h (0041a: 4096, the AVX-512 XSAVE area does not fit in 1024 bytes). The blueprint is
-// fetched in chunks (0033), so the 16-bit netlink attribute length no longer limits this.
-#define MATTX_FPU_STATE_MAX 4096
+// MUST match mattx.h. Legacy buffer: the FPU images travel behind the blueprint since 0041c and are never sent to
+// the stub; the field only keeps the layout of struct mattx_thread_info identical to the kernel's.
+#define MATTX_FPU_STATE_MAX 1024
 
 enum { MATTX_ATTR_UNSPEC, MATTX_ATTR_NODE_ID, MATTX_ATTR_IPV4_ADDR, MATTX_ATTR_STUB_PID, MATTX_ATTR_BLUEPRINT, MATTX_ATTR_MY_NODE_ID, MATTX_ATTR_LOCAL_IP,
        MATTX_ATTR_CONFIG_FILE_IO, MATTX_ATTR_CONFIG_NET_IO, MATTX_ATTR_MATTXFS_ENABLED, MATTX_ATTR_DFSA_DIR, MATTX_ATTR_ACCEPT_GUESTS,
@@ -392,7 +394,22 @@ int main() {
     // there to carve.
     nl_socket_set_buffer_size(sock, 1024 * 1024, 0);
     nl_socket_set_msg_buf_size(sock, 1024 * 1024);
+
+    // 0041d: every request is answered by a data message AND an ACK (nl_send_auto asks for one). libnl checks the
+    // sequence number of every message it reads: the ACK of the FIRST request is still in the queue when the second
+    // chunk is requested, the check fails with -16 (NLE_SEQ_MISMATCH) -- and libnl throws away the message it read,
+    // which was the chunk we were waiting for. The stub then blocked in recv() forever: every blueprint of more than
+    // one chunk (over 60000 bytes) hung the migration. The offsets in the replies already make the order safe
+    // (blueprint_cb only takes the chunk that continues where the last one ended), so the check is switched off.
+    nl_socket_disable_seq_check(sock);
     genl_connect(sock);
+
+    // 0041d: and never block for ever: a lost reply is a failed attempt, not a stuck stub
+    {
+        struct timeval tmo = { .tv_sec = 3, .tv_usec = 0 };
+        if (setsockopt(nl_socket_get_fd(sock), SOL_SOCKET, SO_RCVTIMEO, &tmo, sizeof(tmo)) < 0)
+            perror("MattX-Stub: SO_RCVTIMEO on the netlink socket");
+    }
     family_id = genl_ctrl_resolve(sock, "MATTX");
     
     if (family_id < 0) {
@@ -413,7 +430,7 @@ int main() {
 
     printf("MattX-Stub: Waiting for kernel reply...\n");
     
-    int retries = 10;
+    int retries = 12;   // 0041d: a try can be a stale ACK or a 3 s timeout, not only a failure
     while (!received_req && retries > 0) {
         int err = nl_recvmsgs_default(sock);
         if (err < 0) {
@@ -428,23 +445,28 @@ int main() {
     }
 
     // 0033: fetch the rest of the blueprint, one chunk per request
+    // 0041d: a chunk that does not arrive is asked for again (twice), a stale ACK or an error in between is just
+    // another try, and in the end the stub says FATAL and goes instead of hanging.
     while (bp_got < bp_total) {
         uint32_t before = bp_got;
-        int tries = 10;
 
-        msg = nlmsg_alloc();
-        genlmsg_put(msg, NL_AUTO_PORT, NL_AUTO_SEQ, family_id, 0, 0, MATTX_CMD_GET_BLUEPRINT, 1);
-        nla_put_u32(msg, MATTX_ATTR_BP_OFFSET, bp_got);
-        if (nl_send_auto(sock, msg) < 0) {
-            fprintf(stderr, "MattX-Stub: FATAL - Failed to request blueprint chunk at offset %u.\n", bp_got);
-            return -1;
-        }
-        nlmsg_free(msg);
+        for (int attempt = 0; attempt < 3 && bp_got == before; attempt++) {
+            int tries = 12;
 
-        while (bp_got == before && tries > 0) {
-            int err = nl_recvmsgs_default(sock);
-            if (err < 0) fprintf(stderr, "MattX-Stub: Error receiving blueprint chunk: %d\n", err);
-            tries--;
+            msg = nlmsg_alloc();
+            genlmsg_put(msg, NL_AUTO_PORT, NL_AUTO_SEQ, family_id, 0, 0, MATTX_CMD_GET_BLUEPRINT, 1);
+            nla_put_u32(msg, MATTX_ATTR_BP_OFFSET, bp_got);
+            if (nl_send_auto(sock, msg) < 0) {
+                fprintf(stderr, "MattX-Stub: FATAL - Failed to request blueprint chunk at offset %u.\n", bp_got);
+                return -1;
+            }
+            nlmsg_free(msg);
+
+            while (bp_got == before && tries > 0) {
+                int err = nl_recvmsgs_default(sock);
+                if (err < 0) fprintf(stderr, "MattX-Stub: Error receiving blueprint chunk: %d (attempt %d)\n", err, attempt + 1);
+                tries--;
+            }
         }
         if (bp_got == before) {
             fprintf(stderr, "MattX-Stub: FATAL - Blueprint chunk at offset %u never arrived (have %u of %u)!\n", before, bp_got, bp_total);
@@ -452,6 +474,21 @@ int main() {
         }
     }
     printf("MattX-Stub: Blueprint complete: %u bytes\n", bp_total);
+
+    // 0041d: the kernel announced exactly the bytes of the header, vmas[], file table and fd table: if the counts in
+    // the header do not add up to the length, this stub and the module do not share one layout of the blueprint
+    // (a stale mattx-stub after the struct changed): say so loudly instead of carving garbage.
+    {
+        size_t need = sizeof(*received_req)
+                      + (size_t)received_req->vma_count * sizeof(struct mattx_vma_info)
+                      + (size_t)received_req->file_count * sizeof(struct mattx_vma_file)
+                      + (size_t)received_req->fdfile_count * sizeof(struct mattx_fd_file);
+        if (bp_total < sizeof(*received_req) || need != bp_total) {
+            fprintf(stderr, "MattX-Stub: FATAL - the blueprint has %u bytes, its header says %zu (VMAs %u, files %u, fd files %u): mattx-stub and the mattx module do not match, reinstall both (make install)\n",
+                    bp_total, need, received_req->vma_count, received_req->file_count, received_req->fdfile_count);
+            return -1;
+        }
+    }
 
     printf("MattX-Stub: Blueprint received. Original PID: %u, Name: '%s', UID: %u, GID: %u, VMAs: %u, FDs: %u\n", 
            received_req->orig_pid, received_req->comm, received_req->uid, received_req->gid, received_req->vma_count, received_req->fd_count);

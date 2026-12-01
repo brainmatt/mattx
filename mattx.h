@@ -121,15 +121,13 @@
 #define MAX_FDS 256
 #define MAX_DSM_PAGES 256 // 1MB max per segment for this prototype
 
-// Max size of a captured thread's raw FPU/SSE/AVX register image (XSAVE/FXSAVE area).
-// 0041a: this used to be 1024 bytes, which is only enough up to AVX2. On an AVX-512 machine the XSAVE area
-// of a task is ~2440-2696 bytes (opmask, ZMM_Hi256 and Hi16_ZMM = zmm16-31 come behind byte 1024), so every
-// migration cut the image off while its XSTATE_BV header still claimed those components: the thread came
-// back with STALE zmm16-31 (glibc's EVEX string routines live in them) and died on its first strlen/memcpy.
-// 4096 covers AVX-512 + PKRU with headroom. The blueprint reaches mattx-stub in 60000 byte chunks since 0033
-// (see MATTX_BP_CHUNK), so the old 16-bit netlink attribute limit does not apply any more. MUST match
-// MATTX_FPU_STATE_MAX in bin/mattx_stub.c (hand-mirrored layout). Both nodes must run the same version.
-#define MATTX_FPU_STATE_MAX 4096
+// LEGACY inline FPU buffer of struct mattx_thread_info. Since 0041c the register image of a thread does NOT travel
+// in here any more (it is far bigger than 1024 bytes on an AVX-512 machine, see struct mattx_fpu_ext_hdr below), the
+// field stays only because mattx-stub mirrors the layout of this struct byte for byte. It is 1024 on purpose: a
+// bigger buffer makes every blueprint bigger (16 threads * 3 KB), and a blueprint over 60000 bytes needs a second
+// netlink chunk to mattx-stub, which is what made every migration hang with the 4096 byte buffer of 0041a.
+// MUST match MATTX_FPU_STATE_MAX in bin/mattx_stub.c.
+#define MATTX_FPU_STATE_MAX 1024
 
 #define MATTX_MAGIC 0x4D415454 
 #define MATTX_MAX_PAYLOAD (10 * 1024 * 1024) 
@@ -406,8 +404,8 @@ struct mattx_thread_info {
     // SSE2-vectorized by default on this ABI), so without capturing and
     // restoring this too, the resumed thread runs with the freshly-spawned
     // stub's own leftover FPU garbage instead of the real captured state.
-    uint32_t fpu_size; // actual bytes valid in fpu_state below
-    u8 fpu_state[MATTX_FPU_STATE_MAX]; // raw XSAVE/FXSAVE register image
+    uint32_t fpu_size; // 0041c: always 0 -- the image travels in the FPU extension behind the blueprint (struct mattx_fpu_ext_hdr)
+    u8 fpu_state[MATTX_FPU_STATE_MAX]; // legacy, unused since 0041c (the stub mirrors this layout)
 } __attribute__((packed)); // FORCE EXACT LAYOUT
 
 struct mattx_migration_req {
@@ -446,6 +444,42 @@ struct mattx_migration_req {
     u32 fdfile_count;       // issue #74 (P3, 0035): mattx_fd_file entries behind the mattx_vma_file table
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
+
+/*
+ * 0041c: THE FPU EXTENSION of a blueprint.
+ *
+ * The complete XSAVE image of every thread (2440..2696 bytes with AVX-512, ~11 KB with AMX) does not fit the fixed
+ * thread table of the blueprint, and it must not grow it: mattx-stub fetches the blueprint over netlink in chunks and
+ * the stub never needs the FPU state (the kernel restores it at the hijack). So the images travel BEHIND the
+ * blueprint, in the same wormhole message:
+ *
+ *   [ struct mattx_migration_req | vmas[] | mattx_vma_file[] | mattx_fd_file[] | FPU extension ]
+ *
+ * The stub is only sent the part in front of the extension (the length is computed from the three counts), the
+ * receiving kernel keeps the whole message in pending_migration (pending_migration_len bytes). The extension is
+ * struct mattx_fpu_ext_hdr, followed by 'count' entries of struct mattx_fpu_ext_ent + 'size' bytes of XSAVE image,
+ * found by the TID the thread had on the source node (threads[i].tid).
+ */
+#define MATTX_FPU_EXT_MAGIC 0x3055504dU     // "MPU0"
+#define MATTX_FPU_IMAGE_MAX 16384           // one thread's image: AVX-512 + AMX tiles still fit
+struct mattx_fpu_ext_hdr {
+    u32 magic;
+    u32 count;
+} __attribute__((packed));
+struct mattx_fpu_ext_ent {
+    u32 tid;
+    u32 size;
+} __attribute__((packed));
+#define MATTX_FPU_EXT_MAX (sizeof(struct mattx_fpu_ext_hdr) + MAX_GANG_THREADS * (sizeof(struct mattx_fpu_ext_ent) + MATTX_FPU_IMAGE_MAX))
+
+// Builds the extension in a scratch area at the very end of the (zeroed) blueprint buffer, behind everything the
+// blueprint tables can ever fill, and moves it behind the fd table once the real length of the tables is known.
+struct mattx_fpu_pack {
+    u8 *base;       // scratch: MATTX_FPU_EXT_MAX bytes
+    u32 used;       // header + entries so far
+    u32 count;
+};
+
 
 
 struct mattx_page_header {
@@ -2211,6 +2245,7 @@ void mattx_register_handler(u32 type, mattx_msg_handler_fn handler);
 extern struct mattx_load_info cluster_load_table[MAX_NODES];
 extern struct mattx_link *cluster_map[MAX_NODES];
 extern struct mattx_migration_req *pending_migration;
+extern size_t pending_migration_len;   // 0041c: bytes of the whole message behind pending_migration (blueprint tables + FPU extension)
 extern struct genl_family mattx_genl_family;
 extern int pending_source_node;
 extern struct task_struct *hijacked_stub_task;
@@ -2488,8 +2523,10 @@ void mattx_comm_disconnect(int node_id);
 void mattx_vfs_node_gone(int node_id);     // closes the MattXFS files a dead node had open here (mattx_fileio.c)
 int mattx_listener_loop(void *data);
 int mattx_balancer_loop(void *data);
-void mattx_fpu_capture(struct task_struct *t, struct mattx_thread_info *ti, const char *tag); // 0041a: whole XSAVE image into the blueprint, or none
-bool mattx_fpu_restore(struct task_struct *t, const struct mattx_thread_info *ti, const char *tag); // 0041a: validated restore into the fpstate of t
+void mattx_fpu_pack_init(struct mattx_fpu_pack *p, void *scratch);                                  // 0041c
+void mattx_fpu_pack_add(struct mattx_fpu_pack *p, struct task_struct *t, const char *tag);          // 0041c: whole XSAVE image of t, or loudly none
+size_t mattx_fpu_pack_place(struct mattx_fpu_pack *p, void *dst);                                   // 0041c: header + entries to dst, returns the bytes
+bool mattx_fpu_restore(struct task_struct *t, const struct mattx_migration_req *req, size_t req_len, int t_idx, const char *tag); // 0041a/c: validated restore into the fpstate of t
 void mattx_homecomer_register(pid_t tgid); // 0041b: a process that was recalled home: its death is recorded (Black Box)
 void mattx_watcher_kick(void); // The Funeral Bell: a guest is about to die, the Guest Watcher looks at once
 void mattx_capture_and_send_state(struct task_struct *task, int target_node);

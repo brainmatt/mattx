@@ -114,6 +114,7 @@ static void do_handle_migrate_req(struct mattx_link *link, struct mattx_header *
         
         // FIX: Use kvmalloc to prevent fragmentation failures!
         pending_migration = kvmalloc(hdr->length, GFP_KERNEL);
+        pending_migration_len = pending_migration ? hdr->length : 0;    // 0041c
         if (pending_migration) {
             size_t need;
 
@@ -406,7 +407,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                     // guaranteed frozen here (stopped, about to be
                     // SIGCONT'd below), so its FPU context is safely
                     // resident in memory, not live in hardware registers.
-                    mattx_fpu_restore(t, &pending_migration->threads[t_idx], "IMPORT");
+                    mattx_fpu_restore(t, pending_migration, pending_migration_len, t_idx, "IMPORT");
                 }
 
                 // Child Comm Fix! ---
@@ -727,6 +728,7 @@ static void do_handle_return_blueprint(struct mattx_link *link, struct mattx_hea
         if (pending_migration) kvfree(pending_migration);
         
         pending_migration = kvmalloc(hdr->length, GFP_KERNEL);
+        pending_migration_len = pending_migration ? hdr->length : 0;    // 0041c
         if (pending_migration) {
             size_t need;
 
@@ -1112,7 +1114,7 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
 
                     // Restore FPU/SSE/AVX state on return! See the matching
                     // capture side in mattx_migr.c for why this is needed.
-                    mattx_fpu_restore(t, &pending_migration->threads[t_idx], "RECALL");
+                    mattx_fpu_restore(t, pending_migration, pending_migration_len, t_idx, "RECALL");
                 }
 
                 // Child Comm Fix on Return! ---

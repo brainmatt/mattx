@@ -33,6 +33,7 @@ MODULE_DESCRIPTION("MattX SSI - Core Module");
 struct mattx_load_info cluster_load_table[MAX_NODES];
 struct mattx_link *cluster_map[MAX_NODES];
 struct mattx_migration_req *pending_migration = NULL;
+size_t pending_migration_len = 0;      // 0041c: length of the whole message behind pending_migration
 
 int pending_source_node = -1;
 struct task_struct *hijacked_stub_task = NULL;
