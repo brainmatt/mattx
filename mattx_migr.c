@@ -907,6 +907,96 @@ static bool mattx_task_capturable(struct task_struct *task)
            READ_ONCE(task->stack);
 }
 
+/*
+ * 0041a: the FPU/SSE/AVX register image of a thread in the blueprint.
+ *
+ * The image is the raw XSAVE area of the task (fpstate->regs). It is carried COMPLETE or not at all: a truncated
+ * image (the old 1024 byte buffer on an AVX-512 machine, fpstate->size 2440..2696) keeps an XSTATE_BV header that
+ * claims components whose data was cut off, and the thread comes back with stale zmm16-31 -- glibc's EVEX
+ * strlen()/memcpy() then work with garbage and the process dies without a single kernel message.
+ */
+void mattx_fpu_capture(struct task_struct *t, struct mattx_thread_info *ti, const char *tag)
+{
+    struct fpu *fpu = MATTX_TASK_FPU(t);
+    u32 fsize;
+    u64 xstate_bv = 0, xcomp_bv = 0;
+
+    ti->fpu_size = 0;
+    if (!fpu || !fpu->fpstate)
+        return;
+
+    fsize = fpu->fpstate->size;
+    if (fsize > sizeof(ti->fpu_state)) {
+        printk(KERN_ERR "MattX:[%s] FPU image of TID %d is %u bytes, a blueprint carries only %zu: the FPU/AVX state of this thread is NOT carried (raise MATTX_FPU_STATE_MAX in mattx.h and bin/mattx_stub.c)\n",
+               tag, t->pid, fsize, sizeof(ti->fpu_state));
+        return;
+    }
+
+    memcpy(ti->fpu_state, &fpu->fpstate->regs, fsize);
+    ti->fpu_size = fsize;
+
+    // The XSAVE header (legacy area 512 bytes, then XSTATE_BV and XCOMP_BV) tells which components the image holds
+    if (fsize >= 528) {
+        memcpy(&xstate_bv, ti->fpu_state + 512, sizeof(xstate_bv));
+        memcpy(&xcomp_bv, ti->fpu_state + 520, sizeof(xcomp_bv));
+    }
+    mattx_dbg("[%s] FPU capture TID %d: %u bytes (blueprint buffer %zu), XSTATE_BV 0x%llx, XCOMP_BV 0x%llx\n",
+              tag, t->pid, fsize, sizeof(ti->fpu_state), xstate_bv, xcomp_bv);
+}
+
+/*
+ * 0041a: put the captured FPU image into the (frozen) task t. Returns true if the register file of t was replaced.
+ *
+ * The image only goes in if it is a complete XSAVE area of THIS machine: same size, same format (compacted or
+ * standard) and no component that this kernel does not manage. Anything else would be a partial overwrite with a
+ * wrong header, and XRSTOR then either faults (the kernel kills the process with SIGSEGV on its way back to user
+ * space) or loads stale registers. In that case the thread keeps the state it has and the mismatch is reported.
+ */
+bool mattx_fpu_restore(struct task_struct *t, const struct mattx_thread_info *ti, const char *tag)
+{
+    struct fpu *fpu = MATTX_TASK_FPU(t);
+    struct fpstate *fps;
+    unsigned int old_last_cpu;
+
+    if (!fpu || !fpu->fpstate || ti->fpu_size == 0)
+        return false;
+    fps = fpu->fpstate;
+
+    if (ti->fpu_size > sizeof(ti->fpu_state) || ti->fpu_size != fps->size) {
+        printk_ratelimited(KERN_WARNING "MattX:[%s] WARNING: FPU image of TID %u is %u bytes, the local fpstate is %u bytes (CPU features differ, or the image was truncated): FPU state NOT restored\n",
+                           tag, ti->tid, ti->fpu_size, fps->size);
+        return false;
+    }
+
+    if (ti->fpu_size >= 528) {
+        u64 img_bv, img_comp, loc_comp;
+
+        memcpy(&img_bv, ti->fpu_state + 512, sizeof(img_bv));
+        memcpy(&img_comp, ti->fpu_state + 520, sizeof(img_comp));
+        memcpy(&loc_comp, (const u8 *)&fps->regs + 520, sizeof(loc_comp));
+
+        // bit 63 of XCOMP_BV: compacted (XSAVEC/XSAVES) or standard layout -- the two are not interchangeable
+        if (((img_comp ^ loc_comp) >> 63) & 1 || (img_bv & ~fps->xfeatures)) {
+            printk_ratelimited(KERN_WARNING "MattX:[%s] WARNING: FPU image of TID %u does not fit this CPU (image XSTATE_BV 0x%llx XCOMP_BV 0x%llx, local XCOMP_BV 0x%llx, local xfeatures 0x%llx): FPU state NOT restored\n",
+                               tag, ti->tid, img_bv, img_comp, loc_comp, (u64)fps->xfeatures);
+            return false;
+        }
+    }
+
+    memcpy(&fps->regs, ti->fpu_state, ti->fpu_size);
+
+    // The image above went into the task's fpstate in MEMORY only. If this CPU still holds the old register file of
+    // this task (fpu->last_cpu == this CPU and the task is still the owner of the FPU registers), the kernel skips
+    // the reload on the way back to user space and the thread runs with STALE xmm/ymm registers (mattx#63: an
+    // all-ones ymm stored into a pointer, strlen(-1)). Same as ptrace does after it has written a task's xstate:
+    // invalidate, so the registers ARE reloaded.
+    old_last_cpu = fpu->last_cpu;
+    fpu->last_cpu = -1;
+    mattx_dbg("[%s] FPU restore TID %d: %u bytes, last_cpu was %u, task_cpu is %u -> register reload forced\n",
+              tag, t->pid, ti->fpu_size, old_last_cpu, task_cpu(t));
+    return true;
+}
+
 static void mattx_do_capture_and_send_state(struct task_struct *task, int target_node) {
     struct mm_struct *mm;
     struct vm_area_struct *vma;
@@ -1065,15 +1155,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
             // by this point (either just above, or already via the Mother
             // freeze earlier in this function), so its FPU context is
             // safely resident in memory, not live in hardware registers.
-            req->threads[i].fpu_size = 0;
-            struct fpu *fpu = MATTX_TASK_FPU(threads[i]);
-            if (fpu && fpu->fpstate) {
-                u32 fsize = fpu->fpstate->size;
-                if (fsize > sizeof(req->threads[i].fpu_state))
-                    fsize = sizeof(req->threads[i].fpu_state);
-                memcpy(req->threads[i].fpu_state, &fpu->fpstate->regs, fsize);
-                req->threads[i].fpu_size = fsize;
-            }
+            mattx_fpu_capture(threads[i], &req->threads[i], "EXTRACT");
 
             if (threads[i] == task && access_process_vm(task, t_regs->ip, rip_buf, 8, FOLL_FORCE) == 8) {
                 mattx_dbg("[DEBUG] Mother Source RIP (0x%lx) contains: %8ph\n", (unsigned long)t_regs->ip, rip_buf);
@@ -1315,15 +1397,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
 
             // Capture FPU/SSE/AVX state on return! See the forward-path
             // capture above for why this is needed.
-            req->threads[i].fpu_size = 0;
-            struct fpu *fpu = MATTX_TASK_FPU(threads[i]);
-            if (fpu && fpu->fpstate) {
-                u32 fsize = fpu->fpstate->size;
-                if (fsize > sizeof(req->threads[i].fpu_state))
-                    fsize = sizeof(req->threads[i].fpu_state);
-                memcpy(req->threads[i].fpu_state, &fpu->fpstate->regs, fsize);
-                req->threads[i].fpu_size = fsize;
-            }
+            mattx_fpu_capture(threads[i], &req->threads[i], "RETURN");
         }
         put_task_struct(threads[i]);
     }

@@ -54,9 +54,9 @@
 // Match the kernel's new MAX_FDS ---
 #define MAX_FDS 256
 #define MAX_GANG_THREADS 16
-// MUST match mattx.h -- see the comment there for why this can't just be
-// bumped to PAGE_SIZE (netlink attribute length is a 16-bit field).
-#define MATTX_FPU_STATE_MAX 1024
+// MUST match mattx.h (0041a: 4096, the AVX-512 XSAVE area does not fit in 1024 bytes). The blueprint is
+// fetched in chunks (0033), so the 16-bit netlink attribute length no longer limits this.
+#define MATTX_FPU_STATE_MAX 4096
 
 enum { MATTX_ATTR_UNSPEC, MATTX_ATTR_NODE_ID, MATTX_ATTR_IPV4_ADDR, MATTX_ATTR_STUB_PID, MATTX_ATTR_BLUEPRINT, MATTX_ATTR_MY_NODE_ID, MATTX_ATTR_LOCAL_IP,
        MATTX_ATTR_CONFIG_FILE_IO, MATTX_ATTR_CONFIG_NET_IO, MATTX_ATTR_MATTXFS_ENABLED, MATTX_ATTR_DFSA_DIR, MATTX_ATTR_ACCEPT_GUESTS,

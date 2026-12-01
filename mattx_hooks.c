@@ -8574,11 +8574,60 @@ static int pre_handler_send_signal(struct kprobe *p, struct pt_regs *regs) {
  */
 static struct kprobe do_group_exit_kprobe;
 
+/*
+ * 0041b: THE BLACK BOX (VM1): the real fate of a process that was recalled home.
+ *
+ * The Funeral Recorder above only knows Surrogates (guest_registry on the remote node). Once a process is home again
+ * it runs natively, and when it dies there -- killed by a signal that the kernel raised itself (a failed FPU restore,
+ * a bad page) or by its own exit_group() -- not a single MattX line said so: the parent just saw it vanish
+ * ("[Master] Worker finished" in threadtest). A recalled process is entered here by mattx_homecomer_register()
+ * when it wakes up at home; do_group_exit() sees every way a thread group dies (exit_group() with (code & 0xff) << 8,
+ * get_signal() with the number of the fatal signal), so the first death of a homecomer is logged with its wait
+ * status and the user-space RIP/RSP it died at. The entry is dropped when it fires. A small ring is enough: it
+ * only has to survive until the process dies, and a recycled slot just forgets the oldest homecomer.
+ */
+#define MATTX_HOMECOMERS 64
+static pid_t mattx_homecomers[MATTX_HOMECOMERS];
+static atomic_t mattx_homecomer_next = ATOMIC_INIT(0);
+
+void mattx_homecomer_register(pid_t tgid) {
+    unsigned int slot = (unsigned int)atomic_inc_return(&mattx_homecomer_next) % MATTX_HOMECOMERS;
+    int i;
+
+    // a process that is recalled again is already in the ring: do not enter it twice
+    for (i = 0; i < MATTX_HOMECOMERS; i++)
+        if (READ_ONCE(mattx_homecomers[i]) == tgid)
+            return;
+    WRITE_ONCE(mattx_homecomers[slot], tgid);
+}
+
+static bool mattx_homecomer_take(pid_t tgid) {
+    int i;
+
+    for (i = 0; i < MATTX_HOMECOMERS; i++)
+        if (READ_ONCE(mattx_homecomers[i]) == tgid && cmpxchg(&mattx_homecomers[i], tgid, 0) == tgid)
+            return true;
+    return false;
+}
+
 static int pre_handler_do_group_exit(struct kprobe *p, struct pt_regs *regs) {
     struct signal_struct *sig = current->signal;
     int status = (int)regs->di;
     bool recorded = false;
     int i;
+
+    if (mattx_homecomer_take(current->tgid)) {
+        struct pt_regs *ur = task_pt_regs(current);
+        int bb_status = status;
+
+        if (READ_ONCE(sig->flags) & SIGNAL_GROUP_EXIT)
+            bb_status = READ_ONCE(sig->group_exit_code);
+        mattx_dbg("[BLACKBOX] Recalled process TGID %d (%s) dies: wait status 0x%x (%s %d), seen by TID %d, %d thread(s) alive, user RIP 0x%lx RSP 0x%lx\n",
+                  current->tgid, current->comm, bb_status,
+                  (bb_status & 0x7f) ? "killed by signal" : "exit code", (bb_status & 0x7f) ? (bb_status & 0x7f) : ((bb_status >> 8) & 0xff),
+                  current->pid, get_nr_threads(current),
+                  ur ? ur->ip : 0UL, ur ? ur->sp : 0UL);
+    }
 
     if (!READ_ONCE(guest_count))                   /* a node without guests: nothing to record */
         return 0;

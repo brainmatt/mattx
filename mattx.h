@@ -121,19 +121,15 @@
 #define MAX_FDS 256
 #define MAX_DSM_PAGES 256 // 1MB max per segment for this prototype
 
-// Max size of a captured thread's raw FPU/SSE/AVX register image
-// (XSAVE/FXSAVE area). Covers up through AVX2 (~832-960 bytes on typical
-// hardware) with headroom. NOTE: this whole struct gets shipped to
-// mattx-stub as a single Generic Netlink attribute, whose length field is
-// only 16 bits wide (65535-byte hard cap) -- MAX_GANG_THREADS (16) copies
-// of this buffer are embedded directly in mattx_migration_req, so keep
-// this modest. A full PAGE_SIZE (4096) buffer here blows straight through
-// that limit (16 * 4096 = 65536 alone) and silently corrupts the
-// blueprint on the wire (nla_len wraps, mattx-stub parses a garbage/zeroed
-// struct: "VMAs: 0, FDs: 0" and every page injection then fails). If this
-// ever needs to grow (e.g. AVX-512 support, ~2696 bytes), the attribute
-// would need to be split/chunked instead of raised further.
-#define MATTX_FPU_STATE_MAX 1024
+// Max size of a captured thread's raw FPU/SSE/AVX register image (XSAVE/FXSAVE area).
+// 0041a: this used to be 1024 bytes, which is only enough up to AVX2. On an AVX-512 machine the XSAVE area
+// of a task is ~2440-2696 bytes (opmask, ZMM_Hi256 and Hi16_ZMM = zmm16-31 come behind byte 1024), so every
+// migration cut the image off while its XSTATE_BV header still claimed those components: the thread came
+// back with STALE zmm16-31 (glibc's EVEX string routines live in them) and died on its first strlen/memcpy.
+// 4096 covers AVX-512 + PKRU with headroom. The blueprint reaches mattx-stub in 60000 byte chunks since 0033
+// (see MATTX_BP_CHUNK), so the old 16-bit netlink attribute limit does not apply any more. MUST match
+// MATTX_FPU_STATE_MAX in bin/mattx_stub.c (hand-mirrored layout). Both nodes must run the same version.
+#define MATTX_FPU_STATE_MAX 4096
 
 #define MATTX_MAGIC 0x4D415454 
 #define MATTX_MAX_PAYLOAD (10 * 1024 * 1024) 
@@ -2492,6 +2488,9 @@ void mattx_comm_disconnect(int node_id);
 void mattx_vfs_node_gone(int node_id);     // closes the MattXFS files a dead node had open here (mattx_fileio.c)
 int mattx_listener_loop(void *data);
 int mattx_balancer_loop(void *data);
+void mattx_fpu_capture(struct task_struct *t, struct mattx_thread_info *ti, const char *tag); // 0041a: whole XSAVE image into the blueprint, or none
+bool mattx_fpu_restore(struct task_struct *t, const struct mattx_thread_info *ti, const char *tag); // 0041a: validated restore into the fpstate of t
+void mattx_homecomer_register(pid_t tgid); // 0041b: a process that was recalled home: its death is recorded (Black Box)
 void mattx_watcher_kick(void); // The Funeral Bell: a guest is about to die, the Guest Watcher looks at once
 void mattx_capture_and_send_state(struct task_struct *task, int target_node);
 void mattx_capture_and_return_state(struct task_struct *task, u32 orig_pid, int target_node); 
