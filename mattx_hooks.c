@@ -6733,15 +6733,13 @@ static void mattx_read_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still
     // hands back the bytes if the home node had already read them; otherwise we return -EINTR.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
-        ret = mattx_ticket_errno(t->retval);    // 0036a: a cancelled read restarts, the application never sees EINTR
+        ret = t->retval;
         if (ret > 0) {
             if (!t->data || (size_t)ret > t->data_len)
                 ret = -EIO;
             else if (copy_to_user(tw->buf, t->data, ret))
                 ret = -EFAULT;
         }
-    } else {
-        ret = mattx_ticket_errno(-EINTR);
     }
     mattx_dbg("[RPC] Illusion Complete! read() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 

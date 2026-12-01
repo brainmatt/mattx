@@ -23,7 +23,6 @@
 
 #include "mattx.h"
 #include <linux/task_work.h>   // For task_work_add
-#include <linux/sched/jobctl.h> // JOBCTL_STOPPED (0036b)
 #include <linux/completion.h>  // For wait_for_completion
 #include <linux/kprobes.h>
 #include <linux/timekeeping.h>
@@ -591,35 +590,13 @@ static void mattx_drain_callback(struct callback_head *cb) {
     // Return normally! Do NOT sleep here, to avoid the SIGCONT ricochet.
 }
 
-/*
- * 0036b (issue #83): a thread that is stopped by the group stop of its own gang is ALREADY at the user-space boundary.
- * A task only stops in get_signal(), after the task_work of the exit path has run, so there is nothing left to drain.
- * JOBCTL_STOPPED is set by do_signal_stop() for the thread that really sleeps in the group stop (the
- * SIGNAL_STOP_STOPPED flag of the whole group is not enough: it is only set when the LAST thread has stopped).
- */
-static bool mattx_task_in_group_stop(struct task_struct *task)
-{
-    return (READ_ONCE(task->__state) & __TASK_STOPPED) && (READ_ONCE(task->jobctl) & JOBCTL_STOPPED);
-}
-
-static void __mattx_freeze_task(struct task_struct *task, bool gang_member) {
+void mattx_freeze_task_safely(struct task_struct *task) {
     struct mattx_drain_ctx ctx;
     int ret;
 
     while (is_rpc_pending(task->pid)) {
         printk_once(KERN_INFO "MattX:[DRAIN] Waiting for RPC Wormhole to close for PID %d...\n", task->pid);
         msleep(50);
-    }
-
-    // The SIGCONT RICOCHET: the Mother is frozen first and its SIGSTOP stops the WHOLE gang. Waking a thread that is
-    // stopped like that (the SIGCONT below, to let it run its drain callback) wakes the whole thread group, the frozen
-    // Mother included: it ran on to the exit of its own error path (a read of its stdin had just failed) and the
-    // recall died with "exited while it was being captured". Such a thread is stable already: leave it alone.
-    // (A thread that stops between this check and the task_work_add() below still takes the SIGCONT path: that
-    // window is a few instructions wide.)
-    if (gang_member && mattx_task_in_group_stop(task)) {
-        mattx_dbg("[DRAIN] PID %d is already stopped by the group stop, stable at the user-space boundary (no SIGCONT)\n", task->pid);
-        return;
     }
 
     init_completion(&ctx.done);
@@ -667,16 +644,7 @@ static void __mattx_freeze_task(struct task_struct *task, bool gang_member) {
         }
     }
 }
-
-void mattx_freeze_task_safely(struct task_struct *task) {
-    __mattx_freeze_task(task, false);
-}
 EXPORT_SYMBOL(mattx_freeze_task_safely);
-
-// A further thread of a gang whose Mother is frozen already (forward capture and recall): no SIGCONT ricochet, see above
-static void mattx_freeze_gang_member(struct task_struct *task) {
-    __mattx_freeze_task(task, true);
-}
 
 
 /*
@@ -1187,7 +1155,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
         rcu_read_unlock();
 
         for (int i = frozen_count; i < t_count; i++) {
-            if (threads[i] != task) mattx_freeze_gang_member(threads[i]); // Mother is already frozen
+            if (threads[i] != task) mattx_freeze_task_safely(threads[i]); // Mother is already frozen
         }
         frozen_count = t_count;
 
@@ -1441,7 +1409,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
         rcu_read_unlock();
 
         for (int i = frozen_count; i < t_count; i++) {
-            if (threads[i] != task) mattx_freeze_gang_member(threads[i]); // Mother is already frozen
+            if (threads[i] != task) mattx_freeze_task_safely(threads[i]); // Mother is already frozen
         }
         frozen_count = t_count;
 
@@ -1566,15 +1534,6 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
             mattx_dbg("[MIGRATE] RETURN Blueprint built! VMA Count: %d, Total Payload Size: %zu bytes.\n",
                     vma_count, actual_payload_size);
             mattx_dbg("[MIGRATE] Sending RETURN blueprint to Node %d. Waiting for READY signal...\n", target_node);
-            // 0036c: from here on the death of the Surrogate is the normal end of the recall (see mattx.h)
-            spin_lock(&guest_lock);
-            for (int i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == task->pid) {
-                    guest_registry[i].recall_committed = true;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
             mig_out_inflight = true;
             send_ret = mattx_comm_send(cluster_map[target_node], MATTX_MSG_RETURN_BLUEPRINT, req, actual_payload_size);
             if (send_ret < 0) {
@@ -1597,7 +1556,6 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
                 for (int i = 0; i < guest_count; i++) {
                     if (guest_registry[i].local_pid == task->pid) {
                         guest_registry[i].is_migrating = false;
-                        guest_registry[i].recall_committed = false;
                         break;
                     }
                 }
@@ -1613,7 +1571,6 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
             for (int i = 0; i < guest_count; i++) {
                 if (guest_registry[i].local_pid == task->pid) {
                     guest_registry[i].is_migrating = false;
-                    guest_registry[i].recall_committed = false;
                     break;
                 }
             }

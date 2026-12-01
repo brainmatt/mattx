@@ -1332,10 +1332,10 @@ int mattx_wormhole_fsync(u32 orig_pid, int home_node, u32 remote_fd, loff_t star
     // Sleep until Node 1 replies. If we are interrupted (signal, freeze of a migration or recall)
     // the wait cancels the request and still hands back the real result if the flush finished meanwhile.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
-        ret = mattx_ticket_errno(-EINTR);       // 0036a: restarted, not shown to the application
+        ret = -EINTR;
         goto out;
     }
-    ret = (int)mattx_ticket_errno(t->retval);
+    ret = (int)t->retval;
 
 out:
     mattx_dbg("[WORMHOLE] Surrogate %d woke up! FSYNC result: %d (req %u).\n", my_pid, ret, req.req_id);
@@ -1552,11 +1552,11 @@ static ssize_t mattx_fake_read_chunk(struct mattx_fake_fd_info *fd_info, size_t 
     // Sleep until Node 1 replies. If we are interrupted (signal, freeze of a migration or recall)
     // the wait cancels the request and still hands back the bytes if the read had already happened.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
-        ret = mattx_ticket_errno(-EINTR);       // 0036a: restarted, not shown to the application
+        ret = -EINTR;
         goto out;
     }
 
-    ret = mattx_ticket_errno(t->retval);        // 0036a: the final answer of a cancelled read is -EINTR
+    ret = t->retval;
     if (ret > 0) {
         if (!t->data || (size_t)ret > t->data_len) {
             ret = -EIO;
@@ -1768,13 +1768,11 @@ static long mattx_wormhole_write_one(u32 orig_pid, int home_node, u32 remote_fd,
     }
 
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands
-    // back the bytes if the home node had already written them; otherwise the system call is restarted (0036a).
+    // back the bytes if the home node had already written them; otherwise we return -EINTR.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
-        ret = mattx_ticket_errno(t->retval);
+        ret = t->retval;
         if (ret > (long)chunk)
             ret = -EIO;         // more than we sent: protocol error
-    } else {
-        ret = mattx_ticket_errno(-EINTR);
     }
 
 done:

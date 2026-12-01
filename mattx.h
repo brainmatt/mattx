@@ -1777,11 +1777,6 @@ struct mattx_guest_info {
     struct statx *rpc_statx_buf;
     int rpc_fsync_res;
     bool is_migrating; // The Migration Lock!
-    // 0036c (issue #83): the RETURN blueprint of a recall is on its way home (set just before it is sent). A Surrogate
-    // that dies after this point is the normal end of a recall (the Deputy is resumed with the blueprint). One that
-    // dies while is_migrating is set but this is not: the recall never delivered anything, the Deputy is still
-    // stopped and needs its exit notice, or it stays stopped for ever.
-    bool recall_committed;
 
     // The real wait status of the Surrogate: the raw status word do_group_exit() takes ((code & 0xff) << 8 for
     // exit_group(), the signal number (| 0x80: core) for a death by signal), recorded by the do_group_exit kprobe
