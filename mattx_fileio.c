@@ -1390,9 +1390,9 @@ int mattx_wormhole_flock(u32 orig_pid, int home_node, u32 remote_fd, int cmd, in
     if (mattx_comm_send(link, MATTX_MSG_SYS_FLOCK_REQ, &req, sizeof(req)) < 0)
         ret = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        ret = -ERESTARTSYS;     // not granted: restart the system call (a migration freezes like a signal)
+        ret = (int)mattx_ticket_errno(-EINTR);  // not granted: restart the system call (0039a: only if a signal / task_work is pending)
     else
-        ret = (int)t->retval;
+        ret = (int)mattx_ticket_errno(t->retval);   // 0039a: the final answer of a cancelled request is -EINTR: restart
 
     mattx_dbg("[WORMHOLE] Surrogate %d woke up! FLOCK result: %d (req %u).\n", current->pid, ret, req.req_id);
     mattx_ticket_del(t);
@@ -1435,9 +1435,9 @@ int mattx_wormhole_fsetattr(u32 orig_pid, int home_node, u32 remote_fd, const st
     if (mattx_comm_send(link, MATTX_MSG_SYS_FSETATTR_REQ, &req, sizeof(req)) < 0)
         ret = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        ret = -ERESTARTSYS;
+        ret = (int)mattx_ticket_errno(-EINTR);      // 0039b: -ERESTARTSYS only if a signal / task_work is pending
     else
-        ret = (int)t->retval;
+        ret = (int)mattx_ticket_errno(t->retval);   // 0039b: the final answer of a cancelled request is -EINTR: restart
 
     mattx_dbg("[WORMHOLE] Surrogate %d woke up! FSETATTR result: %d (req %u).\n", current->pid, ret, req.req_id);
     mattx_ticket_del(t);
@@ -1478,9 +1478,11 @@ int mattx_wormhole_fallocate(u32 orig_pid, int home_node, u32 remote_fd, int mod
     if (mattx_comm_send(link, MATTX_MSG_SYS_FALLOCATE_REQ, &req, sizeof(req)) < 0)
         ret = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        ret = (mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE)) ? -EINTR : -ERESTARTSYS;
+        ret = (mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE)) ? -EINTR : (int)mattx_ticket_errno(-EINTR);
+    else if (mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE))
+        ret = (int)t->retval;                       // 0039c: cannot be done twice, the -EINTR stays visible
     else
-        ret = (int)t->retval;
+        ret = (int)mattx_ticket_errno(t->retval);   // 0039c: the final answer of a cancelled request is -EINTR: restart
 
     mattx_dbg("[WORMHOLE] Surrogate %d woke up! FALLOCATE result: %d (req %u).\n", current->pid, ret, req.req_id);
     mattx_ticket_del(t);
