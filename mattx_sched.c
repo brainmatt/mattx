@@ -309,6 +309,7 @@ restart_guest_loop:
                 void *buf1 = guest_registry[i].rpc_read_buf;
                 void *buf2 = guest_registry[i].rpc_statx_buf;
                 bool is_migrating = guest_registry[i].is_migrating; 
+                bool recall_committed = guest_registry[i].recall_committed;     // 0036c
                 
                 // --- THE FUNERAL FLUSH (MODE 2) ---
                 // The mappings leave the registry with the guest and are ours now: flushed and freed outside the
@@ -334,10 +335,14 @@ restart_guest_loop:
                 if (buf2) kfree(buf2);
                 
                 // --- THE RECALL SHIELD ---
-                if (!is_migrating) {
+                // 0036c: a Surrogate that died in the middle of a recall BEFORE its blueprint was on its way home did not
+                // return anything: the Deputy is still stopped and needs its funeral, like after any other death.
+                if (!is_migrating || !recall_committed) {
                     struct mattx_process_exit exit_msg;
                     exit_msg.orig_pid = dead_orig_pid;
                     exit_msg.exit_code = dead_status;   // the raw wait status: the Deputy dies the same way
+                    if (is_migrating)
+                        mattx_dbg(" [WATCHER] Guest of Deputy PID %u died while it was being recalled, before its blueprint was sent\n", dead_orig_pid);
                     mattx_dbg(" [WATCHER] Guest of Deputy PID %u is gone (wait status 0x%x), sending the exit notice\n", dead_orig_pid, dead_status);
                     if (cluster_map[dead_home_node]) {
                         mattx_comm_send(cluster_map[dead_home_node], MATTX_MSG_PROCESS_EXIT, &exit_msg, sizeof(exit_msg));

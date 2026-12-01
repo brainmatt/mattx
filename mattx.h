@@ -1222,6 +1222,23 @@ struct mattx_ticket *mattx_ticket_add(u32 orig_pid, int home_node, size_t data_c
 void mattx_ticket_del(struct mattx_ticket *t);
 bool mattx_ticket_complete(int home_node, u32 orig_pid, u32 req_id, long retval, const void *data, size_t len);
 int mattx_ticket_wait(struct mattx_ticket *t, long timeout);
+
+/*
+ * 0036a (issue #83): what an interrupted request shows the application.
+ * A migration freeze or a recall interrupts the wait of a Surrogate thread with a task_work (TIF_NOTIFY_SIGNAL), a
+ * signal with TIF_SIGPENDING: signal_pending() is true for both. The home node answers the CANCEL with the final
+ * result, which is -EINTR when nothing was consumed. -EINTR must NOT reach the application then: a C program that
+ * reads stdin (colibri) takes the read error for the end of its input and exits. A native read() on a pipe returns
+ * -ERESTARTSYS in the same situation and the kernel restarts it (or turns it into EINTR if a handler without
+ * SA_RESTART ran), so do the same. Without a pending signal / task_work (lost link, dead home node) there is nothing
+ * that restarts a system call: -ERESTARTSYS would leak as errno 512, so it stays -EINTR.
+ */
+static inline long mattx_ticket_errno(long retval)
+{
+    if (retval == -EINTR && signal_pending(current))
+        return -ERESTARTSYS;
+    return retval;
+}
 // write() of a Surrogate thread to a Deputy file (issue #67, P2): chunks of MATTX_WRITE_CHUNK, one ticket each.
 // Bytes written or -errno. Raises SIGPIPE on -EPIPE, like write(2). Runs in the calling thread (task_work or fop).
 int mattx_wormhole_flock(u32 orig_pid, int home_node, u32 remote_fd, int cmd, int type);
@@ -1717,6 +1734,11 @@ struct mattx_guest_info {
     struct statx *rpc_statx_buf;
     int rpc_fsync_res;
     bool is_migrating; // The Migration Lock!
+    // 0036c (issue #83): the RETURN blueprint of a recall is on its way home (set just before it is sent). A Surrogate
+    // that dies after this point is the normal end of a recall (the Deputy is resumed with the blueprint). One that
+    // dies while is_migrating is set but this is not: the recall never delivered anything, the Deputy is still
+    // stopped and needs its exit notice, or it stays stopped for ever.
+    bool recall_committed;
 
     // The real wait status of the Surrogate: the raw status word do_group_exit() takes ((code & 0xff) << 8 for
     // exit_group(), the signal number (| 0x80: core) for a death by signal), recorded by the do_group_exit kprobe
