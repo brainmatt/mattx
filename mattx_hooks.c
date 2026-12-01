@@ -2367,9 +2367,9 @@ static void mattx_unlinkat_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: unlinkat('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -2624,9 +2624,9 @@ static void mattx_mkdirat_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: mkdirat('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -2876,9 +2876,9 @@ static void mattx_renameat2_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: renameat2('%s' -> '%s') woke up: %ld (req %u)\n", current->pid, oldp, newp, ret, t->req_id);
 done:
@@ -3112,9 +3112,9 @@ static void mattx_linkat_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: linkat('%s' -> '%s') woke up: %ld (req %u)\n", current->pid, oldp, newp, ret, t->req_id);
 done:
@@ -3333,9 +3333,9 @@ static void mattx_symlinkat_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: symlinkat('%s' -> '%s') woke up: %ld (req %u)\n", current->pid, linkp, targetp, ret, t->req_id);
 done:
@@ -3561,9 +3561,9 @@ static void mattx_chmod_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: fchmodat2('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -3796,9 +3796,9 @@ static void mattx_chown_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: fchownat('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -3972,9 +3972,9 @@ static void mattx_truncate_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: truncate('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -4174,9 +4174,9 @@ static void mattx_utimensat_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: utimensat('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -4348,9 +4348,9 @@ static void mattx_chdir_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: chdir('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -4504,9 +4504,9 @@ static void mattx_fchdir_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: fchdir(fd %d) woke up: %ld (req %u)\n", current->pid, tw->fd, ret, t->req_id);
 done:
@@ -4660,11 +4660,11 @@ static void mattx_getcwd_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
         goto done;
     }
 
-    ret = t->retval;
+    ret = mattx_ticket_errno(t->retval);        // 0038: the final answer of a cancelled request is -EINTR: restart
     if (ret > 0) {
         if (!t->data || (size_t)ret > t->data_len || (unsigned long)ret > tw->size)
             ret = -EIO;
