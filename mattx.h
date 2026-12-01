@@ -1239,6 +1239,19 @@ static inline long mattx_ticket_errno(long retval)
         return -ERESTARTSYS;
     return retval;
 }
+
+/*
+ * 0037c: the same for poll(), select() and pselect6(), which natively return -ERESTARTNOHAND: restart the call if no
+ * signal handler ran (a stop/continue, the freeze of a migration or recall), EINTR if one did. Only for a wait
+ * WITHOUT a timeout (timeout < 0): a restart would run the full timeout again. A call with a timeout keeps its
+ * EINTR (a native select() with a timeout returns EINTR as well, and a poll() applications must handle it).
+ */
+static inline long mattx_ticket_errno_nohand(long retval, int timeout_ms)
+{
+    if (timeout_ms < 0 && retval == -EINTR && signal_pending(current))
+        return -ERESTARTNOHAND;
+    return retval;
+}
 // write() of a Surrogate thread to a Deputy file (issue #67, P2): chunks of MATTX_WRITE_CHUNK, one ticket each.
 // Bytes written or -errno. Raises SIGPIPE on -EPIPE, like write(2). Runs in the calling thread (task_work or fop).
 int mattx_wormhole_flock(u32 orig_pid, int home_node, u32 remote_fd, int cmd, int type);

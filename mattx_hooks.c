@@ -1951,7 +1951,7 @@ static void mattx_open_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037b: a cancelled open restarts (an open that finished is handed back)
     kfree(req);
     kfree(tw);
 }
@@ -4910,7 +4910,7 @@ static void mattx_connect_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037a: a cancelled connect restarts (the handshake keeps running)
     kfree(tw);
 }
 
@@ -5312,7 +5312,7 @@ static void mattx_sendto_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! sendto on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037a: nothing sent and interrupted: restart
     kfree(tw);
 }
 
@@ -5523,7 +5523,7 @@ static void mattx_recvfrom_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! recvfrom on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037a: nothing received and interrupted: restart
     kfree(tw);
 }
 
@@ -5779,7 +5779,7 @@ static void mattx_accept_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037a: nothing accepted and interrupted: restart
     kfree(tw);
 }
 
@@ -6002,7 +6002,7 @@ static void mattx_poll_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno_nohand(ret, tw->timeout);    // 0037c: poll() without a timeout restarts
     kfree(tw);
 }
 
@@ -6356,7 +6356,7 @@ static void mattx_select_tw_fn(struct callback_head *cb) {
 
     if (!ret)
         ret = mattx_select_core(tw, timeout_ms);
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno_nohand(ret, timeout_ms);     // 0037c: select() without a timeout restarts
     kfree(tw);
 }
 
@@ -6523,7 +6523,7 @@ static void mattx_pselect6_tw_fn(struct callback_head *cb) {
 
     if (!ret)
         ret = mattx_select_core(tw, timeout_ms);
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno_nohand(ret, timeout_ms);     // 0037c: pselect6() without a timeout restarts
     kfree(tw);
 }
 
@@ -7408,7 +7408,7 @@ static void mattx_epoll_wait_tw_fn(struct callback_head *cb) {
 done:    
     mattx_epoll_pending_del(p);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno_nohand(ret, tw->timeout);    // 0037d: epoll_wait() without a timeout restarts
     kfree(tw);
 }
 
@@ -7796,7 +7796,7 @@ static void mattx_sendmsg_tw_fn(struct callback_head *cb) {
     struct mattx_sendmsg_tw *tw = container_of(cb, struct mattx_sendmsg_tw, cb);
     struct pt_regs *regs = task_pt_regs(current);
 
-    regs->ax = mattx_sendmsg_do(tw);
+    regs->ax = mattx_ticket_errno(mattx_sendmsg_do(tw));    // 0037a
     kfree(tw);
 }
 
@@ -7948,7 +7948,7 @@ static void mattx_sendmmsg_tw_fn(struct callback_head *cb) {
     }
 
     // Like __sys_sendmmsg(): the datagrams sent win over the error that stopped the loop
-    regs->ax = done ? (long)done : err;
+    regs->ax = done ? (long)done : mattx_ticket_errno(err);     // 0037a
     mattx_dbg("[RPC] Illusion Complete! sendmmsg on Ghost FD sent %u datagrams, returned %ld (thread %d)\n",
               done, (long)regs->ax, current->pid);
     kfree(tw);
@@ -8229,7 +8229,7 @@ static void mattx_recvmsg_tw_fn(struct callback_head *cb) {
     struct mattx_recvmsg_tw *tw = container_of(cb, struct mattx_recvmsg_tw, cb);
     struct pt_regs *regs = task_pt_regs(current);
 
-    regs->ax = mattx_recvmsg_do(tw);
+    regs->ax = mattx_ticket_errno(mattx_recvmsg_do(tw));    // 0037a
     kfree(tw);
 }
 
@@ -8416,7 +8416,7 @@ static void mattx_recvmmsg_tw_fn(struct callback_head *cb) {
     }
 
     // Like __sys_recvmmsg(): the datagrams received win over the error that stopped the loop
-    regs->ax = done ? (long)done : err;
+    regs->ax = done ? (long)done : mattx_ticket_errno(err);     // 0037a
     mattx_dbg("[RPC] Illusion Complete! recvmmsg on Ghost FD received %u datagrams, returned %ld (thread %d)\n",
               done, (long)regs->ax, current->pid);
 out:
@@ -8828,7 +8828,7 @@ static void mattx_setlkw_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! F_SETLKW on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037b: a cancelled F_SETLKW restarts, like the native one
     kfree(req);
     kfree(tw);
 }
@@ -9459,7 +9459,7 @@ static void mattx_inotify_rm_watch_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037b
     kfree(tw);
 }
 
@@ -9603,7 +9603,7 @@ static void mattx_inotify_add_watch_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037b
     kfree(tw);
 }
 
