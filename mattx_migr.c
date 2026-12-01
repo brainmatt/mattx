@@ -23,6 +23,7 @@
 
 #include "mattx.h"
 #include <linux/task_work.h>   // For task_work_add
+#include <linux/sched/jobctl.h> // JOBCTL_STOPPED (0036b)
 #include <linux/completion.h>  // For wait_for_completion
 #include <linux/kprobes.h>
 #include <linux/timekeeping.h>
@@ -590,13 +591,35 @@ static void mattx_drain_callback(struct callback_head *cb) {
     // Return normally! Do NOT sleep here, to avoid the SIGCONT ricochet.
 }
 
-void mattx_freeze_task_safely(struct task_struct *task) {
+/*
+ * 0036b (issue #83): a thread that is stopped by the group stop of its own gang is ALREADY at the user-space boundary.
+ * A task only stops in get_signal(), after the task_work of the exit path has run, so there is nothing left to drain.
+ * JOBCTL_STOPPED is set by do_signal_stop() for the thread that really sleeps in the group stop (the
+ * SIGNAL_STOP_STOPPED flag of the whole group is not enough: it is only set when the LAST thread has stopped).
+ */
+static bool mattx_task_in_group_stop(struct task_struct *task)
+{
+    return (READ_ONCE(task->__state) & __TASK_STOPPED) && (READ_ONCE(task->jobctl) & JOBCTL_STOPPED);
+}
+
+static void __mattx_freeze_task(struct task_struct *task, bool gang_member) {
     struct mattx_drain_ctx ctx;
     int ret;
 
     while (is_rpc_pending(task->pid)) {
         printk_once(KERN_INFO "MattX:[DRAIN] Waiting for RPC Wormhole to close for PID %d...\n", task->pid);
         msleep(50);
+    }
+
+    // The SIGCONT RICOCHET: the Mother is frozen first and its SIGSTOP stops the WHOLE gang. Waking a thread that is
+    // stopped like that (the SIGCONT below, to let it run its drain callback) wakes the whole thread group, the frozen
+    // Mother included: it ran on to the exit of its own error path (a read of its stdin had just failed) and the
+    // recall died with "exited while it was being captured". Such a thread is stable already: leave it alone.
+    // (A thread that stops between this check and the task_work_add() below still takes the SIGCONT path: that
+    // window is a few instructions wide.)
+    if (gang_member && mattx_task_in_group_stop(task)) {
+        mattx_dbg("[DRAIN] PID %d is already stopped by the group stop, stable at the user-space boundary (no SIGCONT)\n", task->pid);
+        return;
     }
 
     init_completion(&ctx.done);
@@ -644,7 +667,16 @@ void mattx_freeze_task_safely(struct task_struct *task) {
         }
     }
 }
+
+void mattx_freeze_task_safely(struct task_struct *task) {
+    __mattx_freeze_task(task, false);
+}
 EXPORT_SYMBOL(mattx_freeze_task_safely);
+
+// A further thread of a gang whose Mother is frozen already (forward capture and recall): no SIGCONT ricochet, see above
+static void mattx_freeze_gang_member(struct task_struct *task) {
+    __mattx_freeze_task(task, true);
+}
 
 
 /*
@@ -875,173 +907,10 @@ static bool mattx_task_capturable(struct task_struct *task)
            READ_ONCE(task->stack);
 }
 
-/*
- * 0041a/0041c: the FPU/SSE/AVX register image of a thread in the blueprint.
- *
- * The image is the raw XSAVE area of the task (fpstate->regs). It is carried COMPLETE or not at all: a truncated
- * image (the old 1024 byte buffer on an AVX-512 machine, fpstate->size 2440..2696) keeps an XSTATE_BV header that
- * claims components whose data was cut off, and the thread comes back with stale zmm16-31 -- glibc's EVEX
- * strlen()/memcpy() then work with garbage and the process dies without a single kernel message.
- *
- * 0041c: the images do not travel inside the fixed thread table (see struct mattx_fpu_ext_hdr in mattx.h): they are
- * collected in a scratch area at the end of the blueprint buffer (struct mattx_fpu_pack) and put behind the fd
- * table when the tables are complete.
- */
-void mattx_fpu_pack_init(struct mattx_fpu_pack *p, void *scratch)
-{
-    p->base = scratch;
-    p->used = sizeof(struct mattx_fpu_ext_hdr);
-    p->count = 0;
-}
-
-void mattx_fpu_pack_add(struct mattx_fpu_pack *p, struct task_struct *t, const char *tag)
-{
-    struct fpu *fpu = MATTX_TASK_FPU(t);
-    struct mattx_fpu_ext_ent ent;
-    u32 fsize;
-    u64 xstate_bv = 0, xcomp_bv = 0;
-    u8 *img;
-
-    if (!fpu || !fpu->fpstate)
-        return;
-
-    fsize = fpu->fpstate->size;
-    if (fsize > MATTX_FPU_IMAGE_MAX || p->count >= MAX_GANG_THREADS ||
-        p->used + sizeof(ent) + fsize > MATTX_FPU_EXT_MAX) {
-        printk(KERN_ERR "MattX:[%s] FPU image of TID %d is %u bytes (limit %u per thread, %u threads): the FPU/AVX state of this thread is NOT carried\n",
-               tag, t->pid, fsize, MATTX_FPU_IMAGE_MAX, p->count);
-        return;
-    }
-
-    ent.tid = t->pid;
-    ent.size = fsize;
-    memcpy(p->base + p->used, &ent, sizeof(ent));
-    img = p->base + p->used + sizeof(ent);
-    memcpy(img, &fpu->fpstate->regs, fsize);
-    p->used += sizeof(ent) + fsize;
-    p->count++;
-
-    // The XSAVE header (legacy area 512 bytes, then XSTATE_BV and XCOMP_BV) tells which components the image holds
-    if (fsize >= 528) {
-        memcpy(&xstate_bv, img + 512, sizeof(xstate_bv));
-        memcpy(&xcomp_bv, img + 520, sizeof(xcomp_bv));
-    }
-    mattx_dbg("[%s] FPU capture TID %d: %u bytes (travels behind the blueprint), XSTATE_BV 0x%llx, XCOMP_BV 0x%llx\n",
-              tag, t->pid, fsize, xstate_bv, xcomp_bv);
-}
-
-// Writes the extension header and moves the extension to dst (right behind the fd table). Returns its length.
-size_t mattx_fpu_pack_place(struct mattx_fpu_pack *p, void *dst)
-{
-    struct mattx_fpu_ext_hdr hdr = { .magic = MATTX_FPU_EXT_MAGIC, .count = p->count };
-
-    memcpy(p->base, &hdr, sizeof(hdr));
-    memmove(dst, p->base, p->used);     // dst is below the scratch area: the tables never reach it
-    return p->used;
-}
-
-// The image of the thread that had TID tid on the source node, or NULL. Every length is checked against the message.
-static const u8 *mattx_fpu_ext_find(const struct mattx_migration_req *req, size_t req_len, u32 tid, u32 *size)
-{
-    const u8 *base = (const u8 *)req, *p, *end = base + req_len;
-    struct mattx_fpu_ext_hdr hdr;
-    struct mattx_fpu_ext_ent ent;
-    size_t off;
-    u32 i;
-
-    off = sizeof(*req) + (size_t)req->vma_count * sizeof(struct mattx_vma_info)
-          + (size_t)req->file_count * sizeof(struct mattx_vma_file)
-          + (size_t)req->fdfile_count * sizeof(struct mattx_fd_file);
-    if (off > req_len || req_len - off < sizeof(hdr))
-        return NULL;
-    memcpy(&hdr, base + off, sizeof(hdr));
-    if (hdr.magic != MATTX_FPU_EXT_MAGIC || hdr.count > MAX_GANG_THREADS)
-        return NULL;
-
-    p = base + off + sizeof(hdr);
-    for (i = 0; i < hdr.count; i++) {
-        if ((size_t)(end - p) < sizeof(ent))
-            return NULL;
-        memcpy(&ent, p, sizeof(ent));
-        p += sizeof(ent);
-        if (ent.size > (size_t)(end - p))
-            return NULL;
-        if (ent.tid == tid) {
-            *size = ent.size;
-            return p;
-        }
-        p += ent.size;
-    }
-    return NULL;
-}
-
-/*
- * 0041a/0041c: put the captured FPU image of thread t_idx of the blueprint into the (frozen) task t. Returns true if
- * the register file of t was replaced.
- *
- * The image only goes in if it is a complete XSAVE area of THIS machine: same size, same format (compacted or
- * standard) and no component that this kernel does not manage. Anything else would be a partial overwrite with a
- * wrong header, and XRSTOR then either faults (the kernel kills the process with SIGSEGV on its way back to user
- * space) or loads stale registers. In that case the thread keeps the state it has and the mismatch is reported.
- */
-bool mattx_fpu_restore(struct task_struct *t, const struct mattx_migration_req *req, size_t req_len, int t_idx, const char *tag)
-{
-    struct fpu *fpu = MATTX_TASK_FPU(t);
-    struct fpstate *fps;
-    unsigned int old_last_cpu;
-    const u8 *img;
-    u32 isize = 0, tid = req->threads[t_idx].tid;
-
-    if (!fpu || !fpu->fpstate)
-        return false;
-    fps = fpu->fpstate;
-
-    img = mattx_fpu_ext_find(req, req_len, tid, &isize);
-    if (!img) {
-        printk_ratelimited(KERN_WARNING "MattX:[%s] WARNING: the blueprint carries no FPU image of TID %u: FPU state NOT restored\n", tag, tid);
-        return false;
-    }
-
-    if (isize != fps->size) {
-        printk_ratelimited(KERN_WARNING "MattX:[%s] WARNING: FPU image of TID %u is %u bytes, the local fpstate is %u bytes (CPU features differ, or the image was truncated): FPU state NOT restored\n",
-                           tag, tid, isize, fps->size);
-        return false;
-    }
-
-    if (isize >= 528) {
-        u64 img_bv, img_comp, loc_comp;
-
-        memcpy(&img_bv, img + 512, sizeof(img_bv));
-        memcpy(&img_comp, img + 520, sizeof(img_comp));
-        memcpy(&loc_comp, (const u8 *)&fps->regs + 520, sizeof(loc_comp));
-
-        // bit 63 of XCOMP_BV: compacted (XSAVEC/XSAVES) or standard layout -- the two are not interchangeable
-        if (((img_comp ^ loc_comp) >> 63) & 1 || (img_bv & ~fps->xfeatures)) {
-            printk_ratelimited(KERN_WARNING "MattX:[%s] WARNING: FPU image of TID %u does not fit this CPU (image XSTATE_BV 0x%llx XCOMP_BV 0x%llx, local XCOMP_BV 0x%llx, local xfeatures 0x%llx): FPU state NOT restored\n",
-                               tag, tid, img_bv, img_comp, loc_comp, (u64)fps->xfeatures);
-            return false;
-        }
-    }
-
-    memcpy(&fps->regs, img, isize);
-
-    // The image above went into the task's fpstate in MEMORY only. If this CPU still holds the old register file of
-    // this task (fpu->last_cpu == this CPU and the task is still the owner of the FPU registers), the kernel skips
-    // the reload on the way back to user space and the thread runs with STALE xmm/ymm registers (mattx#63: an
-    // all-ones ymm stored into a pointer, strlen(-1)). Same as ptrace does after it has written a task's xstate:
-    // invalidate, so the registers ARE reloaded.
-    old_last_cpu = fpu->last_cpu;
-    fpu->last_cpu = -1;
-    mattx_dbg("[%s] FPU restore TID %d (remote TID %u): %u bytes, last_cpu was %u, task_cpu is %u -> register reload forced\n",
-              tag, t->pid, tid, isize, old_last_cpu, task_cpu(t));
-    return true;
-}
-
 static void mattx_do_capture_and_send_state(struct task_struct *task, int target_node) {
     struct mm_struct *mm;
     struct vm_area_struct *vma;
     struct mattx_migration_req *req;
-    struct mattx_fpu_pack fpupack;              // 0041c
     const struct cred *cred; 
     size_t max_payload_size;
     size_t actual_payload_size;
@@ -1060,13 +929,11 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
 
     max_payload_size = sizeof(struct mattx_migration_req) + (MAX_VMAS * sizeof(struct mattx_vma_info))
                        + (MAX_FILE_VMAS * sizeof(struct mattx_vma_file))       // 0032: file table behind vmas[]
-                       + (MAX_FDS * sizeof(struct mattx_fd_file))              // 0035: fd table behind the file table
-                       + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
+                       + (MAX_FDS * sizeof(struct mattx_fd_file));             // 0035: fd table behind the file table
     
     // FIX: Use kvzalloc to prevent fragmentation failures!
     req = kvzalloc(max_payload_size, GFP_KERNEL);
     if (!req) return;
-    mattx_fpu_pack_init(&fpupack, (char *)req + max_payload_size - MATTX_FPU_EXT_MAX);
 
     mattx_dbg("[EXTRACT] Initiating state capture for PID %d (%s)...\n", task->pid, task->comm);
 
@@ -1155,7 +1022,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
         rcu_read_unlock();
 
         for (int i = frozen_count; i < t_count; i++) {
-            if (threads[i] != task) mattx_freeze_task_safely(threads[i]); // Mother is already frozen
+            if (threads[i] != task) mattx_freeze_gang_member(threads[i]); // Mother is already frozen
         }
         frozen_count = t_count;
 
@@ -1198,7 +1065,15 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
             // by this point (either just above, or already via the Mother
             // freeze earlier in this function), so its FPU context is
             // safely resident in memory, not live in hardware registers.
-            mattx_fpu_pack_add(&fpupack, threads[i], "EXTRACT");
+            req->threads[i].fpu_size = 0;
+            struct fpu *fpu = MATTX_TASK_FPU(threads[i]);
+            if (fpu && fpu->fpstate) {
+                u32 fsize = fpu->fpstate->size;
+                if (fsize > sizeof(req->threads[i].fpu_state))
+                    fsize = sizeof(req->threads[i].fpu_state);
+                memcpy(req->threads[i].fpu_state, &fpu->fpstate->regs, fsize);
+                req->threads[i].fpu_size = fsize;
+            }
 
             if (threads[i] == task && access_process_vm(task, t_regs->ip, rip_buf, 8, FOLL_FORCE) == 8) {
                 mattx_dbg("[DEBUG] Mother Source RIP (0x%lx) contains: %8ph\n", (unsigned long)t_regs->ip, rip_buf);
@@ -1280,10 +1155,6 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
                           + (file_count * sizeof(struct mattx_vma_file))
                           + (req->fdfile_count * sizeof(struct mattx_fd_file));
 
-    // 0041c: the FPU images go right behind the fd table: the stub is never sent them (its length comes from the counts)
-    actual_payload_size += mattx_fpu_pack_place(&fpupack, (char *)req + actual_payload_size);
-    mattx_dbg("[EXTRACT] %u FPU image(s) travel behind the blueprint, message is %zu bytes\n", fpupack.count, actual_payload_size);
-
     // FIX: Use kvfree and kvmalloc!
     if (local_migration_req) kvfree(local_migration_req);
     local_migration_req = kvmalloc(actual_payload_size, GFP_KERNEL);
@@ -1332,7 +1203,6 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     struct mm_struct *mm;
     struct vm_area_struct *vma;
     struct mattx_migration_req *req;
-    struct mattx_fpu_pack fpupack;              // 0041c
     size_t max_payload_size;
     size_t actual_payload_size;
     int vma_count = 0;
@@ -1350,13 +1220,11 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     spin_unlock(&guest_lock);  
       
     max_payload_size = sizeof(struct mattx_migration_req) + (MAX_VMAS * sizeof(struct mattx_vma_info))
-                       + (MAX_FDS * sizeof(struct mattx_fd_file))              // 0035: offsets of the files opened here, behind vmas[]
-                       + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
+                       + (MAX_FDS * sizeof(struct mattx_fd_file));             // 0035: offsets of the files opened here, behind vmas[]
     
     // FIX: Use kvzalloc!
     req = kvzalloc(max_payload_size, GFP_KERNEL);
     if (!req) return;
-    mattx_fpu_pack_init(&fpupack, (char *)req + max_payload_size - MATTX_FPU_EXT_MAX);
 
     mattx_dbg("[EXTRACT] Initiating RETURN state capture for Surrogate PID %d...\n", task->pid);
 
@@ -1409,7 +1277,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
         rcu_read_unlock();
 
         for (int i = frozen_count; i < t_count; i++) {
-            if (threads[i] != task) mattx_freeze_task_safely(threads[i]); // Mother is already frozen
+            if (threads[i] != task) mattx_freeze_gang_member(threads[i]); // Mother is already frozen
         }
         frozen_count = t_count;
 
@@ -1447,7 +1315,15 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
 
             // Capture FPU/SSE/AVX state on return! See the forward-path
             // capture above for why this is needed.
-            mattx_fpu_pack_add(&fpupack, threads[i], "RETURN");
+            req->threads[i].fpu_size = 0;
+            struct fpu *fpu = MATTX_TASK_FPU(threads[i]);
+            if (fpu && fpu->fpstate) {
+                u32 fsize = fpu->fpstate->size;
+                if (fsize > sizeof(req->threads[i].fpu_state))
+                    fsize = sizeof(req->threads[i].fpu_state);
+                memcpy(req->threads[i].fpu_state, &fpu->fpstate->regs, fsize);
+                req->threads[i].fpu_size = fsize;
+            }
         }
         put_task_struct(threads[i]);
     }
@@ -1515,10 +1391,6 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     actual_payload_size = sizeof(struct mattx_migration_req) + (vma_count * sizeof(struct mattx_vma_info))
                           + (req->fdfile_count * sizeof(struct mattx_fd_file));
 
-    // 0041c: the FPU images go right behind the fd table (see the forward path)
-    actual_payload_size += mattx_fpu_pack_place(&fpupack, (char *)req + actual_payload_size);
-    mattx_dbg("[EXTRACT] %u FPU image(s) travel home behind the return blueprint, message is %zu bytes\n", fpupack.count, actual_payload_size);
-
     // FIX: Use kvfree and kvmalloc!
     if (local_migration_req) kvfree(local_migration_req);
     local_migration_req = kvmalloc(actual_payload_size, GFP_KERNEL);
@@ -1534,6 +1406,15 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
             mattx_dbg("[MIGRATE] RETURN Blueprint built! VMA Count: %d, Total Payload Size: %zu bytes.\n",
                     vma_count, actual_payload_size);
             mattx_dbg("[MIGRATE] Sending RETURN blueprint to Node %d. Waiting for READY signal...\n", target_node);
+            // 0036c: from here on the death of the Surrogate is the normal end of the recall (see mattx.h)
+            spin_lock(&guest_lock);
+            for (int i = 0; i < guest_count; i++) {
+                if (guest_registry[i].local_pid == task->pid) {
+                    guest_registry[i].recall_committed = true;
+                    break;
+                }
+            }
+            spin_unlock(&guest_lock);
             mig_out_inflight = true;
             send_ret = mattx_comm_send(cluster_map[target_node], MATTX_MSG_RETURN_BLUEPRINT, req, actual_payload_size);
             if (send_ret < 0) {
@@ -1556,6 +1437,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
                 for (int i = 0; i < guest_count; i++) {
                     if (guest_registry[i].local_pid == task->pid) {
                         guest_registry[i].is_migrating = false;
+                        guest_registry[i].recall_committed = false;
                         break;
                     }
                 }
@@ -1571,6 +1453,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
             for (int i = 0; i < guest_count; i++) {
                 if (guest_registry[i].local_pid == task->pid) {
                     guest_registry[i].is_migrating = false;
+                    guest_registry[i].recall_committed = false;
                     break;
                 }
             }

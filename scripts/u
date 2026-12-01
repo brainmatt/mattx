@@ -4,4 +4,4 @@ make clean
 git pull
 m
 sudo make install
-set-nic-in-mattx-conf
+

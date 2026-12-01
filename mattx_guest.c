@@ -354,6 +354,7 @@ void add_guest_process(pid_t local_pid, u32 orig_pid, int home_node) {
 
         //Exorcise the ghosts! Clean up dirty memory from previous guests ---
         guest_registry[guest_count].is_migrating = false;
+        guest_registry[guest_count].recall_committed = false;
         guest_registry[guest_count].exit_status_valid = false;
         guest_registry[guest_count].exit_status = 0;
         guest_registry[guest_count].zombie_since = 0;

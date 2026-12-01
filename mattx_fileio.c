@@ -1332,10 +1332,10 @@ int mattx_wormhole_fsync(u32 orig_pid, int home_node, u32 remote_fd, loff_t star
     // Sleep until Node 1 replies. If we are interrupted (signal, freeze of a migration or recall)
     // the wait cancels the request and still hands back the real result if the flush finished meanwhile.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
-        ret = -EINTR;
+        ret = mattx_ticket_errno(-EINTR);       // 0036a: restarted, not shown to the application
         goto out;
     }
-    ret = (int)t->retval;
+    ret = (int)mattx_ticket_errno(t->retval);
 
 out:
     mattx_dbg("[WORMHOLE] Surrogate %d woke up! FSYNC result: %d (req %u).\n", my_pid, ret, req.req_id);
@@ -1390,9 +1390,9 @@ int mattx_wormhole_flock(u32 orig_pid, int home_node, u32 remote_fd, int cmd, in
     if (mattx_comm_send(link, MATTX_MSG_SYS_FLOCK_REQ, &req, sizeof(req)) < 0)
         ret = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        ret = (int)mattx_ticket_errno(-EINTR);  // not granted: restart the system call (0039a: only if a signal / task_work is pending)
+        ret = -ERESTARTSYS;     // not granted: restart the system call (a migration freezes like a signal)
     else
-        ret = (int)mattx_ticket_errno(t->retval);   // 0039a: the final answer of a cancelled request is -EINTR: restart
+        ret = (int)t->retval;
 
     mattx_dbg("[WORMHOLE] Surrogate %d woke up! FLOCK result: %d (req %u).\n", current->pid, ret, req.req_id);
     mattx_ticket_del(t);
@@ -1435,9 +1435,9 @@ int mattx_wormhole_fsetattr(u32 orig_pid, int home_node, u32 remote_fd, const st
     if (mattx_comm_send(link, MATTX_MSG_SYS_FSETATTR_REQ, &req, sizeof(req)) < 0)
         ret = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        ret = (int)mattx_ticket_errno(-EINTR);      // 0039b: -ERESTARTSYS only if a signal / task_work is pending
+        ret = -ERESTARTSYS;
     else
-        ret = (int)mattx_ticket_errno(t->retval);   // 0039b: the final answer of a cancelled request is -EINTR: restart
+        ret = (int)t->retval;
 
     mattx_dbg("[WORMHOLE] Surrogate %d woke up! FSETATTR result: %d (req %u).\n", current->pid, ret, req.req_id);
     mattx_ticket_del(t);
@@ -1478,11 +1478,9 @@ int mattx_wormhole_fallocate(u32 orig_pid, int home_node, u32 remote_fd, int mod
     if (mattx_comm_send(link, MATTX_MSG_SYS_FALLOCATE_REQ, &req, sizeof(req)) < 0)
         ret = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        ret = (mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE)) ? -EINTR : (int)mattx_ticket_errno(-EINTR);
-    else if (mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE))
-        ret = (int)t->retval;                       // 0039c: cannot be done twice, the -EINTR stays visible
+        ret = (mode & (FALLOC_FL_COLLAPSE_RANGE | FALLOC_FL_INSERT_RANGE)) ? -EINTR : -ERESTARTSYS;
     else
-        ret = (int)mattx_ticket_errno(t->retval);   // 0039c: the final answer of a cancelled request is -EINTR: restart
+        ret = (int)t->retval;
 
     mattx_dbg("[WORMHOLE] Surrogate %d woke up! FALLOCATE result: %d (req %u).\n", current->pid, ret, req.req_id);
     mattx_ticket_del(t);
@@ -1552,11 +1550,11 @@ static ssize_t mattx_fake_read_chunk(struct mattx_fake_fd_info *fd_info, size_t 
     // Sleep until Node 1 replies. If we are interrupted (signal, freeze of a migration or recall)
     // the wait cancels the request and still hands back the bytes if the read had already happened.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
-        ret = -EINTR;
+        ret = mattx_ticket_errno(-EINTR);       // 0036a: restarted, not shown to the application
         goto out;
     }
 
-    ret = t->retval;
+    ret = mattx_ticket_errno(t->retval);        // 0036a: the final answer of a cancelled read is -EINTR
     if (ret > 0) {
         if (!t->data || (size_t)ret > t->data_len) {
             ret = -EIO;
@@ -1768,11 +1766,13 @@ static long mattx_wormhole_write_one(u32 orig_pid, int home_node, u32 remote_fd,
     }
 
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands
-    // back the bytes if the home node had already written them; otherwise we return -EINTR.
+    // back the bytes if the home node had already written them; otherwise the system call is restarted (0036a).
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);
         if (ret > (long)chunk)
             ret = -EIO;         // more than we sent: protocol error
+    } else {
+        ret = mattx_ticket_errno(-EINTR);
     }
 
 done:
@@ -10275,12 +10275,12 @@ int mattx_rpc_vfs_open(int node_id, const char *path, int flags, int mode, int *
     // (-ERESTARTSYS, like a FIFO open and the MattXFS read: a migration or recall must not show the app an EINTR).
     // The slot of the old code answered the stale error of its previous user in that case.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
-        err = (int)mattx_ticket_errno(-EINTR);          // 0040a: -ERESTARTSYS only if a signal / task_work is pending
+        err = -ERESTARTSYS;
     } else if (t->retval >= 0) {
         *remote_fd = (int)t->retval;
         err = 0;
     } else {
-        err = (int)mattx_ticket_errno(t->retval);       // 0040a: the final answer of a cancelled open is -EINTR: restart
+        err = (int)t->retval;
     }
 
 out:
@@ -10335,11 +10335,11 @@ ssize_t mattx_rpc_vfs_read(int node_id, int remote_fd, void *buf, size_t count, 
     // Interrupted (signal, freeze of a migration or recall): the wait cancels the request and still hands back the
     // bytes the home node had already consumed; otherwise nothing was read and the syscall is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
-        bytes_read = mattx_ticket_errno(-EINTR);        // 0040a: -ERESTARTSYS only if a signal / task_work is pending
+        bytes_read = -ERESTARTSYS;
         goto out;
     }
 
-    bytes_read = mattx_ticket_errno(t->retval);         // 0040a: the final answer of a cancelled read is -EINTR: restart
+    bytes_read = t->retval;
     if (bytes_read > 0) {
         if (!t->data || (size_t)bytes_read > t->data_len || (size_t)bytes_read > count) {
             bytes_read = -EIO;      // never copy more than was asked for
@@ -10459,11 +10459,11 @@ ssize_t mattx_rpc_vfs_write(int node_id, int remote_fd, const void *buf, size_t 
     // Interrupted (signal, freeze of a migration or recall): the wait cancels the request and still hands back the
     // bytes the home node had already written; otherwise nothing was written and the syscall is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
-        bytes_written = mattx_ticket_errno(-EINTR);     // 0040a: -ERESTARTSYS only if a signal / task_work is pending
+        bytes_written = -ERESTARTSYS;
         goto out;
     }
 
-    bytes_written = mattx_ticket_errno(t->retval);      // 0040a: the final answer of a cancelled write is -EINTR: restart
+    bytes_written = t->retval;
     if (bytes_written > 0) {
         if ((size_t)bytes_written > count)
             bytes_written = -EIO;       // more than was sent: protocol error
@@ -11768,9 +11768,9 @@ int mattx_rpc_vfs_lock(int node_id, int remote_fd, int cmd, struct file_lock *fl
     } else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
         // Interrupted (signal, freeze of a migration or recall) and no final answer: the lock was not granted,
         // the syscall is restarted (a lock that was granted at the moment of the cancel is the real result below)
-        err = (int)mattx_ticket_errno(-EINTR);          // 0040b: -ERESTARTSYS only if a signal / task_work is pending
+        err = -ERESTARTSYS;
     } else {
-        err = (int)mattx_ticket_errno(t->retval);       // 0040b: the final answer of a cancelled lock is -EINTR: restart
+        err = (int)t->retval;
         if (!err && cmd == F_GETLK) {
             if (!t->data || t->data_len < sizeof(*res))
                 err = -EIO;
@@ -11837,9 +11837,9 @@ int mattx_rpc_vfs_flock(int node_id, int remote_fd, int cmd, struct file_lock *f
     if (mattx_comm_send(cluster_map[node_id], MATTX_MSG_VFS_FLOCK_REQ, &req, sizeof(req)) < 0)
         err = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        err = (int)mattx_ticket_errno(-EINTR);          // not granted, restart (see mattx_rpc_vfs_lock()); 0040b
+        err = -ERESTARTSYS;     // not granted, restart (see mattx_rpc_vfs_lock())
     else
-        err = (int)mattx_ticket_errno(t->retval);       // 0040b: the final answer of a cancelled flock is -EINTR: restart
+        err = (int)t->retval;
     mattx_ticket_del(t);
     return err;
 }
@@ -12472,9 +12472,9 @@ int mattx_rpc_vfs_setattr(int node_id, int remote_fd, const char *path, const st
     if (mattx_comm_send(cluster_map[node_id], MATTX_MSG_VFS_SETATTR_REQ, req, sizeof(*req)) < 0)
         err = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        err = (int)mattx_ticket_errno(-EINTR);          // no final answer: restart the system call (all of these changes are idempotent); 0040b
+        err = -ERESTARTSYS;     // no final answer: restart the system call (all of these changes are idempotent)
     else
-        err = (int)mattx_ticket_errno(t->retval);       // 0040b: the final answer of a cancelled setattr is -EINTR: restart
+        err = (int)t->retval;
     mattx_ticket_del(t);
     kfree(req);
     return err;
@@ -14264,9 +14264,9 @@ static int mattx_vfs_rpc_sync(int node_id, u32 msg, void *req, size_t len, const
     if (mattx_comm_send(cluster_map[node_id], msg, req, len) < 0)
         err = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        err = (int)mattx_ticket_errno(-EINTR);          // a signal: the operation may be done at the home node already (the restart then sees EEXIST / ENOENT); 0040c
+        err = -ERESTARTSYS;     // a signal: the operation may be done at the home node already (the restart then sees EEXIST / ENOENT)
     else
-        err = (int)mattx_ticket_errno(t->retval);       // 0040c: the final answer of a cancelled request is -EINTR: restart
+        err = (int)t->retval;
     mattx_dbg("[VFS] %s on Node %d (req %u) woke up: %d\n", what, node_id, t->req_id, err);
     mattx_ticket_del(t);
     return err;
@@ -15150,9 +15150,9 @@ int mattx_rpc_vfs_readlink(int node_id, const char *path, char *buf, size_t size
     if (mattx_comm_send(cluster_map[node_id], MATTX_MSG_VFS_READLINK_REQ, req, sizeof(*req)) < 0)
         err = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        err = (int)mattx_ticket_errno(-EINTR);          // readlink changes nothing: the restart simply asks again; 0040c
+        err = -ERESTARTSYS;     // readlink changes nothing: the restart simply asks again
     else
-        err = (int)mattx_ticket_errno(t->retval);       // 0040c: the final answer of a cancelled readlink is -EINTR: restart
+        err = (int)t->retval;
 
     if (err >= 0) {             // retval is the length, the target is the payload
         if (!t->data || (size_t)err > t->data_len || (size_t)err >= size) {
@@ -15339,9 +15339,9 @@ int mattx_rpc_vfs_statfs(int node_id, const char *path, struct kstatfs *out)
     if (mattx_comm_send(cluster_map[node_id], MATTX_MSG_VFS_STATFS_REQ, req, sizeof(*req)) < 0)
         err = -EIO;
     else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
-        err = (int)mattx_ticket_errno(-EINTR);          // statfs changes nothing: the restart simply asks again; 0040c
+        err = -ERESTARTSYS;     // statfs changes nothing: the restart simply asks again
     else
-        err = (int)mattx_ticket_errno(t->retval);       // 0040c: the final answer of a cancelled statfs is -EINTR: restart
+        err = (int)t->retval;
 
     if (err == 0) {
         if (!t->data || t->data_len < sizeof(local)) {
