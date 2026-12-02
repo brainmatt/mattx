@@ -11825,11 +11825,21 @@ int mattx_hooks_init(void) {
 
     // --- 0043: THE BLACK BOX STACK PEEK ---
     memset(&do_coredump_kprobe, 0, sizeof(do_coredump_kprobe));
-    do_coredump_kprobe.symbol_name = "do_coredump";
+    // do_coredump() was renamed to vfs_coredump() in Linux 6.17 (Ubuntu 26.04 / 7.0 has the new name): try both.
+    do_coredump_kprobe.symbol_name = "vfs_coredump";
     do_coredump_kprobe.pre_handler = pre_handler_do_coredump;
     ret = register_kprobe(&do_coredump_kprobe);
-    if (ret < 0) printk(KERN_ERR "MattX: register_kprobe failed for do_coredump, returned %d (no stack peek for a recalled process that dies by a core-dumping signal)\n", ret);
-    else do_coredump_kprobe_ok = true;
+    if (ret < 0) {
+        memset(&do_coredump_kprobe, 0, sizeof(do_coredump_kprobe));
+        do_coredump_kprobe.symbol_name = "do_coredump";
+        do_coredump_kprobe.pre_handler = pre_handler_do_coredump;
+        ret = register_kprobe(&do_coredump_kprobe);
+    }
+    if (ret < 0) printk(KERN_ERR "MattX: register_kprobe failed for vfs_coredump/do_coredump, returned %d (no stack peek for a recalled process that dies by a core-dumping signal)\n", ret);
+    else {
+        do_coredump_kprobe_ok = true;
+        mattx_dbg("[BLACKBOX] Stack peek armed on %s\n", do_coredump_kprobe.symbol_name);
+    }
 
     // DSM - shared memory syscalls
     memset(&shmget_kprobe, 0, sizeof(shmget_kprobe)); shmget_kprobe.kp.symbol_name = "__x64_sys_shmget";
