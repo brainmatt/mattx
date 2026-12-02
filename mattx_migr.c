@@ -1231,11 +1231,232 @@ bool mattx_fpu_restore(struct task_struct *t, const struct mattx_migration_req *
     return true;
 }
 
+/*
+ * 0044: signal dispositions and blocked masks (see struct mattx_sig_ext_hdr in mattx.h).
+ */
+
+// Locks the sighand of t (the pattern of lock_task_sighand(), which is not exported). Returns NULL if t has none (it
+// is gone); otherwise the caller holds rcu_read_lock() and sh->siglock and must call mattx_sigunlock().
+static struct sighand_struct *mattx_siglock(struct task_struct *t, unsigned long *flags)
+{
+    struct sighand_struct *sh;
+
+    rcu_read_lock();
+    for (;;) {
+        sh = rcu_dereference(t->sighand);
+        if (!sh) {
+            rcu_read_unlock();
+            return NULL;
+        }
+        spin_lock_irqsave(&sh->siglock, *flags);
+        if (likely(sh == rcu_access_pointer(t->sighand)))
+            return sh;
+        spin_unlock_irqrestore(&sh->siglock, *flags);
+    }
+}
+
+static void mattx_sigunlock(struct sighand_struct *sh, unsigned long flags)
+{
+    spin_unlock_irqrestore(&sh->siglock, flags);
+    rcu_read_unlock();
+}
+
+// Bit n-1 = signal n, like SigCgt / SigIgn in /proc/<pid>/status
+static void mattx_sig_handler_masks(u64 handler, int i, u64 *caught, u64 *ignored)
+{
+    if (handler == (u64)(unsigned long)SIG_IGN)
+        *ignored |= 1ULL << i;
+    else if (handler != (u64)(unsigned long)SIG_DFL)
+        *caught |= 1ULL << i;
+}
+
+void mattx_sig_pack_init(struct mattx_sig_pack *p)
+{
+    memset(p, 0, sizeof(*p));
+}
+
+void mattx_sig_pack_add(struct mattx_sig_pack *p, struct task_struct *t)
+{
+    if (p->count >= MAX_GANG_THREADS)
+        return;
+    p->tid[p->count] = t->pid;
+    p->blocked[p->count] = READ_ONCE(t->blocked.sig[0]);
+    p->count++;
+}
+
+// Writes the extension to dst (right behind the FPU extension). Returns its length, 0 if the sigaction table could not
+// be read (the receiver then says so and leaves its own table alone).
+size_t mattx_sig_pack_place(struct mattx_sig_pack *p, struct task_struct *task, void *dst, const char *tag)
+{
+    struct mattx_sig_ext_hdr hdr = { .magic = MATTX_SIG_EXT_MAGIC, .nthreads = p->count };
+    struct mattx_sig_ext_act act[MATTX_SIG_COUNT];
+    struct mattx_sig_ext_thr thr;
+    struct sighand_struct *sh;
+    unsigned long flags;
+    u64 caught = 0, ignored = 0;
+    u8 *out = dst;
+    u32 i;
+
+    BUILD_BUG_ON(_NSIG != MATTX_SIG_COUNT);
+
+    sh = mattx_siglock(task, &flags);
+    if (!sh) {
+        printk(KERN_WARNING "MattX:[%s] PID %d has no sighand: its signal dispositions are NOT carried\n", tag, task->pid);
+        return 0;
+    }
+    for (i = 0; i < MATTX_SIG_COUNT; i++) {
+        const struct k_sigaction *ka = &sh->action[i];
+
+        act[i].handler  = (u64)(unsigned long)ka->sa.sa_handler;
+        act[i].flags    = ka->sa.sa_flags;
+        act[i].restorer = (u64)(unsigned long)ka->sa.sa_restorer;
+        act[i].mask     = ka->sa.sa_mask.sig[0];
+        mattx_sig_handler_masks(act[i].handler, i, &caught, &ignored);
+    }
+    mattx_sigunlock(sh, flags);
+
+    memcpy(out, &hdr, sizeof(hdr));
+    out += sizeof(hdr);
+    memcpy(out, act, sizeof(act));
+    out += sizeof(act);
+    for (i = 0; i < p->count; i++) {
+        memset(&thr, 0, sizeof(thr));
+        thr.tid = p->tid[i];
+        thr.blocked = p->blocked[i];
+        memcpy(out, &thr, sizeof(thr));
+        out += sizeof(thr);
+    }
+
+    mattx_dbg("[SIGNAL] %s capture PID %d: dispositions carried: SigCgt 0x%016llx SigIgn 0x%016llx, blocked masks of %u thread(s)\n",
+              tag, task->pid, caught, ignored, p->count);
+    return (size_t)(out - (u8 *)dst);
+}
+
+// Finds the signal extension behind the FPU extension (every length is checked against the message). On success
+// *hdr is its header and *body points at the action table; the thread entries follow it.
+static bool mattx_sig_ext_find(const struct mattx_migration_req *req, size_t req_len, struct mattx_sig_ext_hdr *hdr, const u8 **body)
+{
+    const u8 *base = (const u8 *)req, *p, *end = base + req_len;
+    struct mattx_fpu_ext_hdr fh;
+    struct mattx_fpu_ext_ent ent;
+    size_t off;
+    u32 i;
+
+    off = sizeof(*req) + (size_t)req->vma_count * sizeof(struct mattx_vma_info)
+          + (size_t)req->file_count * sizeof(struct mattx_vma_file)
+          + (size_t)req->fdfile_count * sizeof(struct mattx_fd_file);
+    if (off > req_len || req_len - off < sizeof(fh))
+        return false;
+    memcpy(&fh, base + off, sizeof(fh));
+    if (fh.magic != MATTX_FPU_EXT_MAGIC || fh.count > MAX_GANG_THREADS)
+        return false;
+
+    p = base + off + sizeof(fh);
+    for (i = 0; i < fh.count; i++) {            // skip the FPU images
+        if ((size_t)(end - p) < sizeof(ent))
+            return false;
+        memcpy(&ent, p, sizeof(ent));
+        p += sizeof(ent);
+        if (ent.size > (size_t)(end - p))
+            return false;
+        p += ent.size;
+    }
+
+    if ((size_t)(end - p) < sizeof(*hdr))
+        return false;
+    memcpy(hdr, p, sizeof(*hdr));
+    p += sizeof(*hdr);
+    if (hdr->magic != MATTX_SIG_EXT_MAGIC || hdr->nthreads > MAX_GANG_THREADS)
+        return false;
+    if ((size_t)(end - p) < MATTX_SIG_COUNT * sizeof(struct mattx_sig_ext_act) + (size_t)hdr->nthreads * sizeof(struct mattx_sig_ext_thr))
+        return false;
+    *body = p;
+    return true;
+}
+
+/*
+ * Puts the sigaction table of the source process into the process of task (all its threads share it). SIGKILL and
+ * SIGSTOP keep their kernel defaults. The task is frozen here (stopped, about to be woken), so nobody is inside a
+ * handler lookup that could see a half written entry; siglock is taken anyway.
+ */
+bool mattx_sig_restore_actions(struct task_struct *task, const struct mattx_migration_req *req, size_t req_len, const char *tag)
+{
+    struct mattx_sig_ext_hdr hdr;
+    struct mattx_sig_ext_act a;
+    struct sighand_struct *sh;
+    unsigned long flags;
+    const u8 *body;
+    u64 before_cgt = 0, before_ign = 0, cgt = 0, ign = 0;
+    int i;
+
+    if (!mattx_sig_ext_find(req, req_len, &hdr, &body)) {
+        printk_ratelimited(KERN_WARNING "MattX:[%s] WARNING: the blueprint carries no signal dispositions: the signal handlers of this process are NOT applied\n", tag);
+        return false;
+    }
+
+    sh = mattx_siglock(task, &flags);
+    if (!sh)
+        return false;
+    for (i = 0; i < MATTX_SIG_COUNT; i++) {
+        struct k_sigaction *ka = &sh->action[i];
+        int sig = i + 1;
+
+        mattx_sig_handler_masks((u64)(unsigned long)ka->sa.sa_handler, i, &before_cgt, &before_ign);
+        if (sig == SIGKILL || sig == SIGSTOP)
+            continue;
+        memcpy(&a, body + (size_t)i * sizeof(a), sizeof(a));
+        ka->sa.sa_handler  = (__force __sighandler_t)(unsigned long)a.handler;
+        ka->sa.sa_flags    = a.flags;
+        ka->sa.sa_restorer = (__force __sigrestore_t)(unsigned long)a.restorer;
+        ka->sa.sa_mask.sig[0] = a.mask & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+        mattx_sig_handler_masks(a.handler, i, &cgt, &ign);
+    }
+    mattx_sigunlock(sh, flags);
+
+    mattx_dbg("[SIGNAL] %s PID %d: dispositions applied: SigCgt 0x%016llx -> 0x%016llx, SigIgn 0x%016llx -> 0x%016llx\n",
+              tag, task->pid, before_cgt, cgt, before_ign, ign);
+    return true;
+}
+
+// The blocked mask of the thread that had the TID req->threads[t_idx].tid on the source node.
+bool mattx_sig_restore_thread(struct task_struct *t, const struct mattx_migration_req *req, size_t req_len, int t_idx, const char *tag)
+{
+    struct mattx_sig_ext_hdr hdr;
+    struct mattx_sig_ext_thr thr;
+    struct sighand_struct *sh;
+    unsigned long flags;
+    const u8 *body;
+    u32 i, tid = req->threads[t_idx].tid;
+    sigset_t old;
+
+    if (!mattx_sig_ext_find(req, req_len, &hdr, &body))
+        return false;
+
+    body += MATTX_SIG_COUNT * sizeof(struct mattx_sig_ext_act);
+    for (i = 0; i < hdr.nthreads; i++) {
+        memcpy(&thr, body + (size_t)i * sizeof(thr), sizeof(thr));
+        if (thr.tid != tid)
+            continue;
+        sh = mattx_siglock(t, &flags);
+        if (!sh)
+            return false;
+        old = t->blocked;
+        t->blocked.sig[0] = thr.blocked & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+        mattx_sigunlock(sh, flags);
+        mattx_dbg("[SIGNAL] %s TID %d (remote TID %u): blocked mask 0x%016lx -> 0x%016llx\n",
+                  tag, t->pid, tid, old.sig[0], thr.blocked & ~(sigmask(SIGKILL) | sigmask(SIGSTOP)));
+        return true;
+    }
+    printk_ratelimited(KERN_WARNING "MattX:[%s] WARNING: the blueprint carries no blocked mask of TID %u\n", tag, tid);
+    return false;
+}
+
 static void mattx_do_capture_and_send_state(struct task_struct *task, int target_node) {
     struct mm_struct *mm;
     struct vm_area_struct *vma;
     struct mattx_migration_req *req;
     struct mattx_fpu_pack fpupack;              // 0041c
+    struct mattx_sig_pack sigpack;              // 0044
     const struct cred *cred; 
     size_t max_payload_size;
     size_t actual_payload_size;
@@ -1255,12 +1476,14 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
     max_payload_size = sizeof(struct mattx_migration_req) + (MAX_VMAS * sizeof(struct mattx_vma_info))
                        + (MAX_FILE_VMAS * sizeof(struct mattx_vma_file))       // 0032: file table behind vmas[]
                        + (MAX_FDS * sizeof(struct mattx_fd_file))              // 0035: fd table behind the file table
+                       + MATTX_SIG_EXT_MAX                                     // 0044: the signal extension behind the FPU extension
                        + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
     
     // FIX: Use kvzalloc to prevent fragmentation failures!
     req = kvzalloc(max_payload_size, GFP_KERNEL);
     if (!req) return;
     mattx_fpu_pack_init(&fpupack, (char *)req + max_payload_size - MATTX_FPU_EXT_MAX);
+    mattx_sig_pack_init(&sigpack);
 
     mattx_dbg("[EXTRACT] Initiating state capture for PID %d (%s)...\n", task->pid, task->comm);
 
@@ -1397,6 +1620,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
             // freeze earlier in this function), so its FPU context is
             // safely resident in memory, not live in hardware registers.
             mattx_fpu_pack_add(&fpupack, threads[i], "EXTRACT");
+            mattx_sig_pack_add(&sigpack, threads[i]);      // 0044: blocked mask (the dispositions are per process)
 
             if (threads[i] == task && access_process_vm(task, t_regs->ip, rip_buf, 8, FOLL_FORCE) == 8) {
                 mattx_dbg("[DEBUG] Mother Source RIP (0x%lx) contains: %8ph\n", (unsigned long)t_regs->ip, rip_buf);
@@ -1482,6 +1706,9 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
     actual_payload_size += mattx_fpu_pack_place(&fpupack, (char *)req + actual_payload_size);
     mattx_dbg("[EXTRACT] %u FPU image(s) travel behind the blueprint, message is %zu bytes\n", fpupack.count, actual_payload_size);
 
+    // 0044: the signal dispositions and blocked masks go right behind the FPU images (the stub is never sent them)
+    actual_payload_size += mattx_sig_pack_place(&sigpack, task, (char *)req + actual_payload_size, "EXTRACT");
+
     // FIX: Use kvfree and kvmalloc!
     if (local_migration_req) kvfree(local_migration_req);
     local_migration_req = kvmalloc(actual_payload_size, GFP_KERNEL);
@@ -1531,6 +1758,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     struct vm_area_struct *vma;
     struct mattx_migration_req *req;
     struct mattx_fpu_pack fpupack;              // 0041c
+    struct mattx_sig_pack sigpack;              // 0044
     size_t max_payload_size;
     size_t actual_payload_size;
     int vma_count = 0;
@@ -1549,12 +1777,14 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
       
     max_payload_size = sizeof(struct mattx_migration_req) + (MAX_VMAS * sizeof(struct mattx_vma_info))
                        + (MAX_FDS * sizeof(struct mattx_fd_file))              // 0035: offsets of the files opened here, behind vmas[]
+                       + MATTX_SIG_EXT_MAX                                     // 0044: the signal extension behind the FPU extension
                        + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
     
     // FIX: Use kvzalloc!
     req = kvzalloc(max_payload_size, GFP_KERNEL);
     if (!req) return;
     mattx_fpu_pack_init(&fpupack, (char *)req + max_payload_size - MATTX_FPU_EXT_MAX);
+    mattx_sig_pack_init(&sigpack);
 
     mattx_dbg("[EXTRACT] Initiating RETURN state capture for Surrogate PID %d...\n", task->pid);
 
@@ -1650,6 +1880,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
             // Capture FPU/SSE/AVX state on return! See the forward-path
             // capture above for why this is needed.
             mattx_fpu_pack_add(&fpupack, threads[i], "RETURN");
+            mattx_sig_pack_add(&sigpack, threads[i]);      // 0044: blocked mask (the dispositions are per process)
         }
         put_task_struct(threads[i]);
     }
@@ -1720,6 +1951,9 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     // 0041c: the FPU images go right behind the fd table (see the forward path)
     actual_payload_size += mattx_fpu_pack_place(&fpupack, (char *)req + actual_payload_size);
     mattx_dbg("[EXTRACT] %u FPU image(s) travel home behind the return blueprint, message is %zu bytes\n", fpupack.count, actual_payload_size);
+
+    // 0044: the signal dispositions and blocked masks go right behind the FPU images (the stub is never sent them)
+    actual_payload_size += mattx_sig_pack_place(&sigpack, task, (char *)req + actual_payload_size, "RETURN");
 
     // FIX: Use kvfree and kvmalloc!
     if (local_migration_req) kvfree(local_migration_req);

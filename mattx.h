@@ -480,6 +480,48 @@ struct mattx_fpu_pack {
     u32 count;
 };
 
+/*
+ * 0044: THE SIGNAL EXTENSION of a blueprint.
+ *
+ * The signal DISPOSITIONS (sigaction table: handler, flags, restorer, mask of the 64 signals) and the BLOCKED mask
+ * of every thread are kernel state of the task, not memory: they do not travel with the pages. glibc installs its
+ * SIGCANCEL handler lazily at the first pthread_cancel() and remembers that in memory (init_sigcancel), so after a
+ * migration the pages say "installed" while the new task has no handler: the next cancel signal kills the process
+ * (signal 32), and a handler set before the migration (SIGABRT, SIGSEGV ...) is gone on the other side.
+ *
+ * The extension sits right behind the FPU extension (the stub is never sent it, see struct mattx_fpu_ext_hdr):
+ *
+ *   [ ... | FPU extension | struct mattx_sig_ext_hdr | 64 x mattx_sig_ext_act | nthreads x mattx_sig_ext_thr ]
+ *
+ * Handler and restorer addresses are valid on the target: both sides run the same memory image.
+ */
+#define MATTX_SIG_EXT_MAGIC 0x3047534dU     // "MSG0"
+#define MATTX_SIG_COUNT     64              // _NSIG on x86-64
+struct mattx_sig_ext_hdr {
+    u32 magic;
+    u32 nthreads;
+} __attribute__((packed));
+struct mattx_sig_ext_act {                  // one signal: struct k_sigaction
+    u64 handler;
+    u64 flags;
+    u64 restorer;
+    u64 mask;
+} __attribute__((packed));
+struct mattx_sig_ext_thr {                  // one thread, found by the TID it had on the source node
+    u32 tid;
+    u32 pad;
+    u64 blocked;
+} __attribute__((packed));
+#define MATTX_SIG_EXT_MAX (sizeof(struct mattx_sig_ext_hdr) + MATTX_SIG_COUNT * sizeof(struct mattx_sig_ext_act) + \
+                           MAX_GANG_THREADS * sizeof(struct mattx_sig_ext_thr))
+
+// The blocked masks are collected while the threads are pinned (the capture holds a reference), placed at the end.
+struct mattx_sig_pack {
+    u32 count;
+    u32 tid[MAX_GANG_THREADS];
+    u64 blocked[MAX_GANG_THREADS];
+};
+
 
 
 struct mattx_page_header {
@@ -2527,6 +2569,11 @@ void mattx_fpu_pack_init(struct mattx_fpu_pack *p, void *scratch);              
 void mattx_fpu_pack_add(struct mattx_fpu_pack *p, struct task_struct *t, const char *tag);          // 0041c: whole XSAVE image of t, or loudly none
 size_t mattx_fpu_pack_place(struct mattx_fpu_pack *p, void *dst);                                   // 0041c: header + entries to dst, returns the bytes
 bool mattx_fpu_restore(struct task_struct *t, const struct mattx_migration_req *req, size_t req_len, int t_idx, const char *tag); // 0041a/c: validated restore into the fpstate of t
+void mattx_sig_pack_init(struct mattx_sig_pack *p);                                                  // 0044
+void mattx_sig_pack_add(struct mattx_sig_pack *p, struct task_struct *t);                             // 0044: TID + blocked mask of t
+size_t mattx_sig_pack_place(struct mattx_sig_pack *p, struct task_struct *task, void *dst, const char *tag); // 0044: extension to dst, returns the bytes
+bool mattx_sig_restore_actions(struct task_struct *task, const struct mattx_migration_req *req, size_t req_len, const char *tag); // 0044: sigaction table into the process of task
+bool mattx_sig_restore_thread(struct task_struct *t, const struct mattx_migration_req *req, size_t req_len, int t_idx, const char *tag); // 0044: blocked mask of thread t_idx into t
 void mattx_homecomer_register(pid_t tgid); // 0041b: a process that was recalled home: its death is recorded (Black Box)
 void mattx_watcher_kick(void); // The Funeral Bell: a guest is about to die, the Guest Watcher looks at once
 void mattx_capture_and_send_state(struct task_struct *task, int target_node);

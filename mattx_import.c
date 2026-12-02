@@ -382,6 +382,10 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
             }
         }        
 
+        // 0044: the signal dispositions of the source process (handlers installed there, e.g. glibc's SIGCANCEL at the first
+        // pthread_cancel) -- kernel state that the pages do not carry
+        mattx_sig_restore_actions(hijacked_stub_task, pending_migration, pending_migration_len, "IMPORT");
+
         // --- GANG INJECTION ---
         int t_idx = 0;
         pid_t fixup_tids[MAX_GANG_THREADS]; // local tids, for the clock-offset fixup registered below
@@ -408,6 +412,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                     // SIGCONT'd below), so its FPU context is safely
                     // resident in memory, not live in hardware registers.
                     mattx_fpu_restore(t, pending_migration, pending_migration_len, t_idx, "IMPORT");
+                    mattx_sig_restore_thread(t, pending_migration, pending_migration_len, t_idx, "IMPORT");   // 0044
                 }
 
                 // Child Comm Fix! ---
@@ -1088,6 +1093,9 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
         }
 
 
+        // 0044: same on the way home: the Deputy gets the dispositions the process has now (see the forward path)
+        mattx_sig_restore_actions(hijacked_stub_task, pending_migration, pending_migration_len, "RECALL");
+
         // --- GANG RETURN INJECTION ---
         rcu_read_lock();
         for_each_thread(hijacked_stub_task, t) {
@@ -1118,6 +1126,7 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
                     // Restore FPU/SSE/AVX state on return! See the matching
                     // capture side in mattx_migr.c for why this is needed.
                     mattx_fpu_restore(t, pending_migration, pending_migration_len, t_idx, "RECALL");
+                    mattx_sig_restore_thread(t, pending_migration, pending_migration_len, t_idx, "RECALL");   // 0044
                 }
 
                 // Child Comm Fix on Return! ---
