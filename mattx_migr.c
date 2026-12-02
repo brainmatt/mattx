@@ -1289,7 +1289,7 @@ void mattx_sig_pack_add(struct mattx_sig_pack *p, struct task_struct *t)
 size_t mattx_sig_pack_place(struct mattx_sig_pack *p, struct task_struct *task, void *dst, const char *tag)
 {
     struct mattx_sig_ext_hdr hdr = { .magic = MATTX_SIG_EXT_MAGIC, .nthreads = p->count };
-    struct mattx_sig_ext_act act[MATTX_SIG_COUNT];
+    struct mattx_sig_ext_act act;
     struct mattx_sig_ext_thr thr;
     struct sighand_struct *sh;
     unsigned long flags;
@@ -1304,21 +1304,23 @@ size_t mattx_sig_pack_place(struct mattx_sig_pack *p, struct task_struct *task, 
         printk(KERN_WARNING "MattX:[%s] PID %d has no sighand: its signal dispositions are NOT carried\n", tag, task->pid);
         return 0;
     }
+    // The table goes straight into the message (a stack copy of the 64 entries would be 2 KB): dst is a plain kernel
+    // buffer, writing into it under siglock does not sleep.
+    memcpy(out, &hdr, sizeof(hdr));
+    out += sizeof(hdr);
     for (i = 0; i < MATTX_SIG_COUNT; i++) {
         const struct k_sigaction *ka = &sh->action[i];
 
-        act[i].handler  = (u64)(unsigned long)ka->sa.sa_handler;
-        act[i].flags    = ka->sa.sa_flags;
-        act[i].restorer = (u64)(unsigned long)ka->sa.sa_restorer;
-        act[i].mask     = ka->sa.sa_mask.sig[0];
-        mattx_sig_handler_masks(act[i].handler, i, &caught, &ignored);
+        act.handler  = (u64)(unsigned long)ka->sa.sa_handler;
+        act.flags    = ka->sa.sa_flags;
+        act.restorer = (u64)(unsigned long)ka->sa.sa_restorer;
+        act.mask     = ka->sa.sa_mask.sig[0];
+        memcpy(out, &act, sizeof(act));
+        out += sizeof(act);
+        mattx_sig_handler_masks(act.handler, i, &caught, &ignored);
     }
     mattx_sigunlock(sh, flags);
 
-    memcpy(out, &hdr, sizeof(hdr));
-    out += sizeof(hdr);
-    memcpy(out, act, sizeof(act));
-    out += sizeof(act);
     for (i = 0; i < p->count; i++) {
         memset(&thr, 0, sizeof(thr));
         thr.tid = p->tid[i];
