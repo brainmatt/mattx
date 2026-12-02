@@ -1951,7 +1951,7 @@ static void mattx_open_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037b: a cancelled open restarts (an open that finished is handed back)
     kfree(req);
     kfree(tw);
 }
@@ -2367,9 +2367,9 @@ static void mattx_unlinkat_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: unlinkat('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -2624,9 +2624,9 @@ static void mattx_mkdirat_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: mkdirat('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -2876,9 +2876,9 @@ static void mattx_renameat2_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: renameat2('%s' -> '%s') woke up: %ld (req %u)\n", current->pid, oldp, newp, ret, t->req_id);
 done:
@@ -3112,9 +3112,9 @@ static void mattx_linkat_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: linkat('%s' -> '%s') woke up: %ld (req %u)\n", current->pid, oldp, newp, ret, t->req_id);
 done:
@@ -3333,9 +3333,9 @@ static void mattx_symlinkat_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: symlinkat('%s' -> '%s') woke up: %ld (req %u)\n", current->pid, linkp, targetp, ret, t->req_id);
 done:
@@ -3561,9 +3561,9 @@ static void mattx_chmod_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: fchmodat2('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -3796,9 +3796,9 @@ static void mattx_chown_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: fchownat('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -3972,9 +3972,9 @@ static void mattx_truncate_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: truncate('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -4174,9 +4174,9 @@ static void mattx_utimensat_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: utimensat('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -4348,9 +4348,9 @@ static void mattx_chdir_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: chdir('%s') woke up: %ld (req %u)\n", current->pid, req->path, ret, t->req_id);
 done:
@@ -4504,9 +4504,9 @@ static void mattx_fchdir_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
-        ret = t->retval;
+        ret = mattx_ticket_errno(t->retval);    // 0038: the final answer of a cancelled request is -EINTR: restart
     else
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
 
     mattx_dbg("[RPC] Thread %d: fchdir(fd %d) woke up: %ld (req %u)\n", current->pid, tw->fd, ret, t->req_id);
 done:
@@ -4660,11 +4660,11 @@ static void mattx_getcwd_tw_fn(struct callback_head *cb) {
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still hands back the
     // real result if the home node had already done it; otherwise the system call is restarted.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
-        ret = -ERESTARTSYS;
+        ret = mattx_ticket_errno(-EINTR);       // 0038: -ERESTARTSYS only if something restarts it (else errno 512)
         goto done;
     }
 
-    ret = t->retval;
+    ret = mattx_ticket_errno(t->retval);        // 0038: the final answer of a cancelled request is -EINTR: restart
     if (ret > 0) {
         if (!t->data || (size_t)ret > t->data_len || (unsigned long)ret > tw->size)
             ret = -EIO;
@@ -4910,7 +4910,7 @@ static void mattx_connect_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037a: a cancelled connect restarts (the handshake keeps running)
     kfree(tw);
 }
 
@@ -5312,7 +5312,7 @@ static void mattx_sendto_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! sendto on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037a: nothing sent and interrupted: restart
     kfree(tw);
 }
 
@@ -5523,7 +5523,7 @@ static void mattx_recvfrom_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! recvfrom on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037a: nothing received and interrupted: restart
     kfree(tw);
 }
 
@@ -5779,7 +5779,7 @@ static void mattx_accept_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037a: nothing accepted and interrupted: restart
     kfree(tw);
 }
 
@@ -6002,7 +6002,7 @@ static void mattx_poll_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno_nohand(ret, tw->timeout);    // 0037c: poll() without a timeout restarts
     kfree(tw);
 }
 
@@ -6356,7 +6356,7 @@ static void mattx_select_tw_fn(struct callback_head *cb) {
 
     if (!ret)
         ret = mattx_select_core(tw, timeout_ms);
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno_nohand(ret, timeout_ms);     // 0037c: select() without a timeout restarts
     kfree(tw);
 }
 
@@ -6523,7 +6523,7 @@ static void mattx_pselect6_tw_fn(struct callback_head *cb) {
 
     if (!ret)
         ret = mattx_select_core(tw, timeout_ms);
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno_nohand(ret, timeout_ms);     // 0037c: pselect6() without a timeout restarts
     kfree(tw);
 }
 
@@ -7408,7 +7408,7 @@ static void mattx_epoll_wait_tw_fn(struct callback_head *cb) {
 done:    
     mattx_epoll_pending_del(p);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno_nohand(ret, tw->timeout);    // 0037d: epoll_wait() without a timeout restarts
     kfree(tw);
 }
 
@@ -7796,7 +7796,7 @@ static void mattx_sendmsg_tw_fn(struct callback_head *cb) {
     struct mattx_sendmsg_tw *tw = container_of(cb, struct mattx_sendmsg_tw, cb);
     struct pt_regs *regs = task_pt_regs(current);
 
-    regs->ax = mattx_sendmsg_do(tw);
+    regs->ax = mattx_ticket_errno(mattx_sendmsg_do(tw));    // 0037a
     kfree(tw);
 }
 
@@ -7948,7 +7948,7 @@ static void mattx_sendmmsg_tw_fn(struct callback_head *cb) {
     }
 
     // Like __sys_sendmmsg(): the datagrams sent win over the error that stopped the loop
-    regs->ax = done ? (long)done : err;
+    regs->ax = done ? (long)done : mattx_ticket_errno(err);     // 0037a
     mattx_dbg("[RPC] Illusion Complete! sendmmsg on Ghost FD sent %u datagrams, returned %ld (thread %d)\n",
               done, (long)regs->ax, current->pid);
     kfree(tw);
@@ -8229,7 +8229,7 @@ static void mattx_recvmsg_tw_fn(struct callback_head *cb) {
     struct mattx_recvmsg_tw *tw = container_of(cb, struct mattx_recvmsg_tw, cb);
     struct pt_regs *regs = task_pt_regs(current);
 
-    regs->ax = mattx_recvmsg_do(tw);
+    regs->ax = mattx_ticket_errno(mattx_recvmsg_do(tw));    // 0037a
     kfree(tw);
 }
 
@@ -8416,7 +8416,7 @@ static void mattx_recvmmsg_tw_fn(struct callback_head *cb) {
     }
 
     // Like __sys_recvmmsg(): the datagrams received win over the error that stopped the loop
-    regs->ax = done ? (long)done : err;
+    regs->ax = done ? (long)done : mattx_ticket_errno(err);     // 0037a
     mattx_dbg("[RPC] Illusion Complete! recvmmsg on Ghost FD received %u datagrams, returned %ld (thread %d)\n",
               done, (long)regs->ax, current->pid);
 out:
@@ -8574,11 +8574,60 @@ static int pre_handler_send_signal(struct kprobe *p, struct pt_regs *regs) {
  */
 static struct kprobe do_group_exit_kprobe;
 
+/*
+ * 0041b: THE BLACK BOX (VM1): the real fate of a process that was recalled home.
+ *
+ * The Funeral Recorder above only knows Surrogates (guest_registry on the remote node). Once a process is home again
+ * it runs natively, and when it dies there -- killed by a signal that the kernel raised itself (a failed FPU restore,
+ * a bad page) or by its own exit_group() -- not a single MattX line said so: the parent just saw it vanish
+ * ("[Master] Worker finished" in threadtest). A recalled process is entered here by mattx_homecomer_register()
+ * when it wakes up at home; do_group_exit() sees every way a thread group dies (exit_group() with (code & 0xff) << 8,
+ * get_signal() with the number of the fatal signal), so the first death of a homecomer is logged with its wait
+ * status and the user-space RIP/RSP it died at. The entry is dropped when it fires. A small ring is enough: it
+ * only has to survive until the process dies, and a recycled slot just forgets the oldest homecomer.
+ */
+#define MATTX_HOMECOMERS 64
+static pid_t mattx_homecomers[MATTX_HOMECOMERS];
+static atomic_t mattx_homecomer_next = ATOMIC_INIT(0);
+
+void mattx_homecomer_register(pid_t tgid) {
+    unsigned int slot = (unsigned int)atomic_inc_return(&mattx_homecomer_next) % MATTX_HOMECOMERS;
+    int i;
+
+    // a process that is recalled again is already in the ring: do not enter it twice
+    for (i = 0; i < MATTX_HOMECOMERS; i++)
+        if (READ_ONCE(mattx_homecomers[i]) == tgid)
+            return;
+    WRITE_ONCE(mattx_homecomers[slot], tgid);
+}
+
+static bool mattx_homecomer_take(pid_t tgid) {
+    int i;
+
+    for (i = 0; i < MATTX_HOMECOMERS; i++)
+        if (READ_ONCE(mattx_homecomers[i]) == tgid && cmpxchg(&mattx_homecomers[i], tgid, 0) == tgid)
+            return true;
+    return false;
+}
+
 static int pre_handler_do_group_exit(struct kprobe *p, struct pt_regs *regs) {
     struct signal_struct *sig = current->signal;
     int status = (int)regs->di;
     bool recorded = false;
     int i;
+
+    if (mattx_homecomer_take(current->tgid)) {
+        struct pt_regs *ur = task_pt_regs(current);
+        int bb_status = status;
+
+        if (READ_ONCE(sig->flags) & SIGNAL_GROUP_EXIT)
+            bb_status = READ_ONCE(sig->group_exit_code);
+        mattx_dbg("[BLACKBOX] Recalled process TGID %d (%s) dies: wait status 0x%x (%s %d), seen by TID %d, %d thread(s) alive, user RIP 0x%lx RSP 0x%lx\n",
+                  current->tgid, current->comm, bb_status,
+                  (bb_status & 0x7f) ? "killed by signal" : "exit code", (bb_status & 0x7f) ? (bb_status & 0x7f) : ((bb_status >> 8) & 0xff),
+                  current->pid, get_nr_threads(current),
+                  ur ? ur->ip : 0UL, ur ? ur->sp : 0UL);
+    }
 
     if (!READ_ONCE(guest_count))                   /* a node without guests: nothing to record */
         return 0;
@@ -8828,7 +8877,7 @@ static void mattx_setlkw_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! F_SETLKW on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037b: a cancelled F_SETLKW restarts, like the native one
     kfree(req);
     kfree(tw);
 }
@@ -9459,7 +9508,7 @@ static void mattx_inotify_rm_watch_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037b
     kfree(tw);
 }
 
@@ -9603,7 +9652,7 @@ static void mattx_inotify_add_watch_tw_fn(struct callback_head *cb) {
 done:
     mattx_ticket_del(t);
 out:
-    regs->ax = ret;
+    regs->ax = mattx_ticket_errno(ret);       // 0037b
     kfree(tw);
 }
 
