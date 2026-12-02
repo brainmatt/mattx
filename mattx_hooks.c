@@ -8610,6 +8610,101 @@ static bool mattx_homecomer_take(pid_t tgid) {
     return false;
 }
 
+/*
+ * 0043: THE BLACK BOX STACK PEEK (VM1): who killed the recalled process?
+ *
+ * The Black Box line above is written by the FIRST thread of the group that reaches do_group_exit(). That is not
+ * necessarily the thread that raised the signal: a core-dumping signal (SIGABRT, SIGSEGV, ...) makes the raising
+ * thread kill all the others (zap_threads()) and a victim can get there first -- its RIP/RSP are those of a bystander.
+ *
+ * do_coredump() is called by the thread that dequeued the fatal signal, before anybody is killed. For a recalled
+ * process (still in the Black Box ring: peek, do NOT take) we log, from the raising thread:
+ *   - the signal, si_code, si_pid and the user RIP/RSP/RAX/ORIG_AX
+ *   - every other thread of the gang with state, RIP/RSP/RAX/ORIG_AX (those of a thread that is running right now
+ *     are only the values of its last kernel entry)
+ *   - the top of the user stack and every word of the next 2 KB that points into an EXECUTABLE VMA: a poor man's
+ *     backtrace (return addresses plus stale ones). After a recall the VMAs are anonymous, so the offset is
+ *     relative to the VMA start; the library base follows from the VMA list of the return pipeline in the VM2 log.
+ * It runs in a kprobe (atomic): trylock only, no sleeping, no faulting user copies.
+ */
+#define MATTX_PEEK_TOP      4
+#define MATTX_PEEK_WORDS    256
+#define MATTX_PEEK_HITS     24
+
+static struct kprobe do_coredump_kprobe;
+static bool do_coredump_kprobe_ok;
+
+static bool mattx_homecomer_peek(pid_t tgid) {
+    int i;
+
+    for (i = 0; i < MATTX_HOMECOMERS; i++)
+        if (READ_ONCE(mattx_homecomers[i]) == tgid)
+            return true;
+    return false;
+}
+
+static int pre_handler_do_coredump(struct kprobe *p, struct pt_regs *regs) {
+    const kernel_siginfo_t *si = (const kernel_siginfo_t *)regs->di;
+    struct pt_regs *ur;
+    struct mm_struct *mm;
+    struct task_struct *t;
+    unsigned long w;
+    int i, hits = 0;
+
+    if (!si || !mattx_homecomer_peek(current->tgid))
+        return 0;
+
+    ur = task_pt_regs(current);
+    if (!ur)
+        return 0;
+
+    mattx_dbg("[BLACKBOX] PEEK: signal %d (si_code %d, si_pid %d) raised in TID %d (%s) of recalled TGID %d: user RIP 0x%lx RSP 0x%lx RAX 0x%lx ORIG_AX 0x%lx\n",
+              si->si_signo, si->si_code, si->si_pid, current->pid, current->comm, current->tgid,
+              ur->ip, ur->sp, ur->ax, ur->orig_ax);
+
+    rcu_read_lock();
+    for_each_thread(current, t) {
+        struct pt_regs *tr;
+
+        if (t == current || !READ_ONCE(t->stack))
+            continue;
+        tr = task_pt_regs(t);
+        if (!tr)
+            continue;
+        mattx_dbg("[BLACKBOX] PEEK: thread TID %d state 0x%x: RIP 0x%lx RSP 0x%lx RAX 0x%lx ORIG_AX 0x%lx\n",
+                  t->pid, READ_ONCE(t->__state), tr->ip, tr->sp, tr->ax, tr->orig_ax);
+    }
+    rcu_read_unlock();
+
+    mm = current->mm;
+    if (!mm)
+        return 0;
+    if (!mmap_read_trylock(mm)) {
+        mattx_dbg("[BLACKBOX] PEEK: mmap lock busy, no stack peek\n");
+        return 0;
+    }
+
+    for (i = 0; i < MATTX_PEEK_WORDS && hits < MATTX_PEEK_HITS; i++) {
+        unsigned long addr = ur->sp + (unsigned long)i * sizeof(w);
+        struct vm_area_struct *vma;
+
+        if (copy_from_user_nofault(&w, (const void __user *)addr, sizeof(w)))
+            break;
+        if (i < MATTX_PEEK_TOP)
+            mattx_dbg("[BLACKBOX] PEEK: [RSP+0x%x] = 0x%lx\n", i * 8, w);
+
+        vma = find_vma(mm, w);
+        if (vma && vma->vm_start <= w && (vma->vm_flags & VM_EXEC)) {
+            mattx_dbg("[BLACKBOX] PEEK: [RSP+0x%x] = 0x%lx in exec VMA 0x%lx-0x%lx (+0x%lx, flags 0x%lx, %s)\n",
+                      i * 8, w, vma->vm_start, vma->vm_end, w - vma->vm_start, vma->vm_flags,
+                      vma->vm_file ? "file" : "anon");
+            hits++;
+        }
+    }
+    mmap_read_unlock(mm);
+    return 0;
+}
+
 static int pre_handler_do_group_exit(struct kprobe *p, struct pt_regs *regs) {
     struct signal_struct *sig = current->signal;
     int status = (int)regs->di;
@@ -11728,6 +11823,14 @@ int mattx_hooks_init(void) {
     ret = register_kprobe(&do_group_exit_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kprobe failed for do_group_exit, returned %d (the exit status of a Surrogate is only found if its zombie is still around, else its Deputy gets SIGKILL)\n", ret);
 
+    // --- 0043: THE BLACK BOX STACK PEEK ---
+    memset(&do_coredump_kprobe, 0, sizeof(do_coredump_kprobe));
+    do_coredump_kprobe.symbol_name = "do_coredump";
+    do_coredump_kprobe.pre_handler = pre_handler_do_coredump;
+    ret = register_kprobe(&do_coredump_kprobe);
+    if (ret < 0) printk(KERN_ERR "MattX: register_kprobe failed for do_coredump, returned %d (no stack peek for a recalled process that dies by a core-dumping signal)\n", ret);
+    else do_coredump_kprobe_ok = true;
+
     // DSM - shared memory syscalls
     memset(&shmget_kprobe, 0, sizeof(shmget_kprobe)); shmget_kprobe.kp.symbol_name = "__x64_sys_shmget";
     shmget_kprobe.entry_handler = entry_handler_shmget; shmget_kprobe.handler = ret_handler_shmget;
@@ -11819,6 +11922,7 @@ void mattx_hooks_exit(void) {
     unregister_kprobe(&wake_up_new_task_kprobe);
     unregister_kprobe(&send_signal_kprobe);
     unregister_kprobe(&do_group_exit_kprobe);
+    if (do_coredump_kprobe_ok) unregister_kprobe(&do_coredump_kprobe);
 
     unregister_die_notifier(&mattx_die_notifier);
 

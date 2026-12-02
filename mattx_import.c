@@ -1096,6 +1096,9 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
                 struct pt_regs *t_regs = task_pt_regs(t);
                 if (t_regs) {
                     memcpy(t_regs, &pending_migration->threads[t_idx].regs, sizeof(struct pt_regs));
+                    mattx_dbg("[RECALL] Inject TID %d <- remote TID %u: RIP 0x%lx RSP 0x%lx RAX 0x%lx ORIG_AX 0x%lx FLAGS 0x%lx\n",
+                              t->pid, (unsigned int)pending_migration->threads[t_idx].tid,
+                              t_regs->ip, t_regs->sp, t_regs->ax, t_regs->orig_ax, t_regs->flags);
 
                     // TLS Hardware Sync on Return! ---
                     t->thread.fsbase = pending_migration->threads[t_idx].fsbase;
