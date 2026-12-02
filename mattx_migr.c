@@ -908,6 +908,168 @@ static bool mattx_task_capturable(struct task_struct *task)
 }
 
 /*
+ * 0042a: the quiescence gate.
+ *
+ * Capturing a gang while one of its threads is in the middle of pthread_cancel()/pthread_join() teardown loses
+ * kernel signal state (the Blueprint carries no pending signals): the SIGCANCEL queued on a frozen Surrogate thread
+ * dies with the Surrogate, and the process comes home with a half cancelled thread that aborts (SIGABRT, Black Box
+ * wait status 0x6). So: before the freeze, wait until the gang is quiet.
+ *
+ * "In flux" means, for any thread of the gang:
+ *   EXITING : PF_EXITING / exit_state set (a thread is on its way out)
+ *   RTSIG   : a glibc/musl internal real-time signal (32 SIGCANCEL/SIGTIMER, 33 SIGSETXID/cancel, 34 musl syncall)
+ *             is pending on the thread or on the process
+ * A gang that is quiet on the very first look costs nothing (no sleep). A gang in flux is polled every 20 ms and
+ * released after 3 consecutive quiet polls. A group exit (SIGNAL_GROUP_EXIT) is never waited for: the capture
+ * itself notices it. After gate_timeout_ms the migration goes ahead anyway (and says so loudly).
+ */
+#define MATTX_GATE_POLL_MS      20
+#define MATTX_GATE_QUIET_POLLS  3
+#define MATTX_GATE_LOG_MS       500
+#define MATTX_GATE_SIGBIT(n)    (1UL << ((n) - 1))
+#define MATTX_GATE_RTSIG_MASK   (MATTX_GATE_SIGBIT(32) | MATTX_GATE_SIGBIT(33) | MATTX_GATE_SIGBIT(34))
+
+static unsigned int gate_timeout_ms = 5000;
+module_param_named(gate_timeout_ms, gate_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(gate_timeout_ms, "Max ms to wait for a gang in teardown (exiting threads, pending cancel signals) to settle before a migration/recall capture (0 = gate off)");
+
+enum { MATTX_FLUX_EXITING = 1, MATTX_FLUX_RTSIG = 2, MATTX_FLUX_GROUP_EXIT = 4 };
+
+struct mattx_flux {
+    unsigned int why;       // MATTX_FLUX_* bits seen
+    int n_exiting;
+    int n_rtsig;
+    pid_t first_tid;        // first offending thread
+    char first_comm[TASK_COMM_LEN];
+    unsigned long first_pend; // its pending mask | shared mask
+    unsigned int first_state;
+};
+
+/* Look at every thread of the gang once. Returns true when something is in flux. */
+static bool mattx_gang_flux(struct task_struct *task, struct mattx_flux *f)
+{
+    struct task_struct *t;
+    unsigned long shared;
+
+    memset(f, 0, sizeof(*f));
+
+    rcu_read_lock();
+    if (task->signal && (READ_ONCE(task->signal->flags) & SIGNAL_GROUP_EXIT))
+        f->why |= MATTX_FLUX_GROUP_EXIT;
+    shared = task->signal ? READ_ONCE(task->signal->shared_pending.signal.sig[0]) : 0;
+
+    for_each_thread(task, t) {
+        unsigned long pend = READ_ONCE(t->pending.signal.sig[0]) | shared;
+        unsigned int why = 0;
+
+        if ((READ_ONCE(t->flags) & PF_EXITING) || READ_ONCE(t->exit_state)) {
+            why |= MATTX_FLUX_EXITING;
+            f->n_exiting++;
+        }
+        if (pend & MATTX_GATE_RTSIG_MASK) {
+            why |= MATTX_FLUX_RTSIG;
+            f->n_rtsig++;
+        }
+        if (why) {
+            f->why |= why;
+            if (!f->first_tid) {
+                f->first_tid = t->pid;
+                memcpy(f->first_comm, t->comm, TASK_COMM_LEN);
+                f->first_pend = pend;
+                f->first_state = READ_ONCE(t->__state);
+            }
+        }
+    }
+    rcu_read_unlock();
+
+    return !!(f->why & (MATTX_FLUX_EXITING | MATTX_FLUX_RTSIG));
+}
+
+static void mattx_gang_flux_log(const char *tag, const char *what, struct task_struct *task,
+                                struct mattx_flux *f, unsigned int waited_ms)
+{
+    mattx_dbg("[GATE] %s PID %d: %s after %u ms: exiting=%d rtsig=%d first TID %d (%s) state 0x%x pending 0x%lx\n",
+              tag, task->tgid, what, waited_ms, f->n_exiting, f->n_rtsig, f->first_tid, f->first_comm,
+              f->first_state, f->first_pend);
+}
+
+/*
+ * Called right before mattx_freeze_task_safely(), by both capture paths ("EXTRACT" = forward, "RETURN" = recall).
+ * Never fails: the worst case is the old behaviour after gate_timeout_ms.
+ */
+static void mattx_gang_quiesce(struct task_struct *task, const char *tag)
+{
+    struct mattx_flux f;
+    unsigned int waited = 0, next_log = MATTX_GATE_LOG_MS, quiet = 0;
+    bool was_in_flux = false;
+
+    if (!gate_timeout_ms || !mattx_task_capturable(task))
+        return;
+
+    for (;;) {
+        bool flux = mattx_gang_flux(task, &f);
+
+        if (f.why & MATTX_FLUX_GROUP_EXIT) {
+            mattx_dbg("[GATE] %s PID %d: group exit in progress, not waiting\n", tag, task->tgid);
+            return;
+        }
+        if (!mattx_task_capturable(task))
+            return;
+
+        if (!flux) {
+            if (!was_in_flux)
+                return;                 // quiet on the first look: zero cost
+            if (++quiet >= MATTX_GATE_QUIET_POLLS) {
+                mattx_dbg("[GATE] %s PID %d: gang settled after %u ms, capturing\n", tag, task->tgid, waited);
+                return;
+            }
+        } else {
+            quiet = 0;
+            if (!was_in_flux) {
+                was_in_flux = true;
+                mattx_gang_flux_log(tag, "gang in flux, holding the capture", task, &f, waited);
+            } else if (waited >= next_log) {
+                mattx_gang_flux_log(tag, "still in flux", task, &f, waited);
+                next_log += MATTX_GATE_LOG_MS;
+            }
+            if (waited >= gate_timeout_ms) {
+                mattx_gang_flux_log(tag, "WARNING: still in flux, timeout, going ahead anyway", task, &f, waited);
+                printk(KERN_WARNING "MattX: [GATE] %s PID %d still in flux after %u ms, capturing anyway\n",
+                       tag, task->tgid, waited);
+                return;
+            }
+        }
+        msleep(MATTX_GATE_POLL_MS);
+        waited += MATTX_GATE_POLL_MS;
+    }
+}
+
+/*
+ * 0042b: the same predicate on the FROZEN gang, log only (no behaviour change). If the gate let something through
+ * (a thread started its teardown between the gate and the freeze), this line names the thread, so the microscope
+ * can tell "gate too early" from "signal state lost for another reason".
+ */
+static void mattx_gang_flux_report(struct task_struct *task, const char *tag)
+{
+    struct task_struct *t;
+    unsigned long shared;
+
+    rcu_read_lock();
+    shared = task->signal ? READ_ONCE(task->signal->shared_pending.signal.sig[0]) : 0;
+    for_each_thread(task, t) {
+        unsigned long own = READ_ONCE(t->pending.signal.sig[0]);
+        bool ex = (READ_ONCE(t->flags) & PF_EXITING) || READ_ONCE(t->exit_state);
+
+        if (ex || ((own | shared) & MATTX_GATE_RTSIG_MASK))
+            mattx_dbg("[GATE] %s PID %d: after the freeze TID %d (%s) is %s%s state 0x%x pending 0x%lx shared 0x%lx -- NOT quiet, this state is not carried in the Blueprint\n",
+                      tag, task->tgid, t->pid, t->comm, ex ? "exiting" : "",
+                      ((own | shared) & MATTX_GATE_RTSIG_MASK) ? " with an RT signal pending" : "",
+                      READ_ONCE(t->__state), own, shared);
+    }
+    rcu_read_unlock();
+}
+
+/*
  * 0041a/0041c: the FPU/SSE/AVX register image of a thread in the blueprint.
  *
  * The image is the raw XSAVE area of the task (fpstate->regs). It is carried COMPLETE or not at all: a truncated
@@ -1102,6 +1264,9 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
 
     mattx_dbg("[EXTRACT] Initiating state capture for PID %d (%s)...\n", task->pid, task->comm);
 
+    // 0042a: let a gang in pthread_cancel/join teardown settle first.
+    mattx_gang_quiesce(task, "EXTRACT");
+
     // Use the Jedi Master Pivot!
     mattx_freeze_task_safely(task);
 
@@ -1199,6 +1364,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
         }
     } while (stable_scans < MATTX_REQUIRED_STABLE_SCANS && --stabilize_retries > 0);
 
+    mattx_gang_flux_report(task, "EXTRACT");   // 0042b (log only)
     req->thread_count = t_count;
     bool gone = false;
     for (int i = 0; i < t_count; i++) {
@@ -1392,6 +1558,9 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
 
     mattx_dbg("[EXTRACT] Initiating RETURN state capture for Surrogate PID %d...\n", task->pid);
 
+    // 0042a: let a gang in pthread_cancel/join teardown settle first.
+    mattx_gang_quiesce(task, "RETURN");
+
     // Use the Jedi Master Pivot!
     mattx_freeze_task_safely(task);
 
@@ -1453,6 +1622,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
         }
     } while (stable_scans < MATTX_REQUIRED_STABLE_SCANS && --stabilize_retries > 0);
 
+    mattx_gang_flux_report(task, "RETURN");    // 0042b (log only)
     req->thread_count = t_count;
     bool gone = false;
     for (int i = 0; i < t_count; i++) {
