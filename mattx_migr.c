@@ -1463,6 +1463,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
     size_t max_payload_size;
     size_t actual_payload_size;
     int vma_count = 0;
+    bool vma_overflow = false;                  // 0046a: more VMAs than the blueprint can carry
     int file_count = 0;                         // 0032: file mappings that go as "map this file" instead of pages
     struct mattx_vma_file *files = NULL;
     char *pathbuf = NULL;
@@ -1652,7 +1653,10 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
         VMA_ITERATOR(vmi, mm, 0);
         for_each_vma(vmi, vma) {
             if (vma_count >= MAX_VMAS) {
-                printk(KERN_ERR "MattX: [EXTRACT] FATAL: Process %d exceeded MAX_VMAS (%d)! Blueprint truncated.\n", task->pid, MAX_VMAS);
+                // 0046a: the walk is in ascending address order, so a truncated list loses the HIGHEST VMAs: the stack,
+                // vvar and vdso. The Surrogate then died on its first access to the stack (212 ping-pongs, MAX_VMAS
+                // reached). A migration with a truncated blueprint is never useful: refuse it below.
+                vma_overflow = true;
                 break;
             }
             req->vmas[vma_count].vm_start = vma->vm_start;
@@ -1686,6 +1690,21 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
             vma_count++;
         }
         mmap_read_unlock(mm);
+
+        if (vma_overflow) {                     // 0046a: refuse instead of migrating a truncated blueprint
+            struct task_struct *th;
+
+            printk(KERN_ERR "MattX:[EXTRACT] FATAL: Process %d (%s) has %d VMAs, more than MAX_VMAS (%d)! Migration REFUSED, nothing was changed: waking PID %d (and its gang) back up.\n",
+                   task->pid, task->comm, mm->map_count, MAX_VMAS, task->pid);
+            kvfree(files);
+            kfree(pathbuf);
+            kvfree(req);
+            rcu_read_lock();
+            for_each_thread(task, th)
+                send_sig(SIGCONT, th, 0);       // the same thaw as the failed blueprint send (mattx#17)
+            rcu_read_unlock();
+            return;
+        }
     }
     
     req->vma_count = vma_count;
@@ -1764,6 +1783,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     size_t max_payload_size;
     size_t actual_payload_size;
     int vma_count = 0;
+    bool vma_overflow = false;                  // 0046a: more VMAs than the blueprint can carry
 
     is_returning = true; 
 
@@ -1915,7 +1935,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
         VMA_ITERATOR(vmi, mm, 0);
         for_each_vma(vmi, vma) {
             if (vma_count >= MAX_VMAS) {
-                printk(KERN_ERR "MattX: [EXTRACT] FATAL: Surrogate %d exceeded MAX_VMAS (%d)! Return Blueprint truncated.\n", task->pid, MAX_VMAS);
+                vma_overflow = true;            // 0046a: see the forward path, a truncated list loses the highest VMAs
                 break;
             }
             req->vmas[vma_count].vm_start = vma->vm_start;
@@ -1936,6 +1956,27 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
             vma_count++;
         }
         mmap_read_unlock(mm);
+
+        if (vma_overflow) {                     // 0046a: refuse the recall instead of sending a truncated blueprint
+            struct task_struct *th;
+
+            printk(KERN_ERR "MattX:[EXTRACT] FATAL: Surrogate %d (%s) has %d VMAs, more than MAX_VMAS (%d)! Recall REFUSED, the process keeps running here: waking PID %d (and its gang) back up.\n",
+                   task->pid, task->comm, mm->map_count, MAX_VMAS, task->pid);
+            kvfree(req);
+            spin_lock(&guest_lock);
+            for (int i = 0; i < guest_count; i++) {
+                if (guest_registry[i].local_pid == task->pid) {
+                    guest_registry[i].is_migrating = false;
+                    break;
+                }
+            }
+            spin_unlock(&guest_lock);
+            rcu_read_lock();
+            for_each_thread(task, th)
+                send_sig(SIGCONT, th, 0);       // the same thaw as the failed blueprint send (mattx#17)
+            rcu_read_unlock();
+            return;
+        }
     }
     
     req->vma_count = vma_count;
