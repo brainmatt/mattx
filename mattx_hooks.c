@@ -8643,6 +8643,86 @@ static bool mattx_homecomer_peek(pid_t tgid) {
     return false;
 }
 
+/*
+ * 0045: what does the kernel think of the rseq registration of the raising thread, and is its area reachable?
+ * Since glibc 2.35 every thread registers a struct rseq (in its TLS) with the kernel. On each return to user
+ * space the kernel writes the CPU id into it; when that fails (fault it cannot resolve, bad rseq_cs) the thread
+ * gets a forced SIGSEGV with si_code SI_KERNEL (seen after a recall: ftrace stack force_sig <-
+ * rseq_slowpath_update_usr). The registration is per-task kernel state that MattX does not touch.
+ * Logging only: nofault reads, trylock'd mmap lock held by the caller, nothing is changed or faulted in.
+ */
+#ifdef CONFIG_RSEQ
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+#define MATTX_RSEQ_PTR(t)   ((t)->rseq.usrptr)
+#define MATTX_RSEQ_LEN(t)   ((t)->rseq.len)
+#define MATTX_RSEQ_SIG(t)   ((t)->rseq.sig)
+#else
+#define MATTX_RSEQ_PTR(t)   ((t)->rseq)
+#define MATTX_RSEQ_LEN(t)   ((t)->rseq_len)
+#define MATTX_RSEQ_SIG(t)   ((t)->rseq_sig)
+#endif
+
+/* first 32 bytes of the uapi struct rseq (the minimum registration size), not to depend on the header */
+struct mattx_rseq_user {
+    u32 cpu_id_start;
+    u32 cpu_id;
+    u64 rseq_cs;
+    u32 flags;
+    u32 node_id;
+    u32 mm_cid;
+    u32 pad;
+};
+#endif
+
+static void mattx_peek_rseq(struct mm_struct *mm) {
+    struct task_struct *t = current;
+    struct signal_struct *sig = t->signal;
+
+    mattx_dbg("[BLACKBOX] PEEK: signals of TID %d: pending 0x%lx shared pending 0x%lx, fatal pending %d, signal flags 0x%x, group exit code 0x%x\n",
+              t->pid, t->pending.signal.sig[0], sig->shared_pending.signal.sig[0],
+              fatal_signal_pending(t) ? 1 : 0, READ_ONCE(sig->flags), READ_ONCE(sig->group_exit_code));
+
+#ifdef CONFIG_RSEQ
+    {
+        const void __user *up = (const void __user *)MATTX_RSEQ_PTR(t);
+        unsigned long addr = (unsigned long)up;
+        struct mattx_rseq_user ru;
+        struct vm_area_struct *vma;
+
+        BUILD_BUG_ON(sizeof(struct mattx_rseq_user) != 32);
+
+        if (!up) {
+            mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: no registration in the kernel\n", t->pid);
+            return;
+        }
+        mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: registered area 0x%lx len %u sig 0x%x\n",
+                  t->pid, addr, (unsigned int)MATTX_RSEQ_LEN(t), (unsigned int)MATTX_RSEQ_SIG(t));
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+        mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: kernel cache cpu_id %u mm_cid %u, event state 0x%lx\n",
+                  t->pid, (unsigned int)t->rseq.ids.cpu_id, (unsigned int)t->rseq.ids.mm_cid,
+                  (unsigned long)t->rseq.event.all);
+#endif
+        vma = find_vma(mm, addr);
+        if (!vma || vma->vm_start > addr)
+            mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: NO VMA covers the registered area\n", t->pid);
+        else
+            mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: area in VMA 0x%lx-0x%lx flags 0x%lx (%s%s, %s)\n",
+                      t->pid, vma->vm_start, vma->vm_end, vma->vm_flags,
+                      (vma->vm_flags & VM_READ) ? "r" : "-", (vma->vm_flags & VM_WRITE) ? "w" : "-",
+                      vma->vm_file ? "file" : "anon");
+
+        if (copy_from_user_nofault(&ru, up, sizeof(ru)))
+            mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: area NOT readable without faulting (page absent or no access)\n", t->pid);
+        else
+            mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: user area cpu_id_start %u cpu_id %u node_id %u mm_cid %u flags 0x%x rseq_cs 0x%llx\n",
+                      t->pid, ru.cpu_id_start, ru.cpu_id, ru.node_id, ru.mm_cid, ru.flags,
+                      (unsigned long long)ru.rseq_cs);
+    }
+#else
+    mattx_dbg("[BLACKBOX] PEEK: kernel built without CONFIG_RSEQ\n");
+#endif
+}
+
 static int pre_handler_do_coredump(struct kprobe *p, struct pt_regs *regs) {
     const kernel_siginfo_t *si = (const kernel_siginfo_t *)regs->di;
     struct pt_regs *ur;
@@ -8701,6 +8781,7 @@ static int pre_handler_do_coredump(struct kprobe *p, struct pt_regs *regs) {
             hits++;
         }
     }
+    mattx_peek_rseq(mm);
     mmap_read_unlock(mm);
     return 0;
 }
