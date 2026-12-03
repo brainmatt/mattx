@@ -10444,18 +10444,27 @@ static int ret_handler_shmctl(struct kretprobe_instance *ri, struct pt_regs *reg
 struct shmdt_kretprobe_data { unsigned long shmaddr; };
 static struct kretprobe shmdt_kprobe;
 
+static void mattx_shm_disarm_schedule(unsigned long addr, long ret);   // 0047 (issue #84), defined below
+
 static int entry_handler_shmdt(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct shmdt_kretprobe_data *data = (struct shmdt_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    // ALWAYS save the address: the return handler of a native process needs it (0047), a guest needs it for the RPC
+    data->shmaddr = (unsigned long)sys_regs->di;
     if (is_guest_process(current->tgid)) {
-        struct shmdt_kretprobe_data *data = (struct shmdt_kretprobe_data *)ri->data;
-        struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-        data->shmaddr = (unsigned long)sys_regs->di;
         sys_regs->di = -1; // Sabotage!
     }
     return 0;
 }
 
 static int ret_handler_shmdt(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (!is_guest_process(current->tgid)) return 0;
+    if (!is_guest_process(current->tgid)) {
+        // 0047 (issue #84): the native shmdt() fails with EINVAL when the P2 write-notify swapped the ops of the VMA
+        struct shmdt_kretprobe_data *nd = (struct shmdt_kretprobe_data *)ri->data;
+        mattx_shm_disarm_schedule(nd->shmaddr, (long)regs_return_value(regs));
+        return 0;
+    }
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
 
     struct shmdt_kretprobe_data *data = (struct shmdt_kretprobe_data *)ri->data;
@@ -10850,6 +10859,107 @@ static void mattx_shm_arm_schedule(long ret)
     w->addr = (unsigned long)ret;
     /* task_work_add() is not exported to modules; real_task_work_add is the kprobe-resolved pointer (mattx_migr.c) */
     if (!real_task_work_add || real_task_work_add(current, &w->cb, TWA_RESUME)) {
+        kfree(w);
+        module_put(THIS_MODULE);
+    }
+}
+
+/*
+ * 0047 (issue #84): a native shmdt() of an ARMED VMA failed with EINVAL.
+ *
+ * ksys_shmdt() finds "its" VMAs by pointer identity: vma->vm_ops == &shm_vm_ops. The write-notify (P2) gave the VMA
+ * the CLONE mattx_shm_vm_ops, so the kernel found nothing to unmap and returned its initial -EINVAL (no side effect:
+ * the failed shmdt() changed nothing). Natively fixed: the VMA is given its original ops back, then the system call
+ * is restarted by the kernel itself, and this time ksys_shmdt() finds the VMA:
+ *
+ *  - the return handler of shmdt (a native process, EINVAL, at least one armed VMA somewhere) queues a task_work
+ *    (TWA_SIGNAL) and does NOT touch the return value: a genuine EINVAL (bad address) must stay an EINVAL
+ *  - the task_work runs in the task, on its way back to user space: mmap_write_lock, and the VMAs of THAT attach
+ *    (the same rule as ksys_shmdt: (vm_start - addr) / PAGE_SIZE == vm_pgoff, including the fragments left by a
+ *    partial munmap()/mprotect()) get shm_vm_ops, vm_page_prot gets its _PAGE_RW back
+ *  - ONLY if it really disarmed a VMA, it sets the user return value to -ERESTARTNOINTR: get_signal() runs the task_work
+ *    first, and arch_do_signal_or_restart() then rewinds the syscall instruction. No endless restart is possible:
+ *    nothing disarmed -> the EINVAL stays
+ *  - every armed VMA holds one module reference and one count of mattx_shm_armed (arm: +1 each, open: +1 each);
+ *    mattx_shm_close() would give them back, but the original ops have no mattx_shm_close(): the disarm does it
+ */
+struct mattx_shm_disarm_work {
+    struct callback_head cb;
+    unsigned long addr;
+};
+
+// Called with mmap_write_lock held: true when the VMA was armed (by us) and has its original ops again
+static bool mattx_shm_disarm_vma(struct vm_area_struct *vma)
+{
+    if (!mattx_shm_orig_ops || vma->vm_ops != &mattx_shm_vm_ops)
+        return false;
+    vma->vm_ops = mattx_shm_orig_ops;
+    vma->vm_page_prot = __pgprot(pgprot_val(vma->vm_page_prot) | _PAGE_RW);     // undo what mattx_shm_arm_vma() took away
+    atomic_dec(&mattx_shm_armed);
+    module_put(THIS_MODULE);
+    mattx_dbg("[MESI_VM1] Write-notify disarmed: SHMID %lu at 0x%lx (PID %d, shmdt), %d armed VMA(s) left\n",
+              vma->vm_file->f_inode->i_ino, vma->vm_start, current->pid, atomic_read(&mattx_shm_armed));
+    return true;
+}
+
+static void mattx_shm_disarm_twork(struct callback_head *cb)
+{
+    struct mattx_shm_disarm_work *w = container_of(cb, struct mattx_shm_disarm_work, cb);
+    struct mm_struct *mm = current->mm;
+    int disarmed = 0;
+
+    if (mm && mmap_write_lock_killable(mm) == 0) {
+        struct vm_area_struct *vma = find_vma(mm, w->addr);
+        loff_t size = 0;
+
+        // the same walk as ksys_shmdt(): the VMA that starts the attach, then its fragments
+        while (vma && !(size && (loff_t)(vma->vm_end - w->addr) > size)) {
+            if (vma->vm_ops == &mattx_shm_vm_ops && vma->vm_start >= w->addr &&
+                (vma->vm_start - w->addr) / PAGE_SIZE == vma->vm_pgoff) {
+                if (!size)
+                    size = i_size_read(file_inode(vma->vm_file));
+                if (mattx_shm_disarm_vma(vma))
+                    disarmed++;
+            } else if (!size) {
+                break;              // the first VMA is not one of ours: nothing to restart for
+            }
+            vma = find_vma(mm, vma->vm_end);
+        }
+        mmap_write_unlock(mm);
+    }
+    if (disarmed) {
+        struct pt_regs *uregs = task_pt_regs(current);
+
+        if (uregs->ax == (unsigned long)-EINVAL) {
+            uregs->ax = (unsigned long)-ERESTARTNOINTR;     // the kernel rewinds the syscall instruction: shmdt() again
+            mattx_dbg("[MESI_VM1] Write-notify: PID %d shmdt(0x%lx) restarted after disarming %d VMA(s)\n",
+                      current->pid, w->addr, disarmed);
+        }
+    }
+    kfree(w);
+    module_put(THIS_MODULE);
+}
+
+// The shmdt() of a native process returned @ret for the address @addr
+static void mattx_shm_disarm_schedule(unsigned long addr, long ret)
+{
+    struct mattx_shm_disarm_work *w;
+
+    if (ret != -EINVAL || atomic_read(&mattx_shm_armed) <= 0)
+        return;                     // success, another error, or no armed VMA at all: nothing to do
+    if ((current->flags & (PF_KTHREAD | PF_EXITING)) || !current->mm)
+        return;
+    if (!try_module_get(THIS_MODULE))
+        return;
+    w = kzalloc(sizeof(*w), GFP_ATOMIC);
+    if (!w) {
+        module_put(THIS_MODULE);
+        return;
+    }
+    init_task_work(&w->cb, mattx_shm_disarm_twork);
+    w->addr = addr;
+    // TWA_SIGNAL: get_signal() runs the work first, then the restart logic sees the return value the work leaves
+    if (!real_task_work_add || real_task_work_add(current, &w->cb, TWA_SIGNAL)) {
         kfree(w);
         module_put(THIS_MODULE);
     }
