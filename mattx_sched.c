@@ -372,13 +372,13 @@ restart_export_loop:
             if (task) put_task_struct(task);
 
             if (is_dead) {
-                struct file **files_to_close = kmalloc_array(MAX_FDS, sizeof(struct file *), GFP_ATOMIC);
+                struct file **files_to_close = kmalloc_array(MAX_EXPORT_FILES, sizeof(struct file *), GFP_ATOMIC);
                 u32 dead_pid = export_registry[i].orig_pid;
                 int dead_node = export_registry[i].target_node;
                 
                 // Copy file pointers to heap array
                 if (files_to_close) {
-                    memcpy(files_to_close, export_registry[i].remote_files, MAX_FDS * sizeof(struct file *));
+                    memcpy(files_to_close, export_registry[i].remote_files, MAX_EXPORT_FILES * sizeof(struct file *));
                 }
                 
                 remove_export_process(i);
@@ -387,7 +387,7 @@ restart_export_loop:
 
                 // Safely close all leaked files outside the spinlock!
                 if (files_to_close) {
-                    for (int j = 0; j < MAX_FDS; j++) {
+                    for (int j = 0; j < MAX_EXPORT_FILES; j++) {
                         if (files_to_close[j]) fput(files_to_close[j]);
                     }
                     kfree(files_to_close);

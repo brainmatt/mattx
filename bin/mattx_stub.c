@@ -49,12 +49,14 @@
 #include <fcntl.h>      // open() for the file mappings
 #include <errno.h>
 #include <limits.h>      // PATH_MAX
+#include <sys/resource.h> // getrlimit / setrlimit (0048a)
 #include <netlink/netlink.h>
 #include <netlink/genl/genl.h>
 #include <netlink/genl/ctrl.h>
 
-// Match the kernel's new MAX_FDS ---
-#define MAX_FDS 256
+// MUST match MAX_CARRY_FDS (= MATTX_MFS_FD_BASE) in mattx.h: the fd numbers 0..999 are the ones a blueprint carries;
+// the stub expands its fd table to cover them (0048a, was 256)
+#define MAX_CARRY_FDS 1000
 #define MAX_GANG_THREADS 16
 // MUST match mattx.h. Legacy buffer: the FPU images travel behind the blueprint since 0041c and are never sent to
 // the stub; the field only keeps the layout of struct mattx_thread_info identical to the kernel's.
@@ -157,7 +159,7 @@ struct mattx_migration_req {
     char comm[16];
     char dfsa_dir[256];    
     uint32_t fd_count;          
-    uint32_t open_fds[MAX_FDS]; 
+    uint32_t open_fds[MAX_CARRY_FDS];
     uint32_t vma_count;
     uint8_t mattxfs_enabled;
     uint8_t local_libs;     // MUST STAY IN SYNC with struct mattx_migration_req in mattx.h (packed: vmas[] follows)
@@ -165,6 +167,11 @@ struct mattx_migration_req {
     uint32_t fdfile_count;  // mattx_fd_file entries behind the mattx_vma_file table (0035: the kernel opens them, the stub only keeps the layout)
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
+
+// 0048a: MUST be the same number as MATTX_REQ_HDR_SIZE in mattx.h (the kernel asserts it as well)
+#define MATTX_REQ_HDR_SIZE 24070
+_Static_assert(offsetof(struct mattx_migration_req, vmas) == MATTX_REQ_HDR_SIZE,
+               "struct mattx_migration_req is out of sync with mattx.h (MATTX_REQ_HDR_SIZE)");
 
 
 /*
@@ -554,14 +561,29 @@ int main() {
     }
 
     // Clean, dynamic FD table expansion! ---
-    for (int i = 3; i < MAX_FDS; i++) {
-        dup2(0, i); 
-    }
-    for (int i = 3; i < MAX_FDS; i++) {
-        close(i);
+    // 0048a: ONE dup2() to the highest carried fd number grows the kernel's fd table to cover all of them (the kernel
+    // injects the proxies into the table of this task without any limit check, but it can only inject into slots that
+    // exist). dup2() obeys RLIMIT_NOFILE, so the soft limit is raised for the moment and put back afterwards: the
+    // limit of the stub is not what the migrated process should inherit.
+    {
+        struct rlimit old_rl, new_rl;
+        int have_rl = (getrlimit(RLIMIT_NOFILE, &old_rl) == 0);
+
+        if (have_rl && old_rl.rlim_cur < MAX_CARRY_FDS) {
+            new_rl = old_rl;
+            new_rl.rlim_cur = (old_rl.rlim_max < MAX_CARRY_FDS) ? old_rl.rlim_max : MAX_CARRY_FDS;
+            if (setrlimit(RLIMIT_NOFILE, &new_rl) != 0)
+                perror("MattX-Stub: setrlimit(RLIMIT_NOFILE) failed");
+        }
+        if (dup2(0, MAX_CARRY_FDS - 1) == -1)
+            perror("MattX-Stub: FD table expansion failed (the carried fds above the table are lost)");
+        else
+            close(MAX_CARRY_FDS - 1);
+        if (have_rl && old_rl.rlim_cur < MAX_CARRY_FDS)
+            setrlimit(RLIMIT_NOFILE, &old_rl);
     }
     
-    printf("MattX-Stub: Memory carved and FD table expanded to %d. Ready for hijack.\n", MAX_FDS);
+    printf("MattX-Stub: Memory carved and FD table expanded to %d. Ready for hijack.\n", MAX_CARRY_FDS);
 
     // --- PHASE 22 & 23 - THE NAMESPACE ILLUSION & DFSA ---
     if (received_req->mattxfs_enabled) {

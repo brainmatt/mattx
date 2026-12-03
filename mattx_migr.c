@@ -813,7 +813,7 @@ static bool mattx_fd_is_rebindable(struct file *f, char *pathbuf, struct mattx_f
     return true;
 }
 
-// Fills out[] (room for MAX_FDS entries) and returns how many fds the target can open itself.
+// Fills out[] (room for MAX_CARRY_FDS entries) and returns how many fds the target can open itself.
 static int mattx_collect_fd_files(struct task_struct *task, struct mattx_fd_file *out)
 {
     struct file **held;
@@ -822,16 +822,18 @@ static int mattx_collect_fd_files(struct task_struct *task, struct mattx_fd_file
     u8 *cx;
     char *pathbuf;
     int n = 0, cnt = 0, k, m;
+    bool capped = false;                // 0048a: more candidates than the table can hold
 
     BUILD_BUG_ON(sizeof(struct mattx_fd_file) != MATTX_FD_FILE_SIZE);
+    BUILD_BUG_ON(offsetof(struct mattx_migration_req, vmas) != MATTX_REQ_HDR_SIZE);     // 0048a: the stub's mirror asserts the same
 
     if (!task->files || !config_dfsa_dir[0])
         return 0;
 
-    held = kcalloc(MAX_FDS, sizeof(*held), GFP_KERNEL);
-    acc = kcalloc(MAX_FDS, sizeof(*acc), GFP_KERNEL);
-    fdn = kcalloc(MAX_FDS, sizeof(*fdn), GFP_KERNEL);
-    cx = kcalloc(MAX_FDS, sizeof(*cx), GFP_KERNEL);
+    held = kcalloc(MAX_CARRY_FDS, sizeof(*held), GFP_KERNEL);
+    acc = kcalloc(MAX_CARRY_FDS, sizeof(*acc), GFP_KERNEL);
+    fdn = kcalloc(MAX_CARRY_FDS, sizeof(*fdn), GFP_KERNEL);
+    cx = kcalloc(MAX_CARRY_FDS, sizeof(*cx), GFP_KERNEL);
     pathbuf = kmalloc(PATH_MAX, GFP_KERNEL);
     if (!held || !acc || !fdn || !cx || !pathbuf)
         goto out;                       // no memory: every fd simply stays a proxy
@@ -842,11 +844,15 @@ static int mattx_collect_fd_files(struct task_struct *task, struct mattx_fd_file
         struct fdtable *fdt = files_fdtable(task->files);
         int i;
 
-        for (i = 3; i < fdt->max_fds && n < MAX_FDS; i++) {
+        for (i = 3; i < fdt->max_fds; i++) {
             struct file *f = rcu_dereference_raw(fdt->fd[i]);
 
             if (!f || f->f_op == &mattx_fops || (f->f_mode & (FMODE_WRITE | FMODE_PATH)) || !S_ISREG(file_inode(f)->i_mode))
                 continue;
+            if (n >= MAX_CARRY_FDS) {
+                capped = true;          // the rest keeps being proxies / is not rebound: said below, not silent
+                break;
+            }
             held[n] = get_file(f);
             fdn[n] = i;
             cx[n] = test_bit(i, fdt->close_on_exec) ? 1 : 0;
@@ -854,6 +860,8 @@ static int mattx_collect_fd_files(struct task_struct *task, struct mattx_fd_file
         }
     }
     spin_unlock(&task->files->file_lock);
+    if (capped)
+        printk(KERN_WARNING "MattX:[EXTRACT] more than %d regular read-only fds: the fds beyond that are not offered for rebinding\n", MAX_CARRY_FDS);
 
     for (k = 0; k < n; k++) {
         int first = -1;
@@ -1464,6 +1472,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
     size_t actual_payload_size;
     int vma_count = 0;
     bool vma_overflow = false;                  // 0046a: more VMAs than the blueprint can carry
+    int fd_bad = -1;                            // 0048a: the first open fd that cannot be carried (>= MATTX_MFS_FD_BASE), -1 = none
     int file_count = 0;                         // 0032: file mappings that go as "map this file" instead of pages
     struct mattx_vma_file *files = NULL;
     char *pathbuf = NULL;
@@ -1478,7 +1487,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
 
     max_payload_size = sizeof(struct mattx_migration_req) + (MAX_VMAS * sizeof(struct mattx_vma_info))
                        + (MAX_FILE_VMAS * sizeof(struct mattx_vma_file))       // 0032: file table behind vmas[]
-                       + (MAX_FDS * sizeof(struct mattx_fd_file))              // 0035: fd table behind the file table
+                       + (MAX_CARRY_FDS * sizeof(struct mattx_fd_file))              // 0035: fd table behind the file table
                        + MATTX_SIG_EXT_MAX                                     // 0044: the signal extension behind the FPU extension
                        + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
     
@@ -1528,13 +1537,30 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
         spin_lock(&task->files->file_lock);
         struct fdtable *fdt = files_fdtable(task->files);
         int i;
-        for (i = 0; i < fdt->max_fds && req->fd_count < MAX_FDS; i++) {
-            if (rcu_dereference_raw(fdt->fd[i]) != NULL) {
-                req->open_fds[req->fd_count++] = i;
+        for (i = 0; i < fdt->max_fds; i++) {
+            if (rcu_dereference_raw(fdt->fd[i]) == NULL)
+                continue;
+            if (i >= MATTX_MFS_FD_BASE || req->fd_count >= MAX_CARRY_FDS) {
+                fd_bad = i;             // 0048a: never truncate silently (the missing fds were a silent death), see below
+                break;
             }
+            req->open_fds[req->fd_count++] = i;
         }
         spin_unlock(&task->files->file_lock);
         mattx_dbg("[EXTRACT] Captured %u open File Descriptors.\n", req->fd_count);
+    }
+
+    if (fd_bad >= 0) {                          // 0048a: refuse instead of migrating a process with lost fds
+        struct task_struct *th;
+
+        printk(KERN_ERR "MattX:[EXTRACT] FATAL: Process %d (%s) holds fd %d, but only the fd numbers 0..%d can be carried (%d fds so far; numbers from %d on are the MattXFS export slots)! Migration REFUSED, nothing was changed: waking PID %d (and its gang) back up.\n",
+               task->pid, task->comm, fd_bad, MATTX_MFS_FD_BASE - 1, req->fd_count, MATTX_MFS_FD_BASE, task->pid);
+        kvfree(req);
+        rcu_read_lock();
+        for_each_thread(task, th)
+            send_sig(SIGCONT, th, 0);           // the same thaw as the failed blueprint send (mattx#17) and 0046a
+        rcu_read_unlock();
+        return;
     }
 
     // --- GANG EXTRACTION (race-safe against lazily-created threads) ---
@@ -1798,7 +1824,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     spin_unlock(&guest_lock);  
       
     max_payload_size = sizeof(struct mattx_migration_req) + (MAX_VMAS * sizeof(struct mattx_vma_info))
-                       + (MAX_FDS * sizeof(struct mattx_fd_file))              // 0035: offsets of the files opened here, behind vmas[]
+                       + (MAX_CARRY_FDS * sizeof(struct mattx_fd_file))              // 0035: offsets of the files opened here, behind vmas[]
                        + MATTX_SIG_EXT_MAX                                     // 0044: the signal extension behind the FPU extension
                        + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
     

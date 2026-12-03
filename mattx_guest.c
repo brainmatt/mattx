@@ -591,14 +591,14 @@ static void handle_process_exit(struct mattx_link *link, struct mattx_header *hd
         
         // --- THE STACK DIET FIX ---
         // Allocate the 2KB array on the heap instead of the tiny kernel stack!
-        files_to_close = kzalloc(MAX_FDS * sizeof(struct file *), GFP_KERNEL);
+        files_to_close = kzalloc(MAX_EXPORT_FILES * sizeof(struct file *), GFP_KERNEL);
         
         spin_lock(&export_lock);
         for (i = 0; i < export_count; i++) {
             if (export_registry[i].orig_pid == exit_msg->orig_pid) {
                 // Extract the files safely before removing the entry!
                 if (files_to_close) {
-                    memcpy(files_to_close, export_registry[i].remote_files, MAX_FDS * sizeof(struct file *));
+                    memcpy(files_to_close, export_registry[i].remote_files, MAX_EXPORT_FILES * sizeof(struct file *));
                 }
                 remove_export_process(i);
                 atomic64_inc(&mattx_stat_remote_exit);
@@ -610,7 +610,7 @@ static void handle_process_exit(struct mattx_link *link, struct mattx_header *hd
 
         // Safely close the files outside the spinlock to prevent deadlocks!
         if (found && files_to_close) {
-            for (int j = 0; j < MAX_FDS; j++) {
+            for (int j = 0; j < MAX_EXPORT_FILES; j++) {
                 if (files_to_close[j]) fput(files_to_close[j]);
             }
         }

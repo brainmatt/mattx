@@ -984,10 +984,10 @@ static int mattx_execute_as_deputy(struct task_struct *deputy, long (*syscall_fn
 
 // Global File Table for MattXFS ---
 // This holds the real files opened on behalf of remote MattXFS clients
-static struct file *mfs_open_files[MAX_FDS];
+static struct file *mfs_open_files[MAX_EXPORT_FILES];
 // Which node opened the file in each slot (valid while the slot is in use): when that node dies, so do its files
 // (and the locks they hold), see mattx_vfs_node_gone(). Both arrays are protected by mfs_file_lock.
-static int mfs_open_owner[MAX_FDS];
+static int mfs_open_owner[MAX_EXPORT_FILES];
 static DEFINE_SPINLOCK(mfs_file_lock);
 
 #include <linux/version.h>
@@ -2027,7 +2027,7 @@ static void mattx_fwd_write_apply(struct mattx_syscall_req *req) {
         spin_lock(&export_lock);
         for (i = 0; i < export_count; i++) {
             if (export_registry[i].orig_pid == req->orig_pid) {
-                if (slot < MAX_FDS && export_registry[i].remote_files[slot]) {
+                if (slot < MAX_EXPORT_FILES && export_registry[i].remote_files[slot]) {
                     file = export_registry[i].remote_files[slot];
                     get_file(file);
                 }
@@ -2152,7 +2152,7 @@ static void handle_sys_close_req(struct mattx_link *link, struct mattx_header *h
             spin_lock(&export_lock);
             for (int i = 0; i < export_count; i++) {
                 if (export_registry[i].orig_pid == req->orig_pid) {
-                    if (slot < MAX_FDS && export_registry[i].remote_files[slot]) {
+                    if (slot < MAX_EXPORT_FILES && export_registry[i].remote_files[slot]) {
                         f_to_close = export_registry[i].remote_files[slot];
                         export_registry[i].remote_files[slot] = NULL;
                     }
@@ -2299,7 +2299,7 @@ static void mattx_read_kworker(struct work_struct *work) {
         spin_lock(&export_lock);
         for (i = 0; i < export_count; i++) {
             if (export_registry[i].orig_pid == req->orig_pid) {
-                if (slot < MAX_FDS && export_registry[i].remote_files[slot]) {
+                if (slot < MAX_EXPORT_FILES && export_registry[i].remote_files[slot]) {
                     file = export_registry[i].remote_files[slot];
                     get_file(file);
                 }
@@ -2503,7 +2503,7 @@ static struct file *mattx_wormhole_lookup(u32 orig_pid, u32 fd, struct task_stru
         spin_lock(&export_lock);
         for (i = 0; i < export_count; i++) {
             if (export_registry[i].orig_pid == orig_pid) {
-                if (slot < MAX_FDS && export_registry[i].remote_files[slot]) {
+                if (slot < MAX_EXPORT_FILES && export_registry[i].remote_files[slot]) {
                     file = export_registry[i].remote_files[slot];
                     get_file(file);
                 }
@@ -3159,7 +3159,7 @@ static struct file *mattx_get_remote_file(u32 orig_pid, int remote_fd) {
         spin_lock(&export_lock);
         for (int i = 0; i < export_count; i++) {
             if (export_registry[i].orig_pid == orig_pid) {
-                if (slot < MAX_FDS && export_registry[i].remote_files[slot]) {
+                if (slot < MAX_EXPORT_FILES && export_registry[i].remote_files[slot]) {
                     file = export_registry[i].remote_files[slot];
                     get_file(file); 
                 }
@@ -10229,7 +10229,7 @@ int mattx_rpc_vfs_open(int node_id, const char *path, int flags, int mode, int *
         if (IS_ERR(f)) return PTR_ERR(f);
         
         spin_lock(&mfs_file_lock);
-        for (i = 0; i < MAX_FDS; i++) {
+        for (i = 0; i < MAX_EXPORT_FILES; i++) {
             if (mfs_open_files[i] == NULL) {
                 mfs_open_files[i] = f;
                 mfs_open_owner[i] = my_node_id;
@@ -10300,7 +10300,7 @@ ssize_t mattx_rpc_vfs_read(int node_id, int remote_fd, void *buf, size_t count, 
     if (node_id == my_node_id) {
         struct file *f = NULL;
         spin_lock(&mfs_file_lock);
-        if (remote_fd < MAX_FDS && mfs_open_files[remote_fd]) {
+        if (remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
             f = mfs_open_files[remote_fd];
             get_file(f);
         }
@@ -10414,7 +10414,7 @@ ssize_t mattx_rpc_vfs_write(int node_id, int remote_fd, const void *buf, size_t 
     if (node_id == my_node_id) {
         struct file *f = NULL;
         spin_lock(&mfs_file_lock);
-        if (remote_fd < MAX_FDS && mfs_open_files[remote_fd]) {
+        if (remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
             f = mfs_open_files[remote_fd];
             get_file(f);
         }
@@ -10489,7 +10489,7 @@ loff_t mattx_rpc_vfs_llseek(int node_id, int remote_fd, loff_t offset, int whenc
     if (node_id == my_node_id) {
         struct file *f = NULL;
         spin_lock(&mfs_file_lock);
-        if (remote_fd < MAX_FDS && mfs_open_files[remote_fd]) {
+        if (remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
             f = mfs_open_files[remote_fd];
             get_file(f);
         }
@@ -10551,7 +10551,7 @@ int mattx_rpc_vfs_fsync(int node_id, int remote_fd, loff_t start, loff_t end, in
     if (node_id == my_node_id) {
         struct file *f = NULL;
         spin_lock(&mfs_file_lock);
-        if (remote_fd < MAX_FDS && mfs_open_files[remote_fd]) {
+        if (remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
             f = mfs_open_files[remote_fd];
             get_file(f);
         }
@@ -10685,7 +10685,7 @@ void mattx_rpc_vfs_close(int node_id, int remote_fd) {
         struct file *f_to_close = NULL;
         
         spin_lock(&mfs_file_lock);
-        if (remote_fd < MAX_FDS && mfs_open_files[remote_fd]) {
+        if (remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
             f_to_close = mfs_open_files[remote_fd];
             mfs_open_files[remote_fd] = NULL;
         }
@@ -10909,7 +10909,7 @@ static void mattx_vfs_open_kworker(struct work_struct *work) {
         error = -EINTR;
     } else {
         spin_lock(&mfs_file_lock);
-        for (i = 0; i < MAX_FDS; i++) {
+        for (i = 0; i < MAX_EXPORT_FILES; i++) {
             if (mfs_open_files[i] == NULL) {
                 mfs_open_files[i] = f;
                 mfs_open_owner[i] = ctx->target_node;
@@ -11054,7 +11054,7 @@ static void mattx_vfs_read_kworker(struct work_struct *work) {
         count = MATTX_VFS_READ_MAX;
 
     spin_lock(&mfs_file_lock);
-    if (req->remote_fd >= 0 && req->remote_fd < MAX_FDS && mfs_open_files[req->remote_fd]) {
+    if (req->remote_fd >= 0 && req->remote_fd < MAX_EXPORT_FILES && mfs_open_files[req->remote_fd]) {
         f = mfs_open_files[req->remote_fd];
         get_file(f);
     }
@@ -11226,7 +11226,7 @@ static void mattx_vfs_write_kworker(struct work_struct *work) {
     bool abandoned = false;
 
     spin_lock(&mfs_file_lock);
-    if (req->remote_fd >= 0 && req->remote_fd < MAX_FDS && mfs_open_files[req->remote_fd]) {
+    if (req->remote_fd >= 0 && req->remote_fd < MAX_EXPORT_FILES && mfs_open_files[req->remote_fd]) {
         f = mfs_open_files[req->remote_fd];
         get_file(f);
     }
@@ -11343,7 +11343,7 @@ static void handle_vfs_lseek_req(struct mattx_link *link, struct mattx_header *h
         reply.error = -EBADF;
 
         spin_lock(&mfs_file_lock);
-        if (req->remote_fd < MAX_FDS && mfs_open_files[req->remote_fd]) {
+        if (req->remote_fd < MAX_EXPORT_FILES && mfs_open_files[req->remote_fd]) {
             f = mfs_open_files[req->remote_fd];
             get_file(f);
         }
@@ -11410,7 +11410,7 @@ static void mattx_vfs_fsync_kworker(struct work_struct *work) {
     int error = -EBADF;
 
     spin_lock(&mfs_file_lock);
-    if (req->remote_fd >= 0 && req->remote_fd < MAX_FDS && mfs_open_files[req->remote_fd]) {
+    if (req->remote_fd >= 0 && req->remote_fd < MAX_EXPORT_FILES && mfs_open_files[req->remote_fd]) {
         f = mfs_open_files[req->remote_fd];
         get_file(f);
     }
@@ -11591,7 +11591,7 @@ static void handle_vfs_close_req(struct mattx_link *link, struct mattx_header *h
         struct file *f_to_close = NULL;
         
         spin_lock(&mfs_file_lock);
-        if (req->remote_fd < MAX_FDS && mfs_open_files[req->remote_fd]) {
+        if (req->remote_fd < MAX_EXPORT_FILES && mfs_open_files[req->remote_fd]) {
             f_to_close = mfs_open_files[req->remote_fd];
             mfs_open_files[req->remote_fd] = NULL;
         }
@@ -11630,7 +11630,7 @@ static struct file *mattx_vfs_slot_get(int remote_fd)
     struct file *f = NULL;
 
     spin_lock(&mfs_file_lock);
-    if (remote_fd >= 0 && remote_fd < MAX_FDS && mfs_open_files[remote_fd]) {
+    if (remote_fd >= 0 && remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
         f = mfs_open_files[remote_fd];
         get_file(f);
     }
@@ -15581,7 +15581,7 @@ void mattx_vfs_node_gone(int node_id)
     if (node_id < 0 || node_id >= MAX_NODES || node_id == my_node_id)
         return;
 
-    for (i = 0; i < MAX_FDS; i++) {
+    for (i = 0; i < MAX_EXPORT_FILES; i++) {
         struct file *f = NULL;
 
         spin_lock(&mfs_file_lock);
@@ -15832,7 +15832,7 @@ void mattx_fileio_exit(void) {
 
     // 1. Clean up MFS open files
     spin_lock(&mfs_file_lock);
-    for (i = 0; i < MAX_FDS; i++) {
+    for (i = 0; i < MAX_EXPORT_FILES; i++) {
         if (mfs_open_files[i]) {
             f = mfs_open_files[i];
             mfs_open_files[i] = NULL;
@@ -15846,7 +15846,7 @@ void mattx_fileio_exit(void) {
     // 2. Clean up Export Registry files
     spin_lock(&export_lock);
     for (i = 0; i < export_count; i++) {
-        for (j = 0; j < MAX_FDS; j++) {
+        for (j = 0; j < MAX_EXPORT_FILES; j++) {
             if (export_registry[i].remote_files[j]) {
                 f = export_registry[i].remote_files[j];
                 export_registry[i].remote_files[j] = NULL;

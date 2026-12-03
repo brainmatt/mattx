@@ -119,11 +119,16 @@ static void do_handle_migrate_req(struct mattx_link *link, struct mattx_header *
             size_t need;
 
             memcpy(pending_migration, req, hdr->length);
+            if (pending_migration->fd_count > MAX_CARRY_FDS) {  // 0048a: it indexes open_fds[]; a sender with another MAX_CARRY_FDS (stub/module out of sync)
+                printk(KERN_ERR "MattX:[IMPORT] blueprint claims %u open fds, more than MAX_CARRY_FDS (%d): no fd is injected (module and stub out of sync?)\n",
+                       pending_migration->fd_count, MAX_CARRY_FDS);
+                pending_migration->fd_count = 0;
+            }
             // 0035: the fd table sits behind vmas[] and the file table; never trust a count that does not fit the message
             need = sizeof(struct mattx_migration_req) + ((size_t)pending_migration->vma_count * sizeof(struct mattx_vma_info))
                    + ((size_t)pending_migration->file_count * sizeof(struct mattx_vma_file))
                    + ((size_t)pending_migration->fdfile_count * sizeof(struct mattx_fd_file));
-            if (pending_migration->fdfile_count > MAX_FDS || need > hdr->length) {
+            if (pending_migration->fdfile_count > MAX_CARRY_FDS || need > hdr->length) {
                 printk(KERN_WARNING "MattX:[IMPORT] fd table of the blueprint does not fit (%u entries, need %zu of %u bytes): all fds stay proxies\n",
                        pending_migration->fdfile_count, need, hdr->length);
                 pending_migration->fdfile_count = 0;
@@ -520,6 +525,8 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
             if (hijacked_stub_task->files) {
                 spin_lock(&hijacked_stub_task->files->file_lock);
                 struct fdtable *fdt = files_fdtable(hijacked_stub_task->files);
+                u32 fd_skipped = 0;             // 0048a: fds that did not fit the fd table of the stub
+                u32 fd_slots = fdt->max_fds;    // (the table is looked at again after the unlock only for the message)
                 
                 for (i = 0; i < pending_migration->fd_count; i++) {
                     u32 fd_num = pending_migration->open_fds[i];
@@ -528,9 +535,14 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                         __set_bit(fd_num, fdt->open_fds);                        
                         if (rb_cx && rb_cx[i])
                             __set_bit(fd_num, fdt->close_on_exec);
+                    } else if (fake_files[i] && !IS_ERR(fake_files[i])) {
+                        fd_skipped++;           // (the file is not put: a proxy would close the fd at home when it dies)
                     }
                 }
                 spin_unlock(&hijacked_stub_task->files->file_lock);
+                if (fd_skipped)
+                    printk(KERN_ERR "MattX:[IMPORT] %u of %u fds do not fit the fd table of the stub (%u slots): they are NOT injected, the process will see EBADF on them\n",
+                           fd_skipped, pending_migration->fd_count, fd_slots);
                 mattx_dbg("[IMPORT] Successfully injected %u Fake FDs (%d of them opened natively, the rest proxies)!\n",
                           pending_migration->fd_count, rb_done);
             }
@@ -741,7 +753,7 @@ static void do_handle_return_blueprint(struct mattx_link *link, struct mattx_hea
             // 0035: native file offsets behind vmas[]: never trust a count that does not fit the message
             need = sizeof(struct mattx_migration_req) + ((size_t)pending_migration->vma_count * sizeof(struct mattx_vma_info))
                    + ((size_t)pending_migration->fdfile_count * sizeof(struct mattx_fd_file));
-            if (pending_migration->file_count || pending_migration->fdfile_count > MAX_FDS || need > hdr->length) {
+            if (pending_migration->file_count || pending_migration->fdfile_count > MAX_CARRY_FDS || need > hdr->length) {
                 if (pending_migration->fdfile_count)
                     printk(KERN_WARNING "MattX:[RECALL] file offset table of the return blueprint does not fit (%u entries): ignored\n",
                            pending_migration->fdfile_count);
@@ -967,7 +979,7 @@ static void mattx_apply_return_fd_offsets(struct task_struct *deputy, struct mat
         {
             struct fdtable *fdt = files_fdtable(deputy->files);
 
-            if (fd < fdt->max_fds && fd < MAX_FDS) {
+            if (fd < fdt->max_fds && fd < MAX_CARRY_FDS) {
                 f = rcu_dereference_raw(fdt->fd[fd]);
                 if (f)
                     get_file(f);

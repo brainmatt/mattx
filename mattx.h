@@ -118,7 +118,21 @@
 #define MAX_FILE_VMAS 512       // file-backed read-only VMAs a blueprint can carry as "map this file there" (issue #67, P3, 0032/0033: one per shard for colibri COLI_MMAP)
 #define MAX_GUESTS 1024 
 #define MAX_GANG_THREADS 16
-#define MAX_FDS 256
+/*
+ * 0048a: MAX_FDS used to mean three things at once (256 each):
+ *   MAX_CARRY_FDS    - the fds a blueprint carries (open_fds[] below, the fd file table, the stub's fd table)
+ *   MAX_EXPORT_FILES - MattXFS files one Surrogate has open through the export registry (slot = fd - MATTX_MFS_FD_BASE),
+ *                      and the global table of files this node opened for remote MattXFS clients (mfs_open_files)
+ * An fd number >= MATTX_MFS_FD_BASE means "MattXFS export slot" in the syscall paths (fileio), so only the numbers
+ * 0 .. MATTX_MFS_FD_BASE-1 can be carried: that is the ceiling of MAX_CARRY_FDS, a process holding an fd above it is
+ * REFUSED (never silently truncated: the missing fds were the silent death of the colibri worker).
+ */
+#define MATTX_MFS_FD_BASE 1000
+#define MAX_CARRY_FDS MATTX_MFS_FD_BASE
+#define MAX_EXPORT_FILES 256
+// The byte offset of vmas[] in struct mattx_migration_req. The stub keeps a mirror of the struct (bin/mattx_stub.c); both
+// sides assert this number at compile time, so a drifting mirror is a build error and not a blueprint that parses as garbage.
+#define MATTX_REQ_HDR_SIZE 24070
 #define MAX_DSM_PAGES 256 // 1MB max per segment for this prototype
 
 // LEGACY inline FPU buffer of struct mattx_thread_info. Since 0041c the register image of a thread does NOT travel
@@ -436,7 +450,7 @@ struct mattx_migration_req {
     char comm[16]; 
     char dfsa_dir[256]; 
     u32 fd_count;          
-    u32 open_fds[MAX_FDS]; 
+    u32 open_fds[MAX_CARRY_FDS];
     u32 vma_count;
     u8 mattxfs_enabled; 
     u8 local_libs;          // LOCAL_LIBS of the home node: the stub bind-mounts the local library trees into the MattXFS namespace (HPC fast path)
@@ -1880,7 +1894,7 @@ extern spinlock_t mattx_dsm_lock;
 struct mattx_export_info {
     pid_t orig_pid;
     int target_node;
-    struct file *remote_files[MAX_FDS]; 
+    struct file *remote_files[MAX_EXPORT_FILES];
     bool abort_rpc; // The Kworker Kill-Switch! ---
     bool is_growing_gang; // The Gang Grower Flag!
 };
