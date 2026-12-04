@@ -5169,7 +5169,7 @@ static int entry_handler_sendto(struct kretprobe_instance *ri, struct pt_regs *r
     data->fd = (int)regs->di;
     data->buff = (void __user *)regs->si;
     data->len = (size_t)regs->dx;
-    data->flags = (unsigned int)regs->r10;
+    data->flags = (unsigned int)regs->cx;       // 0049: __sys_sendto() is a C function, not the syscall wrapper: its 4th argument is in RCX, not R10
     data->addr = (struct sockaddr __user *)regs->r8;
     data->addrlen = (int)regs->r9;
     data->remote_fd = -1;
@@ -5244,7 +5244,7 @@ static long mattx_sendto_one(struct mattx_sendto_tw *tw, struct sockaddr_storage
         memcpy(&req->addr, addr, addrlen);
     }
 
-    mattx_dbg("[RPC] Thread %d: sendto(fd=%d, %zu of %zu bytes) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, chunk, total_len, t->req_id);
+    mattx_dbg("[RPC] Thread %d: sendto(fd=%d, %zu of %zu bytes, flags 0x%x) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, chunk, total_len, tw->flags, t->req_id);
 
     if (mattx_comm_send(link, MATTX_MSG_SYS_SEND_REQ, req, sizeof(*req) + chunk) < 0) {
         // Never sleep for a reply to a request that was never sent
@@ -5358,7 +5358,7 @@ static int ret_handler_sendto(struct kretprobe_instance *ri, struct pt_regs *reg
                 tw->addr = data->addr;
                 tw->addrlen = data->addrlen;
 
-                mattx_dbg("[HOOK] Intercepted sendto(fd=%d). Thread %d waits on its own ticket...\n", data->fd, my_pid);
+                mattx_dbg("[HOOK] Intercepted sendto(fd=%d, flags 0x%x). Thread %d waits on its own ticket...\n", data->fd, data->flags, my_pid);
                 // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
                 regs->ax = -EINTR;
 
@@ -5422,7 +5422,7 @@ static int entry_handler_recvfrom(struct kretprobe_instance *ri, struct pt_regs 
     data->fd = (int)regs->di;
     data->ubuf = (void __user *)regs->si;
     data->size = (size_t)regs->dx;
-    data->flags = (unsigned int)regs->r10;
+    data->flags = (unsigned int)regs->cx;       // 0049: __sys_recvfrom() is a C function, not the syscall wrapper: its 4th argument is in RCX, not R10
     data->remote_fd = -1;
 
     data->is_wormhole_fd = is_wormhole_fd(data->fd, &data->remote_fd);
@@ -5469,7 +5469,7 @@ static long mattx_recvfrom_one(struct mattx_recvfrom_tw *tw, size_t chunk, size_
     req.flags = tw->flags;
     req.req_id = t->req_id;
 
-    mattx_dbg("[RPC] Thread %d: recvfrom(fd=%d, %zu) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, chunk, t->req_id);
+    mattx_dbg("[RPC] Thread %d: recvfrom(fd=%d, %zu, flags 0x%x) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, chunk, tw->flags, t->req_id);
 
     if (mattx_comm_send(link, MATTX_MSG_SYS_RECV_REQ, &req, sizeof(req)) < 0) {
         // Never sleep for a reply to a request that was never sent
@@ -5567,7 +5567,7 @@ static int ret_handler_recvfrom(struct kretprobe_instance *ri, struct pt_regs *r
                 tw->size = data->size;
                 tw->flags = data->flags;
 
-                mattx_dbg("[HOOK] Intercepted recvfrom(fd=%d). Thread %d waits on its own ticket...\n", data->fd, my_pid);
+                mattx_dbg("[HOOK] Intercepted recvfrom(fd=%d, flags 0x%x). Thread %d waits on its own ticket...\n", data->fd, data->flags, my_pid);
                 // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
                 regs->ax = -EINTR;
 
@@ -5631,7 +5631,7 @@ static int entry_handler_accept(struct kretprobe_instance *ri, struct pt_regs *r
     data->fd = (int)regs->di;
     data->upeer_sockaddr = (struct sockaddr __user *)regs->si;
     data->upeer_addrlen = (int __user *)regs->dx;
-    data->flags = (int)regs->r10;
+    data->flags = (int)regs->cx;                // 0049: __sys_accept4() is a C function, not the syscall wrapper: its 4th argument is in RCX, not R10
     data->remote_fd = -1;
 
     data->is_wormhole_fd = is_wormhole_fd(data->fd, &data->remote_fd);
@@ -5698,7 +5698,7 @@ static void mattx_accept_tw_fn(struct callback_head *cb) {
     req.flags = tw->flags;
     req.req_id = t->req_id;
 
-    mattx_dbg("[RPC] Thread %d: accept(fd=%d) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, t->req_id);
+    mattx_dbg("[RPC] Thread %d: accept(fd=%d, flags 0x%x) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, tw->flags, t->req_id);
 
     if (mattx_comm_send(link, MATTX_MSG_SYS_ACCEPT_REQ, &req, sizeof(req)) < 0) {
         // Never sleep for a reply to a request that was never sent
@@ -5823,7 +5823,7 @@ static int ret_handler_accept(struct kretprobe_instance *ri, struct pt_regs *reg
                 tw->usockaddr = data->upeer_sockaddr;
                 tw->uaddrlen = data->upeer_addrlen;
 
-                mattx_dbg("[HOOK] Intercepted accept(fd=%d). Thread %d waits on its own ticket...\n", data->fd, my_pid);
+                mattx_dbg("[HOOK] Intercepted accept(fd=%d, flags 0x%x). Thread %d waits on its own ticket...\n", data->fd, data->flags, my_pid);
                 // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
                 regs->ax = -EINTR;
 
