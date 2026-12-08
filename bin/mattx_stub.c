@@ -48,6 +48,7 @@
 #include <sys/stat.h>   // For mkdir()
 #include <fcntl.h>      // open() for the file mappings
 #include <errno.h>
+#include <stdarg.h>   // stub_msg() (0050c)
 #include <limits.h>      // PATH_MAX
 #include <sys/resource.h> // getrlimit / setrlimit (0048a)
 #include <netlink/netlink.h>
@@ -186,6 +187,50 @@ _Static_assert(offsetof(struct mattx_migration_req, vmas) == MATTX_REQ_HDR_SIZE,
  * its process.
  */
 /*
+ * 0050c: the stub is started by the kernel (call_usermodehelper): nobody reads its stdout / stderr, only the file
+ * /tmp/mattx_stub.log of the node. The lines that matter for QA (FATAL, WARNING, the file mappings) are ALSO written
+ * to /dev/kmsg, so they show up in dmesg next to the [HIJACK] lines of the kernel. The device is opened per message and
+ * closed again: no fd of the stub is ever left behind for the blueprint's fd table to collide with. After the chroot into
+ * /mattxfs/<home> the /dev of this node is not visible any more (it would be the HOME node's): stub_klog_on is cleared.
+ * Levels: 3 = error / FATAL, 4 = WARNING, 6 = note.
+ */
+static int stub_klog_on = 1;
+
+static void stub_msg(FILE *f, int lvl, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+static void stub_msg(FILE *f, int lvl, const char *fmt, ...)
+{
+    char buf[1024];
+    va_list ap;
+    int n, fd;
+
+    va_start(ap, fmt);
+    n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0)
+        return;
+    if ((size_t)n >= sizeof(buf))
+        n = sizeof(buf) - 1;
+    if (fwrite(buf, 1, (size_t)n, f) != (size_t)n)
+        clearerr(f);                                // the log file is a convenience, never a reason to stop
+    if (!stub_klog_on)
+        return;
+    while (n > 0 && buf[n - 1] == '\n')
+        n--;                                        // one line = one record
+    if (n == 0)
+        return;
+    fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    {
+        char rec[1100];
+        int m = snprintf(rec, sizeof(rec), "<%d>%.*s", lvl, n, buf);
+        if (m > 0 && write(fd, rec, (size_t)m) < 0)
+            m = 0;                                  // nothing to do: dmesg is a convenience as well
+    }
+    close(fd);
+}
+
+/*
  * 0050b: a library of the local trees (LOCAL_LIBS): every node has the same packages, so the stub maps ITS OWN copy
  * natively (its own page cache, shared with the other processes of this node, no MattX traffic at all).
  * KEEP THIS LIST IN SYNC with is_hpc_local_lib() in mattx_fileio.c (/proc, /sys and /etc/ld.so.cache are no file mappings).
@@ -222,7 +267,7 @@ static int map_file_vma(const struct mattx_migration_req *req, const struct matt
     while (dlen > 1 && req->dfsa_dir[dlen - 1] == '/') dlen--;
     if (!local_lib && (dlen == 0 || strncmp(path, req->dfsa_dir, dlen) != 0 || (path[dlen] != '/' && path[dlen] != '\0'))) {
         if (!req->mattxfs_enabled) {
-            fprintf(stderr, "MattX-Stub: FATAL: file mapping '%s' is not under DFSA_DIR '%s' and MattXFS is off\n", path, req->dfsa_dir);
+            stub_msg(stderr, 3, "MattX-Stub: FATAL: file mapping '%s' is not under DFSA_DIR '%s' and MattXFS is off\n", path, req->dfsa_dir);
             return -1;
         }
         snprintf(mpath, sizeof(mpath), "/mattxfs/%u%s", req->home_node, path);     // the home node's file, through MattXFS
@@ -231,7 +276,7 @@ static int map_file_vma(const struct mattx_migration_req *req, const struct matt
 
     fd = open(openpath, O_RDONLY);
     if (fd < 0) {
-        fprintf(stderr, "MattX-Stub: FATAL: cannot open '%s' for the file mapping at 0x%lx: %s (DFSA_DIR mounted / MattXFS up on this node?)\n",
+        stub_msg(stderr, 3, "MattX-Stub: FATAL: cannot open '%s' for the file mapping at 0x%lx: %s (DFSA_DIR mounted / MattXFS up on this node?)\n",
                 openpath, (unsigned long)v->vm_start, strerror(errno));
         return -1;
     }
@@ -241,7 +286,7 @@ static int map_file_vma(const struct mattx_migration_req *req, const struct matt
     mtime_differs = fstat(fd, &st) == 0 &&
                     ((int64_t)st.st_mtim.tv_sec != vf->mtime_sec || (int64_t)st.st_mtim.tv_nsec != vf->mtime_nsec);
     if (fstat(fd, &st) != 0 || (uint64_t)st.st_size != vf->size || (mtime_differs && !local_lib)) {
-        fprintf(stderr, "MattX-Stub: FATAL: '%s' here is not the file of the home node (size %llu/%llu, mtime %lld.%09ld/%lld.%09lld)\n",
+        stub_msg(stderr, 3, "MattX-Stub: FATAL: '%s' here is not the file of the home node (size %llu/%llu, mtime %lld.%09ld/%lld.%09lld)\n",
                 openpath, (unsigned long long)st.st_size, (unsigned long long)vf->size,
                 (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec, (long long)vf->mtime_sec, (long long)vf->mtime_nsec);
         close(fd);
@@ -249,7 +294,7 @@ static int map_file_vma(const struct mattx_migration_req *req, const struct matt
     }
 
     if (mtime_differs && local_lib)
-        fprintf(stderr, "MattX-Stub: WARNING: local library '%s': mtime %lld.%09ld here, %lld.%09lld at the home node (same size %llu): mapping the local copy\n",
+        stub_msg(stderr, 4, "MattX-Stub: WARNING: local library '%s': mtime %lld.%09ld here, %lld.%09lld at the home node (same size %llu): mapping the local copy\n",
                 openpath, (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec,
                 (long long)vf->mtime_sec, (long long)vf->mtime_nsec, (unsigned long long)vf->size);
 
@@ -261,10 +306,10 @@ static int map_file_vma(const struct mattx_migration_req *req, const struct matt
     addr = mmap((void *)v->vm_start, v->vm_end - v->vm_start, prot, flags, fd, (off_t)vf->pgoff);
     close(fd);
     if (addr == MAP_FAILED) {
-        fprintf(stderr, "MattX-Stub: FATAL: mmap of '%s' at 0x%lx failed: %s\n", openpath, (unsigned long)v->vm_start, strerror(errno));
+        stub_msg(stderr, 3, "MattX-Stub: FATAL: mmap of '%s' at 0x%lx failed: %s\n", openpath, (unsigned long)v->vm_start, strerror(errno));
         return -1;
     }
-    printf("MattX-Stub: File mapping 0x%lx - 0x%lx = '%s' offset %llu (%s%s, no pages sent)\n",
+    stub_msg(stdout, 6, "MattX-Stub: File mapping 0x%lx - 0x%lx = '%s' offset %llu (%s%s, no pages sent)\n",
            (unsigned long)v->vm_start, (unsigned long)v->vm_end, openpath, (unsigned long long)vf->pgoff,
            (v->vm_flags & 0x8) ? "shared" : "private", local_lib ? ", local library, native" : "");
     return 0;
@@ -358,7 +403,7 @@ static int blueprint_cb(struct nl_msg *msg, void *arg) {
         // 0033: the kernel sends the blueprint in chunks (a netlink attribute holds at most 65535 bytes)
         if (!received_req) {
             if (off != 0 || total == 0 || total < (uint32_t)len) {
-                fprintf(stderr, "MattX-Stub: FATAL - bad first blueprint chunk (offset %u, len %d, total %u)\n", off, len, total);
+                stub_msg(stderr, 3, "MattX-Stub: FATAL - bad first blueprint chunk (offset %u, len %d, total %u)\n", off, len, total);
                 return NL_SKIP;
             }
             received_req = malloc(total);
@@ -371,7 +416,7 @@ static int blueprint_cb(struct nl_msg *msg, void *arg) {
             bp_got += len;
             printf("MattX-Stub: [CALLBACK] Blueprint chunk: offset %u, %d bytes (%u of %u)\n", off, len, bp_got, bp_total);
         } else {
-            fprintf(stderr, "MattX-Stub: WARNING - unexpected blueprint chunk (offset %u, len %d, have %u of %u): ignored\n", off, len, bp_got, bp_total);
+            stub_msg(stderr, 4, "MattX-Stub: WARNING - unexpected blueprint chunk (offset %u, len %d, have %u of %u): ignored\n", off, len, bp_got, bp_total);
         }
     }
     return NL_OK;
@@ -449,7 +494,7 @@ int main() {
     family_id = genl_ctrl_resolve(sock, "MATTX");
     
     if (family_id < 0) {
-        fprintf(stderr, "MattX-Stub: Kernel module not loaded!\n");
+        stub_msg(stderr, 3, "MattX-Stub: Kernel module not loaded!\n");
         return -1;
     }
 
@@ -459,7 +504,7 @@ int main() {
     genlmsg_put(msg, NL_AUTO_PORT, NL_AUTO_SEQ, family_id, 0, 0, MATTX_CMD_GET_BLUEPRINT, 1);
     
     if (nl_send_auto(sock, msg) < 0) {
-        fprintf(stderr, "MattX-Stub: Failed to request blueprint.\n");
+        stub_msg(stderr, 3, "MattX-Stub: Failed to request blueprint.\n");
         return -1;
     }
     nlmsg_free(msg);
@@ -470,13 +515,13 @@ int main() {
     while (!received_req && retries > 0) {
         int err = nl_recvmsgs_default(sock);
         if (err < 0) {
-            fprintf(stderr, "MattX-Stub: Error receiving netlink message: %d\n", err);
+            stub_msg(stderr, 3, "MattX-Stub: Error receiving netlink message: %d\n", err);
         }
         retries--;
     }
 
     if (!received_req) {
-        fprintf(stderr, "MattX-Stub: FATAL - No blueprint received after 10 attempts!\n");
+        stub_msg(stderr, 3, "MattX-Stub: FATAL - No blueprint received after 10 attempts!\n");
         return -1;
     }
 
@@ -493,19 +538,19 @@ int main() {
             genlmsg_put(msg, NL_AUTO_PORT, NL_AUTO_SEQ, family_id, 0, 0, MATTX_CMD_GET_BLUEPRINT, 1);
             nla_put_u32(msg, MATTX_ATTR_BP_OFFSET, bp_got);
             if (nl_send_auto(sock, msg) < 0) {
-                fprintf(stderr, "MattX-Stub: FATAL - Failed to request blueprint chunk at offset %u.\n", bp_got);
+                stub_msg(stderr, 3, "MattX-Stub: FATAL - Failed to request blueprint chunk at offset %u.\n", bp_got);
                 return -1;
             }
             nlmsg_free(msg);
 
             while (bp_got == before && tries > 0) {
                 int err = nl_recvmsgs_default(sock);
-                if (err < 0) fprintf(stderr, "MattX-Stub: Error receiving blueprint chunk: %d (attempt %d)\n", err, attempt + 1);
+                if (err < 0) stub_msg(stderr, 3, "MattX-Stub: Error receiving blueprint chunk: %d (attempt %d)\n", err, attempt + 1);
                 tries--;
             }
         }
         if (bp_got == before) {
-            fprintf(stderr, "MattX-Stub: FATAL - Blueprint chunk at offset %u never arrived (have %u of %u)!\n", before, bp_got, bp_total);
+            stub_msg(stderr, 3, "MattX-Stub: FATAL - Blueprint chunk at offset %u never arrived (have %u of %u)!\n", before, bp_got, bp_total);
             return -1;
         }
     }
@@ -520,13 +565,13 @@ int main() {
                       + (size_t)received_req->file_count * sizeof(struct mattx_vma_file)
                       + (size_t)received_req->fdfile_count * sizeof(struct mattx_fd_file);
         if (bp_total < sizeof(*received_req) || need != bp_total) {
-            fprintf(stderr, "MattX-Stub: FATAL - the blueprint has %u bytes, its header says %zu (VMAs %u, files %u, fd files %u): mattx-stub and the mattx module do not match, reinstall both (make install)\n",
+            stub_msg(stderr, 3, "MattX-Stub: FATAL - the blueprint has %u bytes, its header says %zu (VMAs %u, files %u, fd files %u): mattx-stub and the mattx module do not match, reinstall both (make install)\n",
                     bp_total, need, received_req->vma_count, received_req->file_count, received_req->fdfile_count);
             return -1;
         }
     }
 
-    printf("MattX-Stub: Blueprint received. Original PID: %u, Name: '%s', UID: %u, GID: %u, VMAs: %u, FDs: %u\n", 
+    stub_msg(stdout, 6, "MattX-Stub: Blueprint received. Original PID: %u, Name: '%s', UID: %u, GID: %u, VMAs: %u, FDs: %u\n",
            received_req->orig_pid, received_req->comm, received_req->uid, received_req->gid, received_req->vma_count, received_req->fd_count);
 
     for (uint32_t i = 0; i < received_req->vma_count; i++) {
@@ -538,7 +583,7 @@ int main() {
         if (v.is_file) {
             struct mattx_vma_file vf;
             if (v.file_idx >= received_req->file_count) {
-                fprintf(stderr, "MattX-Stub: FATAL: VMA %u wants file entry %u, the blueprint has %u\n", i, v.file_idx, received_req->file_count);
+                stub_msg(stderr, 3, "MattX-Stub: FATAL: VMA %u wants file entry %u, the blueprint has %u\n", i, v.file_idx, received_req->file_count);
                 exit(1);
             }
             // the table is behind vmas[vma_count], packed: copy it out
@@ -612,7 +657,7 @@ int main() {
             setrlimit(RLIMIT_NOFILE, &old_rl);
     }
     
-    printf("MattX-Stub: Memory carved and FD table expanded to %d. Ready for hijack.\n", MAX_CARRY_FDS);
+    stub_msg(stdout, 6, "MattX-Stub: Memory carved and FD table expanded to %d. Ready for hijack.\n", MAX_CARRY_FDS);
 
     // --- PHASE 22 & 23 - THE NAMESPACE ILLUSION & DFSA ---
     if (received_req->mattxfs_enabled) {
@@ -649,6 +694,7 @@ int main() {
             else
                 printf("MattX-Stub: LOCAL_LIBS is off: libraries come from the home node\n");
 
+            stub_klog_on = 0;               // 0050c: behind the chroot /dev is the home node's
             if (chroot(mfs_path) == 0) {
                 // 4. Pivot into the new root!
                 if (chdir("/") < 0) {
@@ -670,7 +716,7 @@ int main() {
     nla_put_u32(msg, MATTX_ATTR_STUB_PID, my_pid);
 
     if (nl_send_auto(sock, msg) < 0) {
-        fprintf(stderr, "MattX-Stub: Failed to send HIJACK_ME\n");
+        stub_msg(stderr, 3, "MattX-Stub: Failed to send HIJACK_ME\n");
     } else {
         printf("MattX-Stub: HIJACK_ME sent. Stopping myself for transplant...\n");
     }
