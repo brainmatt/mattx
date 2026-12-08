@@ -730,6 +730,22 @@ bool is_hpc_local_lib(const char *path) {
 }
 EXPORT_SYMBOL(is_hpc_local_lib);
 
+/*
+ * 0050a: which node really serves an open of a MattXFS path (and so every later request on that file)?
+ * With LOCAL_LIBS the HPC fast path of mattx_rpc_vfs_open() opens a library of the local trees (/usr/lib ...) on THIS
+ * node, in THIS node's mfs_open_files[] and hands back THIS node's slot number. The caller has to remember that node
+ * next to the slot: with the home node beside a local slot number every read, close or lock went to the wrong table
+ * (EBADF -> SIGBUS in a mapped library, or - worse - the bytes of whatever file sat in that slot at home, and the
+ * close closed it). One decision point: mattx_rpc_vfs_open() and MattXFS both ask here.
+ */
+int mattx_vfs_open_node(int node_id, const char *path)
+{
+    if (node_id != my_node_id && config_hpc_local_libs && is_hpc_local_lib(path))
+        return my_node_id;
+    return node_id;
+}
+EXPORT_SYMBOL(mattx_vfs_open_node);
+
 // --- The VFS Proxy (Fake FDs) ---
 
 // Forward declaration for the universal remote file fetcher
@@ -10205,7 +10221,7 @@ int mattx_rpc_vfs_open(int node_id, const char *path, int flags, int mode, int *
     struct mattx_ticket *t;
     struct mattx_vfs_open_req req;
 
-    bool is_local_hpc = (config_hpc_local_libs && is_hpc_local_lib(path));
+    bool is_local_hpc = (mattx_vfs_open_node(node_id, path) != node_id);     // 0050a: one decision point
 
     // The Local Fast-Path (With Chroot Escape!) ---
     if (node_id == my_node_id || is_local_hpc) {

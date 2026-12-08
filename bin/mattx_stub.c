@@ -185,6 +185,21 @@ _Static_assert(offsetof(struct mattx_migration_req, vmas) == MATTX_REQ_HDR_SIZE,
  * is fatal (a zero filled hole in the weights would be silently wrong): the stub says why and ends, the home node keeps
  * its process.
  */
+/*
+ * 0050b: a library of the local trees (LOCAL_LIBS): every node has the same packages, so the stub maps ITS OWN copy
+ * natively (its own page cache, shared with the other processes of this node, no MattX traffic at all).
+ * KEEP THIS LIST IN SYNC with is_hpc_local_lib() in mattx_fileio.c (/proc, /sys and /etc/ld.so.cache are no file mappings).
+ */
+static int is_local_lib_path(const char *p)
+{
+    static const char *const pre[] = { "/lib/", "/lib64/", "/usr/lib/", "/usr/lib64/", "/usr/share/locale/" };
+
+    for (size_t i = 0; i < sizeof(pre) / sizeof(pre[0]); i++)
+        if (strncmp(p, pre[i], strlen(pre[i])) == 0)
+            return 1;
+    return 0;
+}
+
 static int map_file_vma(const struct mattx_migration_req *req, const struct mattx_vma_info *v, const struct mattx_vma_file *vf)
 {
     size_t dlen = strnlen(req->dfsa_dir, sizeof(req->dfsa_dir));
@@ -195,12 +210,17 @@ static int map_file_vma(const struct mattx_migration_req *req, const struct matt
     int prot = 0, flags = MAP_FIXED;
     void *addr;
     int fd;
+    int local_lib;
+    int mtime_differs;
 
     memcpy(path, vf->path, sizeof(vf->path));
     path[sizeof(vf->path)] = '\0';
 
+    // 0050b: LOCAL_LIBS on the home node and a path of the local library trees: open this node's own copy, as it is
+    local_lib = req->local_libs && is_local_lib_path(path);
+
     while (dlen > 1 && req->dfsa_dir[dlen - 1] == '/') dlen--;
-    if (dlen == 0 || strncmp(path, req->dfsa_dir, dlen) != 0 || (path[dlen] != '/' && path[dlen] != '\0')) {
+    if (!local_lib && (dlen == 0 || strncmp(path, req->dfsa_dir, dlen) != 0 || (path[dlen] != '/' && path[dlen] != '\0'))) {
         if (!req->mattxfs_enabled) {
             fprintf(stderr, "MattX-Stub: FATAL: file mapping '%s' is not under DFSA_DIR '%s' and MattXFS is off\n", path, req->dfsa_dir);
             return -1;
@@ -215,14 +235,23 @@ static int map_file_vma(const struct mattx_migration_req *req, const struct matt
                 openpath, (unsigned long)v->vm_start, strerror(errno));
         return -1;
     }
-    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size != vf->size ||
-        (int64_t)st.st_mtim.tv_sec != vf->mtime_sec || (int64_t)st.st_mtim.tv_nsec != vf->mtime_nsec) {
+    // The size always has to match. The mtime has to match for the shared NAS and MattXFS (the very same file: a changed
+    // mtime means it was replaced). For a local library it only proves where the package was unpacked (pip, conda,
+    // make install, a reinstall): a different mtime with the same size is reported, the local copy is mapped.
+    mtime_differs = fstat(fd, &st) == 0 &&
+                    ((int64_t)st.st_mtim.tv_sec != vf->mtime_sec || (int64_t)st.st_mtim.tv_nsec != vf->mtime_nsec);
+    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size != vf->size || (mtime_differs && !local_lib)) {
         fprintf(stderr, "MattX-Stub: FATAL: '%s' here is not the file of the home node (size %llu/%llu, mtime %lld.%09ld/%lld.%09lld)\n",
                 openpath, (unsigned long long)st.st_size, (unsigned long long)vf->size,
                 (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec, (long long)vf->mtime_sec, (long long)vf->mtime_nsec);
         close(fd);
         return -1;
     }
+
+    if (mtime_differs && local_lib)
+        fprintf(stderr, "MattX-Stub: WARNING: local library '%s': mtime %lld.%09ld here, %lld.%09lld at the home node (same size %llu): mapping the local copy\n",
+                openpath, (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec,
+                (long long)vf->mtime_sec, (long long)vf->mtime_nsec, (unsigned long long)vf->size);
 
     if (v->vm_flags & 0x1) prot |= PROT_READ;     // VM_READ
     if (v->vm_flags & 0x2) prot |= PROT_WRITE;    // VM_WRITE
@@ -235,9 +264,9 @@ static int map_file_vma(const struct mattx_migration_req *req, const struct matt
         fprintf(stderr, "MattX-Stub: FATAL: mmap of '%s' at 0x%lx failed: %s\n", openpath, (unsigned long)v->vm_start, strerror(errno));
         return -1;
     }
-    printf("MattX-Stub: File mapping 0x%lx - 0x%lx = '%s' offset %llu (%s, no pages sent)\n",
+    printf("MattX-Stub: File mapping 0x%lx - 0x%lx = '%s' offset %llu (%s%s, no pages sent)\n",
            (unsigned long)v->vm_start, (unsigned long)v->vm_end, openpath, (unsigned long long)vf->pgoff,
-           (v->vm_flags & 0x8) ? "shared" : "private");
+           (v->vm_flags & 0x8) ? "shared" : "private", local_lib ? ", local library, native" : "");
     return 0;
 }
 

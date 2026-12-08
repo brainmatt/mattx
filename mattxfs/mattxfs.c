@@ -89,18 +89,26 @@ static int mattxfs_remote_file_open(struct inode *inode, struct file *file) {
     char path_buf[256];
     int node_id = get_node_id_from_dentry(dentry);
     int remote_fd = -1;
+    int serving;
     int err;
 
     get_remote_path_from_dentry(dentry, path_buf, sizeof(path_buf));
+
+    // 0050a: a LOCAL_LIBS path is opened on THIS node (HPC fast path): the slot number is this node's, so this node
+    // is the one every later read / close / lock of the file has to go to, not the home node of the dentry.
+    serving = mattx_vfs_open_node(node_id, path_buf);
 
     err = mattx_rpc_vfs_open(node_id, path_buf, file->f_flags, inode->i_mode, &remote_fd);
     if (err == 0) {
         struct mattxfs_file_info *fi = kzalloc(sizeof(*fi), GFP_KERNEL);
         if (!fi) {
-            mattx_rpc_vfs_close(node_id, remote_fd);
+            mattx_rpc_vfs_close(serving, remote_fd);
             return -ENOMEM;
         }
-        fi->node_id = node_id;
+        if (serving != node_id)
+            mattx_dbg("[VFS] OPEN '%s': LOCAL_LIBS path, served by this node %d (slot %d), not by home node %d\n",
+                      path_buf, serving, remote_fd, node_id);
+        fi->node_id = serving;
         fi->remote_fd = remote_fd;
         file->private_data = fi;
     }

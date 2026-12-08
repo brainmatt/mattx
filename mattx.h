@@ -2569,6 +2569,7 @@ extern struct task_struct *balancer_thread;
 
 // The HPC Fast-Path Helper
 bool is_hpc_local_lib(const char *path);
+int mattx_vfs_open_node(int node_id, const char *path);    // 0050a: the node that serves an open (my_node_id for a LOCAL_LIBS path)
 
 int mattx_expel_guest(pid_t local_pid);
 
