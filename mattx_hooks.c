@@ -8674,6 +8674,75 @@ struct mattx_rseq_user {
 };
 #endif
 
+/*
+ * 0045b: what do the page tables say about one user address? Same lockless walk as mattx_dsm_pte_writable() (no
+ * exported symbol: pte_offset_kernel + ptep_get_lockless). The caller holds mmap_read_lock, so the VMA cannot go away;
+ * a racing thread of the same mm can still change an entry under the walk - the result only feeds a log line.
+ * The rseq slow path has to WRITE the area; this tells what that write needs: nothing (present + writable), a CoW /
+ * dirty-tracking fault (present, read-only), or a demand fault (none / swap entry / marker).
+ */
+static void mattx_pte_describe(struct mm_struct *mm, unsigned long addr, char *buf, size_t len)
+{
+    pgd_t *pgd;
+    p4d_t *p4d;
+    pud_t *pud;
+    pmd_t *pmd;
+    pte_t *ptep, pte;
+
+    pgd = pgd_offset(mm, addr);
+    if (pgd_none(*pgd) || pgd_bad(*pgd)) {
+        snprintf(buf, len, "no PGD entry (needs a demand fault)");
+        return;
+    }
+    p4d = p4d_offset(pgd, addr);
+    if (p4d_none(*p4d) || p4d_bad(*p4d)) {
+        snprintf(buf, len, "no P4D entry (needs a demand fault)");
+        return;
+    }
+    pud = pud_offset(p4d, addr);
+    if (pud_none(*pud)) {
+        snprintf(buf, len, "no PUD entry (needs a demand fault)");
+        return;
+    }
+    if (pud_leaf(*pud)) {
+        snprintf(buf, len, "PUD huge page, %s", pud_write(*pud) ? "writable" : "read-only");
+        return;
+    }
+    if (pud_bad(*pud)) {
+        snprintf(buf, len, "bad PUD entry");
+        return;
+    }
+    pmd = pmd_offset(pud, addr);
+    if (pmd_none(*pmd)) {
+        snprintf(buf, len, "no PMD entry (needs a demand fault)");
+        return;
+    }
+    if (pmd_leaf(*pmd)) {
+        snprintf(buf, len, "PMD huge page, %s%s", pmd_present(*pmd) ? "present, " : "NOT present (migration / split in flight), ",
+                 pmd_write(*pmd) ? "writable" : "read-only");
+        return;
+    }
+    if (pmd_bad(*pmd)) {
+        snprintf(buf, len, "bad PMD entry");
+        return;
+    }
+    ptep = pte_offset_kernel(pmd, addr);
+    pte = ptep_get_lockless(ptep);
+    if (pte_none(pte)) {
+        snprintf(buf, len, "PTE none (never faulted in, or zapped: needs a demand fault)");
+        return;
+    }
+    if (!pte_present(pte)) {
+        snprintf(buf, len, "PTE NOT present (swap, migration or marker entry: needs a fault) raw 0x%lx", (unsigned long)pte_val(pte));
+        return;
+    }
+    snprintf(buf, len, "PTE present, %s, %s, %s%s raw 0x%lx",
+             pte_write(pte) ? "writable (no fault needed)" : "read-only (a write needs a CoW / dirty fault)",
+             pte_dirty(pte) ? "dirty" : "clean",
+             pte_special(pte) ? "SPECIAL (no struct page)" : "normal page",
+             pte_uffd_wp(pte) ? ", uffd-wp" : "", (unsigned long)pte_val(pte));
+}
+
 static void mattx_peek_rseq(struct mm_struct *mm) {
     struct task_struct *t = current;
     struct signal_struct *sig = t->signal;
@@ -8717,6 +8786,34 @@ static void mattx_peek_rseq(struct mm_struct *mm) {
             mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: user area cpu_id_start %u cpu_id %u node_id %u mm_cid %u flags 0x%x rseq_cs 0x%llx\n",
                       t->pid, ru.cpu_id_start, ru.cpu_id, ru.node_id, ru.mm_cid, ru.flags,
                       (unsigned long long)ru.rseq_cs);
+
+        // 0045b: the rseq slow path WRITES this area and resolves a fault itself; when it cannot, it forces the SIGSEGV.
+        // What would that write need?
+        if (vma && vma->vm_start <= addr)
+            mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: VMA details: maywrite %d shared %d uffd 0x%lx locked %d anon_vma %s vm_ops %ps, mm map_count %d\n",
+                      t->pid, (vma->vm_flags & VM_MAYWRITE) ? 1 : 0, (vma->vm_flags & VM_SHARED) ? 1 : 0,
+                      (unsigned long)(vma->vm_flags & (VM_UFFD_MISSING | VM_UFFD_WP)),
+                      (vma->vm_flags & VM_LOCKED) ? 1 : 0, vma->anon_vma ? "yes" : "NO",
+                      vma->vm_ops, mm->map_count);
+        {
+            char pte_buf[160];
+
+            mattx_pte_describe(mm, addr, pte_buf, sizeof(pte_buf));
+            mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: page tables of 0x%lx: %s\n", t->pid, addr, pte_buf);
+        }
+        {
+            // Write probe: the SAME 4 bytes are written back with page faults disabled. Nothing changes (identical
+            // value, own thread is in the kernel so nobody updates it), and no fault is ever resolved by this.
+            // OK = the store needs no fault at all; FAILED = it needs a fault (the table line above says which).
+            u32 same;
+
+            if (copy_from_user_nofault(&same, up, sizeof(same)))
+                mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: write probe skipped (area not readable)\n", t->pid);
+            else if (copy_to_user_nofault((void __user *)up, &same, sizeof(same)))
+                mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: write probe FAILED: the store needs a page fault (CoW / demand fault / no access)\n", t->pid);
+            else
+                mattx_dbg("[BLACKBOX] PEEK: rseq TID %d: write probe OK: same value written back without a fault\n", t->pid);
+        }
     }
 #else
     mattx_dbg("[BLACKBOX] PEEK: kernel built without CONFIG_RSEQ\n");
