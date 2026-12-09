@@ -1006,6 +1006,72 @@ static struct file *mfs_open_files[MAX_EXPORT_FILES];
 static int mfs_open_owner[MAX_EXPORT_FILES];
 static DEFINE_SPINLOCK(mfs_file_lock);
 
+/*
+ * 0051b: the ONE place that looks a MattXFS slot up for a request. A slot number only means something on the node that
+ * holds the table, and only for the node that opened it (mfs_open_owner[]): a request with a slot of ANOTHER node's file
+ * is the signature of the bug class of 0050a (a wrong node stored next to a slot number), or of a stale close that hits
+ * a slot meanwhile reused by another node. @sender is the node the request came from (my_node_id for the local fast path
+ * of the home node's own MattXFS mount).
+ * Module parameter mfs_owner_check: 0 = off, 1 = warn (default: logged, the request is served as before),
+ * 2 = refuse (-EBADF / nothing closed). Not caught: a stale close from the SAME node that hits a slot it reused
+ * itself (that needs a generation count in the slot).
+ */
+static unsigned int mfs_owner_check = 1;
+module_param_named(mfs_owner_check, mfs_owner_check, uint, 0644);
+MODULE_PARM_DESC(mfs_owner_check, "MattXFS slot owner check: 0 off, 1 warn (default), 2 refuse the request");
+
+static void mattx_mfs_slot_report(const char *op, int slot, int sender, int owner, bool served)
+{
+    if ((unsigned int)slot >= MAX_EXPORT_FILES)
+        printk_ratelimited(KERN_WARNING "MattX:[VFS] %s from Node %d: slot %d is out of range (0..%d)\n",
+                           op, sender, slot, MAX_EXPORT_FILES - 1);
+    else if (owner == -1)
+        mattx_dbg("[VFS] %s from Node %d: slot %d is empty (closed already, or never opened)\n", op, sender, slot);
+    else if (owner != sender && READ_ONCE(mfs_owner_check))
+        printk_ratelimited(KERN_WARNING "MattX:[VFS] %s: slot %d is owned by Node %d, the request came from Node %d (%s)\n",
+                           op, slot, owner, sender, served ? "served, mfs_owner_check=1" : "REFUSED, mfs_owner_check=2");
+}
+
+// The file of @slot with a reference taken, or NULL
+static struct file *mattx_mfs_slot_get(int slot, int sender, const char *op)
+{
+    struct file *f = NULL;
+    int owner = -1;
+
+    spin_lock(&mfs_file_lock);
+    if ((unsigned int)slot < MAX_EXPORT_FILES && mfs_open_files[slot]) {
+        owner = mfs_open_owner[slot];
+        if (owner == sender || READ_ONCE(mfs_owner_check) < 2) {
+            f = mfs_open_files[slot];
+            get_file(f);
+        }
+    }
+    spin_unlock(&mfs_file_lock);
+    if (!f || owner != sender)
+        mattx_mfs_slot_report(op, slot, sender, owner, f != NULL);
+    return f;
+}
+
+// The file of @slot, taken OUT of the table (the caller owns the reference and fput()s it outside the lock), or NULL
+static struct file *mattx_mfs_slot_take(int slot, int sender, const char *op)
+{
+    struct file *f = NULL;
+    int owner = -1;
+
+    spin_lock(&mfs_file_lock);
+    if ((unsigned int)slot < MAX_EXPORT_FILES && mfs_open_files[slot]) {
+        owner = mfs_open_owner[slot];
+        if (owner == sender || READ_ONCE(mfs_owner_check) < 2) {
+            f = mfs_open_files[slot];
+            mfs_open_files[slot] = NULL;
+        }
+    }
+    spin_unlock(&mfs_file_lock);
+    if (!f || owner != sender)
+        mattx_mfs_slot_report(op, slot, sender, owner, f != NULL);
+    return f;
+}
+
 #include <linux/version.h>
 #include <linux/falloc.h>
 #include <linux/hash.h>
@@ -10315,12 +10381,7 @@ ssize_t mattx_rpc_vfs_read(int node_id, int remote_fd, void *buf, size_t count, 
     // --- NEW: The Local Fast-Path! ---
     if (node_id == my_node_id) {
         struct file *f = NULL;
-        spin_lock(&mfs_file_lock);
-        if (remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
-            f = mfs_open_files[remote_fd];
-            get_file(f);
-        }
-        spin_unlock(&mfs_file_lock);
+        f = mattx_mfs_slot_get(remote_fd, my_node_id, "READ");
         
         if (!f) return -EBADF;
         bytes_read = kernel_read(f, buf, count, pos);
@@ -10429,12 +10490,7 @@ ssize_t mattx_rpc_vfs_write(int node_id, int remote_fd, const void *buf, size_t 
     // --- NEW: The Local Fast-Path! ---
     if (node_id == my_node_id) {
         struct file *f = NULL;
-        spin_lock(&mfs_file_lock);
-        if (remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
-            f = mfs_open_files[remote_fd];
-            get_file(f);
-        }
-        spin_unlock(&mfs_file_lock);
+        f = mattx_mfs_slot_get(remote_fd, my_node_id, "WRITE");
         
         if (!f) return -EBADF;
         bytes_written = kernel_write(f, buf, count, pos);
@@ -10504,12 +10560,7 @@ loff_t mattx_rpc_vfs_llseek(int node_id, int remote_fd, loff_t offset, int whenc
     // --- NEW: The Local Fast-Path! ---
     if (node_id == my_node_id) {
         struct file *f = NULL;
-        spin_lock(&mfs_file_lock);
-        if (remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
-            f = mfs_open_files[remote_fd];
-            get_file(f);
-        }
-        spin_unlock(&mfs_file_lock);
+        f = mattx_mfs_slot_get(remote_fd, my_node_id, "LSEEK");
         
         if (!f) return -EBADF;
         ret_offset = vfs_llseek(f, offset, whence);
@@ -10566,12 +10617,7 @@ int mattx_rpc_vfs_fsync(int node_id, int remote_fd, loff_t start, loff_t end, in
     // --- NEW: The Local Fast-Path! ---
     if (node_id == my_node_id) {
         struct file *f = NULL;
-        spin_lock(&mfs_file_lock);
-        if (remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
-            f = mfs_open_files[remote_fd];
-            get_file(f);
-        }
-        spin_unlock(&mfs_file_lock);
+        f = mattx_mfs_slot_get(remote_fd, my_node_id, "FSYNC");
         
         if (!f) return -EBADF;
         err = vfs_fsync_range(f, start, end, datasync);
@@ -10700,12 +10746,7 @@ void mattx_rpc_vfs_close(int node_id, int remote_fd) {
     if (node_id == my_node_id) {
         struct file *f_to_close = NULL;
         
-        spin_lock(&mfs_file_lock);
-        if (remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
-            f_to_close = mfs_open_files[remote_fd];
-            mfs_open_files[remote_fd] = NULL;
-        }
-        spin_unlock(&mfs_file_lock);
+        f_to_close = mattx_mfs_slot_take(remote_fd, my_node_id, "CLOSE (local)");
         
         // Call fput safely OUTSIDE the spinlock!
         if (f_to_close) {
@@ -11069,12 +11110,7 @@ static void mattx_vfs_read_kworker(struct work_struct *work) {
     if (count > MATTX_VFS_READ_MAX)
         count = MATTX_VFS_READ_MAX;
 
-    spin_lock(&mfs_file_lock);
-    if (req->remote_fd >= 0 && req->remote_fd < MAX_EXPORT_FILES && mfs_open_files[req->remote_fd]) {
-        f = mfs_open_files[req->remote_fd];
-        get_file(f);
-    }
-    spin_unlock(&mfs_file_lock);
+    f = mattx_mfs_slot_get(req->remote_fd, ctx->target_node, "READ");
 
     if (!f) {
         ret = -EBADF;
@@ -11241,12 +11277,7 @@ static void mattx_vfs_write_kworker(struct work_struct *work) {
     ssize_t ret;
     bool abandoned = false;
 
-    spin_lock(&mfs_file_lock);
-    if (req->remote_fd >= 0 && req->remote_fd < MAX_EXPORT_FILES && mfs_open_files[req->remote_fd]) {
-        f = mfs_open_files[req->remote_fd];
-        get_file(f);
-    }
-    spin_unlock(&mfs_file_lock);
+    f = mattx_mfs_slot_get(req->remote_fd, ctx->target_node, "WRITE");
 
     if (!f) {
         ret = -EBADF;
@@ -11358,12 +11389,7 @@ static void handle_vfs_lseek_req(struct mattx_link *link, struct mattx_header *h
         reply.req_id = req->req_id;
         reply.error = -EBADF;
 
-        spin_lock(&mfs_file_lock);
-        if (req->remote_fd < MAX_EXPORT_FILES && mfs_open_files[req->remote_fd]) {
-            f = mfs_open_files[req->remote_fd];
-            get_file(f);
-        }
-        spin_unlock(&mfs_file_lock);
+        f = mattx_mfs_slot_get(req->remote_fd, (int)hdr->sender_id, "LSEEK");
 
         if (f) {
             loff_t res = vfs_llseek(f, req->offset, req->whence);
@@ -11425,12 +11451,7 @@ static void mattx_vfs_fsync_kworker(struct work_struct *work) {
     struct file *f = NULL;
     int error = -EBADF;
 
-    spin_lock(&mfs_file_lock);
-    if (req->remote_fd >= 0 && req->remote_fd < MAX_EXPORT_FILES && mfs_open_files[req->remote_fd]) {
-        f = mfs_open_files[req->remote_fd];
-        get_file(f);
-    }
-    spin_unlock(&mfs_file_lock);
+    f = mattx_mfs_slot_get(req->remote_fd, ctx->target_node, "FSYNC");
 
     if (f) {
         mattx_dbg("[VFS] FSYNC for MattXFS FD %d (req %llu) from Node %d. Flushing (kworker)...\n",
@@ -11606,12 +11627,8 @@ static void handle_vfs_close_req(struct mattx_link *link, struct mattx_header *h
         struct mattx_vfs_close_req *req = payload;
         struct file *f_to_close = NULL;
         
-        spin_lock(&mfs_file_lock);
-        if (req->remote_fd < MAX_EXPORT_FILES && mfs_open_files[req->remote_fd]) {
-            f_to_close = mfs_open_files[req->remote_fd];
-            mfs_open_files[req->remote_fd] = NULL;
-        }
-        spin_unlock(&mfs_file_lock);
+        // 0051a/b: out of range, empty and foreign slots are reported by the lookup
+        f_to_close = mattx_mfs_slot_take(req->remote_fd, (int)hdr->sender_id, "CLOSE");
         
         // Call fput safely OUTSIDE the spinlock!
         if (f_to_close) {
@@ -11641,18 +11658,7 @@ static void handle_vfs_close_req(struct mattx_link *link, struct mattx_header *h
  * does not drop locks taken through another. The kernel does no deadlock detection for OFD owners: an ABBA pair
  * across nodes waits until it is interrupted. A conflicting lock is reported to F_GETLK with l_pid -1.
  */
-static struct file *mattx_vfs_slot_get(int remote_fd)
-{
-    struct file *f = NULL;
-
-    spin_lock(&mfs_file_lock);
-    if (remote_fd >= 0 && remote_fd < MAX_EXPORT_FILES && mfs_open_files[remote_fd]) {
-        f = mfs_open_files[remote_fd];
-        get_file(f);
-    }
-    spin_unlock(&mfs_file_lock);
-    return f;
-}
+// (0051b: the slot lookup of the lock, fallocate and setattr code is mattx_mfs_slot_get(), at the top of the file)
 
 // The lock of a home file for a request of a Surrogate: owner = that open file, never a task
 static struct file_lock *mattx_vfs_lock_build(struct file *f, bool posix, int type, loff_t start, loff_t end, bool sleep)
@@ -11755,7 +11761,7 @@ int mattx_rpc_vfs_lock(int node_id, int remote_fd, int cmd, struct file_lock *fl
 
     // The home node's own mount: the same kernel calls in the caller's thread, no RPC (interruptible natively)
     if (node_id == my_node_id) {
-        struct file *f = mattx_vfs_slot_get(remote_fd);
+        struct file *f = mattx_mfs_slot_get(remote_fd, my_node_id, "LOCK");
 
         if (!f)
             return -EBADF;
@@ -11829,7 +11835,7 @@ int mattx_rpc_vfs_flock(int node_id, int remote_fd, int cmd, struct file_lock *f
     int err;
 
     if (node_id == my_node_id) {
-        struct file *f = mattx_vfs_slot_get(remote_fd);
+        struct file *f = mattx_mfs_slot_get(remote_fd, my_node_id, "FLOCK");
 
         if (!f)
             return -EBADF;
@@ -11909,7 +11915,7 @@ static void mattx_vfs_lock_kworker(struct work_struct *work)
 
     memset(&res, 0, sizeof(res));
     res.type = F_UNLCK;
-    f = mattx_vfs_slot_get(req->remote_fd);
+    f = mattx_mfs_slot_get(req->remote_fd, ctx->target_node, "LOCK");
 
     if (!f) {
         err = -EBADF;
@@ -12034,7 +12040,7 @@ static void mattx_vfs_flock_kworker(struct work_struct *work)
     bool abandoned = false;
     int err;
 
-    f = mattx_vfs_slot_get(req->remote_fd);
+    f = mattx_mfs_slot_get(req->remote_fd, ctx->target_node, "FLOCK");
 
     if (!f) {
         err = -EBADF;
@@ -12331,7 +12337,7 @@ static int mattx_vfs_notify_apply(const struct path *p, const struct mattx_setat
     return err;
 }
 
-static int mattx_vfs_setattr_apply(const struct mattx_vfs_setattr_req *req, bool wear_creds)
+static int mattx_vfs_setattr_apply(const struct mattx_vfs_setattr_req *req, bool wear_creds, int sender)
 {
     const struct cred *old_cred = NULL;
     struct cred *cred = NULL;
@@ -12354,7 +12360,7 @@ static int mattx_vfs_setattr_apply(const struct mattx_vfs_setattr_req *req, bool
     }
 
     if (req->remote_fd >= 0) {
-        f = mattx_vfs_slot_get(req->remote_fd);
+        f = mattx_mfs_slot_get(req->remote_fd, sender, "SETATTR");
         if (!f) {
             err = -EBADF;
         } else {
@@ -12468,7 +12474,7 @@ int mattx_rpc_vfs_setattr(int node_id, int remote_fd, const char *path, const st
 
     // The home node's own MattXFS mount: the same kernel calls in the caller's thread, with the caller's own identity
     if (node_id == my_node_id) {
-        err = mattx_vfs_setattr_apply(req, false);
+        err = mattx_vfs_setattr_apply(req, false, my_node_id);
         kfree(req);
         return err;
     }
@@ -12536,7 +12542,7 @@ static void mattx_vfs_setattr_kworker(struct work_struct *work)
         err = -EINTR;
     } else {
         mattx_dbg("[VFS] SETATTR valid 0x%x (req %u) from Node %d (kworker)\n", req->a.valid, id, ctx->target_node);
-        err = mattx_vfs_setattr_apply(req, true);
+        err = mattx_vfs_setattr_apply(req, true, ctx->target_node);
         mattx_req_take_cancelled(ctx->target_node, 0, id);      // a CANCEL during the truncate is of no use any more
     }
 
@@ -15478,7 +15484,7 @@ int mattx_rpc_vfs_fallocate(int node_id, int remote_fd, int mode, loff_t offset,
 
     // The home node's own MattXFS mount: the same kernel call in the caller's thread
     if (node_id == my_node_id) {
-        struct file *f = mattx_vfs_slot_get(remote_fd);
+        struct file *f = mattx_mfs_slot_get(remote_fd, my_node_id, "FALLOCATE");
 
         if (!f)
             return -EBADF;
@@ -15528,7 +15534,7 @@ static void mattx_vfs_fallocate_kworker(struct work_struct *work)
             err = -ENOMEM;
         } else {
             const struct cred *old_cred = override_creds(cred);
-            struct file *f = mattx_vfs_slot_get(req->remote_fd);
+            struct file *f = mattx_mfs_slot_get(req->remote_fd, ctx->target_node, "FALLOCATE");
 
             if (!f) {
                 err = -EBADF;
