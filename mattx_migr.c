@@ -748,10 +748,13 @@ static bool mattx_vma_is_file_candidate(struct vm_area_struct *vma, char *pathbu
     len = strlen(p);
     if (len >= sizeof(out->path) || (len > 10 && !strcmp(p + len - 10, " (deleted)")))
         return false;
-    // DFSA_DIR: the same file at the same path on the target. Elsewhere: the target maps it through /mattxfs/<home>
-    // (MattXFS .mmap, 0032a), which needs MattXFS mode.
-    if (!mattx_path_in_dfsa(p) && !config_mattxfs_enabled)
+    // DFSA_DIR: the same file at the same path on the target. A local library tree (LOCAL_LIBS, 0050): the target opens its
+    // own copy of the library, with or without MattXFS (every node has the same packages, a hard requirement of MattX).
+    // Elsewhere: the target maps it through /mattxfs/<home> (MattXFS .mmap, 0032a), which needs MattXFS mode.
+    if (!mattx_path_in_dfsa(p) && !(config_hpc_local_libs && is_hpc_local_lib(p)) && !config_mattxfs_enabled) {
+        mattx_dbg("[EXTRACT] File mapping '%s' stays pages: not below DFSA_DIR, not a local library, MattXFS is off\n", p);
         return false;
+    }
 
     mt = inode_get_mtime(inode);
     memset(out, 0, sizeof(*out));
