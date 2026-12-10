@@ -80,6 +80,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
         req.orig_pid = rpc->orig_pid;
         req.old_remote_fd = rpc->remote_fd;
         req.new_local_fd = rpc->new_local_fd;
+        req.cloexec = (rpc->flags & O_CLOEXEC) ? 1 : 0;     // 0055b: only F_DUPFD_CLOEXEC sets it (see ret_handler_dup)
 
         mattx_dbg("[RPC] Worker started for PID %d. Sending DUP_REQ to Node %d...\n", rpc->local_pid, rpc->home_node);
         if (cluster_map[rpc->home_node]) {
@@ -1635,7 +1636,8 @@ static void mattx_rpc_worker(struct work_struct *work) {
                         spin_lock(&surrogate->files->file_lock);
                         struct fdtable *fdt = files_fdtable(surrogate->files);
                         int fd;
-                        for (fd = 3; fd < fdt->max_fds; fd++) {
+                        // 0055b: F_DUPFD(_CLOEXEC) asks for a slot >= its argument
+                        for (fd = (rpc->is_dup && rpc->dup_minfd > 3) ? rpc->dup_minfd : 3; fd < fdt->max_fds; fd++) {
                             if (!rcu_dereference_raw(fdt->fd[fd])) {
                                 local_fd = fd;
                                 __set_bit(fd, fdt->open_fds);
@@ -2169,7 +2171,7 @@ static int ret_handler_dup(struct kretprobe_instance *ri, struct pt_regs *regs) 
             // We need to pass valid flags/mode to open a new fake file proxy later in mattx_rpc_worker
             struct file *f = fget(data->oldfd);
             if (f) {
-                rpc->flags = f->f_flags;
+                rpc->flags = f->f_flags & ~O_CLOEXEC;   // 0055b: dup() never carries the close_on_exec bit over
                 fput(f);
             } else {
                 rpc->flags = O_RDWR;
@@ -9292,6 +9294,33 @@ static int ret_handler_fcntl(struct kretprobe_instance *ri, struct pt_regs *regs
             rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node; rpc->remote_fd = data->remote_fd;
             
             bool is_ioctl = strstr(get_kretprobe(ri)->kp.symbol_name, "ioctl") != NULL;
+
+            // 0055b: F_DUPFD / F_DUPFD_CLOEXEC on a ghost fd is a dup(): the Deputy gets a second slot for the same
+            // file AND the Surrogate gets a proxy in a local slot >= arg. Forwarding it as a plain fcntl handed the
+            // Deputy's new fd NUMBER to the application (no proxy behind it, a collision with a live local fd).
+            if (!is_ioctl && (data->cmd == F_DUPFD || data->cmd == F_DUPFD_CLOEXEC)) {
+                struct file *f;
+
+                if ((int)data->arg < 0) {
+                    kfree(rpc);
+                    regs->ax = -EINVAL;     // like the kernel: a negative minimum
+                    return 0;
+                }
+                rpc->is_dup = true;
+                rpc->new_local_fd = -1;
+                rpc->dup_minfd = (int)data->arg;
+                rpc->mode = 0666;
+                f = fget(data->fd);
+                rpc->flags = (f ? f->f_flags : O_RDWR) & ~O_CLOEXEC;
+                if (f) fput(f);
+                if (data->cmd == F_DUPFD_CLOEXEC) rpc->flags |= O_CLOEXEC;
+
+                mattx_dbg("[HOOK] Intercepted fcntl(%s, fd=%d, min=%d). Freezing Surrogate %d and escaping to Workqueue...\n",
+                          data->cmd == F_DUPFD_CLOEXEC ? "F_DUPFD_CLOEXEC" : "F_DUPFD", data->fd, rpc->dup_minfd, current->pid);
+                send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
+                return 0;
+            }
+
             if (is_ioctl) { rpc->is_ioctl = true; rpc->ioctl_cmd = data->cmd; } 
             else { rpc->is_fcntl = true; rpc->fcntl_cmd = data->cmd; }
             

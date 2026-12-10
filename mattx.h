@@ -640,6 +640,8 @@ struct mattx_sys_dup_req {
     u32 orig_pid;
     u32 old_remote_fd;
     u32 new_local_fd; // -1 if dynamic dup, else specific fd for dup2/dup3
+    u32 cloexec;      // 0055b: F_DUPFD_CLOEXEC: set the close_on_exec bit of the Deputy's new slot (dup/dup2 clear it)
+    u32 rsvd;
 };
 
 struct mattx_sys_dup_reply {
@@ -1667,6 +1669,7 @@ struct mattx_rpc_work {
     // For DUP
     bool is_dup;
     int new_local_fd; // -1 if just dup()
+    int dup_minfd;    // 0055b: F_DUPFD / F_DUPFD_CLOEXEC: the new local slot must be >= this fd
     
     // For UNLINK
     bool is_unlink; // For the Kprobe worker

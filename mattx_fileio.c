@@ -3200,6 +3200,9 @@ static void mattx_dup_kworker(struct work_struct *work) {
                 file_to_close = rcu_dereference_raw(fdt->fd[target_fd]); // In case dup2 overwrites an existing FD!
                 rcu_assign_pointer(fdt->fd[target_fd], file);
                 __set_bit(target_fd, fdt->open_fds);
+                // 0055b: dup()/dup2() clear the close_on_exec bit of the slot, F_DUPFD_CLOEXEC sets it
+                if (ctx->req.cloexec) __set_bit(target_fd, fdt->close_on_exec);
+                else __clear_bit(target_fd, fdt->close_on_exec);
                 get_file(file); // Increment refcount for the new FD slot!
                 new_fd = target_fd;
             }
