@@ -242,10 +242,15 @@ static void srv_case(int n, int ls, int us)
 			       pa.sin_family, AF_INET);
 			expect(r == PKT && pa.sin_port != 0 && ntohs(pa.sin_port) == payload_port(b1), "accept(): peer port %u, the client says %u",
 			       ntohs(pa.sin_port), r == PKT ? payload_port(b1) : 0);
-			expect(getpeername(c, (struct sockaddr *)&gp, &gl) == 0 && gp.sin_port == pa.sin_port &&
-			       gp.sin_addr.s_addr == pa.sin_addr.s_addr,
-			       "accept() peer %s:%u, getpeername() %s:%u (want the same)", inet_ntoa(pa.sin_addr), ntohs(pa.sin_port),
-			       inet_ntoa(gp.sin_addr), ntohs(gp.sin_port));
+			{
+				char a1[INET_ADDRSTRLEN] = "?", a2[INET_ADDRSTRLEN] = "?";
+				int gr = getpeername(c, (struct sockaddr *)&gp, &gl);     /* BEFORE expect(): its arguments are printed too */
+
+				inet_ntop(AF_INET, &pa.sin_addr, a1, sizeof(a1));
+				inet_ntop(AF_INET, &gp.sin_addr, a2, sizeof(a2));
+				expect(gr == 0 && gp.sin_port == pa.sin_port && gp.sin_addr.s_addr == pa.sin_addr.s_addr,
+				       "accept() peer %s:%u, getpeername() = %d %s:%u (want the same)", a1, ntohs(pa.sin_port), gr, a2, ntohs(gp.sin_port));
+			}
 		} else {
 			errno = e;
 		}

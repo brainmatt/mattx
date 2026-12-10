@@ -35,6 +35,7 @@
 #include <linux/random.h>
 #include <asm/syscall.h>
 #include <linux/compat.h>      // in_compat_syscall()
+#include <net/tcp_states.h>   // TCP_CLOSE (0054a: the end of a stream while a MSG_PEEK|MSG_WAITALL waits)
 
 #define MAX_VFS_RPC 64
 
@@ -3939,6 +3940,19 @@ static void handle_sys_send_reply(struct mattx_link *link, struct mattx_header *
 
 // === DATA PLANE: RECVFROM ===
 /*
+ * 0054a: MSG_PEEK|MSG_WAITALL on a stream socket. MSG_WAITALL is emulated by taking chunks until the buffer is full, but
+ * a peek takes nothing: the same bytes would be seen again and again. The kernel's tcp_recvmsg() waits until the whole
+ * length is VISIBLE in the queue (or the stream ends); that is what the two cancellable receivers below do for a peek:
+ * look again whenever the socket wakes us, and do not consume. This is true when nothing more can arrive.
+ */
+static bool mattx_stream_ended(struct socket *sock)
+{
+    struct sock *sk = sock->sk;
+
+    return READ_ONCE(sk->sk_err) || (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN) || READ_ONCE(sk->sk_state) == TCP_CLOSE;
+}
+
+/*
  * RECV_REQ (recv()/recvfrom() on a socket that lives on the home node)
  *
  * Same contract as the wormhole read: the request runs in its own kworker, is CANCELLABLE, and gets
@@ -3972,11 +3986,13 @@ static ssize_t mattx_recv_cancellable(struct socket *sock, struct file *file, vo
 {
     bool nonblock = (flags & MSG_DONTWAIT) || (file->f_flags & O_NONBLOCK);
     bool waitall = (flags & MSG_WAITALL) && !(flags & MSG_PEEK) && sock->type == SOCK_STREAM;
+    bool peekall = (flags & MSG_WAITALL) && (flags & MSG_PEEK) && sock->type == SOCK_STREAM;   // 0054a
     long rcvtimeo = nonblock ? 0 : READ_ONCE(sock->sk->sk_rcvtimeo);
     bool timed = !nonblock && rcvtimeo != MAX_SCHEDULE_TIMEOUT;
     unsigned long deadline = jiffies + rcvtimeo;
     DEFINE_WAIT_FUNC(wait, woken_wake_function);
     size_t total = 0;
+    size_t peeked = 0;                          // 0054a: bytes seen by a peek (still queued, not consumed)
     ssize_t result;
     ssize_t ret;
 
@@ -3989,6 +4005,14 @@ static ssize_t mattx_recv_cancellable(struct socket *sock, struct file *file, vo
 
         // 1. Look: never blocks
         ret = kernel_recvmsg(sock, &msg, &iov, 1, size - total, (flags & ~MSG_WAITALL) | MSG_DONTWAIT);
+        if (ret > 0 && peekall && (size_t)ret < size && !mattx_stream_ended(sock)) {
+            // 0054a: PEEK|WAITALL and not all of it is visible yet: nothing was consumed, wait for more and look again
+            peeked = ret;
+            mattx_dbg("[WORMHOLE] RECV PEEK|WAITALL for PID %u req %u: %zd of %zu bytes visible, waiting for more\n", orig_pid, req_id, ret, size);
+            ret = -EAGAIN;
+        } else if (ret > 0) {
+            peeked = 0;
+        }
         if (ret > 0) {
             if ((size_t)ret > size - total) {   // MSG_TRUNC: the real length of a datagram
                 result = ret;
@@ -4008,7 +4032,8 @@ static ssize_t mattx_recv_cancellable(struct socket *sock, struct file *file, vo
 
         // 2. Nothing (more) queued right now
         if (nonblock || (timed && time_after(jiffies, deadline))) {
-            result = total ? (ssize_t)total : -EAGAIN;
+            // a peek that saw some bytes returns them (like the kernel); nothing was consumed
+            result = total ? (ssize_t)total : peeked ? (ssize_t)peeked : -EAGAIN;
             goto out;
         }
         if (mattx_req_take_cancelled(sender, orig_pid, req_id)) {
@@ -6735,11 +6760,13 @@ static ssize_t mattx_recvmsg_cancellable(struct socket *sock, struct file *file,
 {
     bool nonblock = (flags & MSG_DONTWAIT) || (file->f_flags & O_NONBLOCK);
     bool waitall = (flags & MSG_WAITALL) && !(flags & MSG_PEEK) && sock->type == SOCK_STREAM;
+    bool peekall = (flags & MSG_WAITALL) && (flags & MSG_PEEK) && sock->type == SOCK_STREAM;   // 0054a
     long rcvtimeo = nonblock ? 0 : READ_ONCE(sock->sk->sk_rcvtimeo);
     bool timed = !nonblock && rcvtimeo != MAX_SCHEDULE_TIMEOUT;
     unsigned long deadline = jiffies + rcvtimeo;
     DEFINE_WAIT_FUNC(wait, woken_wake_function);
     size_t total = 0;
+    size_t peeked = 0;                          // 0054a: bytes seen by a peek (still queued, not consumed)
     ssize_t result;
     ssize_t ret;
 
@@ -6769,6 +6796,14 @@ static ssize_t mattx_recvmsg_cancellable(struct socket *sock, struct file *file,
                     memcpy(addr, &src, *addrlen);
             }
         }
+        if (ret > 0 && peekall && (size_t)ret < size && !mattx_stream_ended(sock)) {
+            // 0054a: PEEK|WAITALL and not all of it is visible yet: nothing was consumed, wait for more and look again
+            peeked = ret;
+            mattx_dbg("[WORMHOLE] RECVMSG PEEK|WAITALL for PID %u req %u: %zd of %zu bytes visible, waiting for more\n", orig_pid, req_id, ret, size);
+            ret = -EAGAIN;
+        } else if (ret > 0) {
+            peeked = 0;
+        }
         if (ret > 0) {
             if ((size_t)ret > size - total) {   // MSG_TRUNC: the real length of a datagram
                 result = ret;
@@ -6788,7 +6823,8 @@ static ssize_t mattx_recvmsg_cancellable(struct socket *sock, struct file *file,
 
         // 2. Nothing (more) queued right now
         if (nonblock || (timed && time_after(jiffies, deadline))) {
-            result = total ? (ssize_t)total : -EAGAIN;
+            // a peek that saw some bytes returns them (like the kernel); nothing was consumed
+            result = total ? (ssize_t)total : peeked ? (ssize_t)peeked : -EAGAIN;
             goto out;
         }
         if (mattx_req_take_cancelled(sender, orig_pid, req_id)) {

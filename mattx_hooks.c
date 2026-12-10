@@ -5505,6 +5505,10 @@ static void mattx_recvfrom_tw_fn(struct callback_head *cb) {
 
     if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
         goto out;
+    // 0054a: a peek is ONE request, never chunked (a second chunk would peek the same bytes again; peeking at an offset needs
+    // MSG_PEEK_OFF). PEEK|MSG_WAITALL waits at the home node until the chunk is visible, so a peek of more than 4096 bytes stays short.
+    if ((tw->flags & MSG_PEEK) && tw->size > 4096)
+        mattx_dbg("[RPC] Thread %d: recvfrom(MSG_PEEK) of %zu bytes is limited to 4096 (one request)\n", current->pid, tw->size);
 
     do {
         size_t chunk = min_t(size_t, tw->size - total, 4096);
@@ -8188,6 +8192,10 @@ static long mattx_recvmsg_do(struct mattx_recvmsg_tw *tw) {
               umsg.msg_control ? (size_t)umsg.msg_controllen : 0);
     if (umsg.msg_control && umsg.msg_controllen)
         mattx_dbg("[RPC] Thread %d: recvmsg control buffer ignored (ancillary data / SCM_RIGHTS are not carried)\n", current->pid);
+
+    // 0054a: a peek is ONE request (see mattx_recvfrom_tw_fn): a peek of more than 4096 bytes stays short
+    if ((flags & MSG_PEEK) && total_len > 4096)
+        mattx_dbg("[RPC] Thread %d: recvmsg(MSG_PEEK) of %zu bytes is limited to 4096 (one request)\n", current->pid, total_len);
 
     do {
         size_t chunk = min_t(size_t, total_len - total, 4096);
