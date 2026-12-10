@@ -3323,6 +3323,9 @@ static void mattx_socket_kworker(struct work_struct *work) {
                     if (!rcu_dereference_raw(fdt->fd[j])) {
                         rcu_assign_pointer(fdt->fd[j], file);
                         __set_bit(j, fdt->open_fds);
+                        // 0055: the hand-made slot has no close_on_exec bit; SOCK_CLOEXEC must show up in F_GETFD
+                        if (file_flags & O_CLOEXEC) __set_bit(j, fdt->close_on_exec);
+                        else __clear_bit(j, fdt->close_on_exec);
                         remote_fd = j;
                         err = 0;
                         break;
@@ -3335,7 +3338,7 @@ static void mattx_socket_kworker(struct work_struct *work) {
                 fput(file);
                 err = -ENFILE;
             } else {
-                mattx_dbg("[KWORKER] Successfully injected socket into Deputy Native FD: %d\n", remote_fd);
+                mattx_dbg("[KWORKER] Successfully injected socket into Deputy Native FD: %d (cloexec=%d)\n", remote_fd, !!(file_flags & O_CLOEXEC));
             }
             if (deputy) put_task_struct(deputy);
         }
@@ -4373,6 +4376,9 @@ static void mattx_accept_kworker(struct work_struct *work) {
                             if (!rcu_dereference_raw(fdt->fd[j])) {
                                 rcu_assign_pointer(fdt->fd[j], newfile);
                                 __set_bit(j, fdt->open_fds);
+                                // 0055: accept4(SOCK_CLOEXEC) -> close_on_exec bit of the Deputy's slot
+                                if (file_flags & O_CLOEXEC) __set_bit(j, fdt->close_on_exec);
+                                else __clear_bit(j, fdt->close_on_exec);
                                 remote_fd = j;
                                 break;
                             }
@@ -4385,7 +4391,7 @@ static void mattx_accept_kworker(struct work_struct *work) {
                         err = -ENFILE;
                     } else {
                         err = 0;
-                        mattx_dbg("[KWORKER] Successfully injected accepted socket into Deputy Native FD: %d\n", remote_fd);
+                        mattx_dbg("[KWORKER] Successfully injected accepted socket into Deputy Native FD: %d (cloexec=%d)\n", remote_fd, !!(file_flags & O_CLOEXEC));
 
                         // 3. Extract the peer name (client IP) natively!
                         if (newsock->ops && newsock->ops->getname) {
@@ -5712,6 +5718,9 @@ static void mattx_open_kworker(struct work_struct *work) {
                         if (!rcu_dereference_raw(fdt->fd[j])) {
                             rcu_assign_pointer(fdt->fd[j], filp);
                             __set_bit(j, fdt->open_fds);
+                            // 0055: open(O_CLOEXEC) -> close_on_exec bit of the Deputy's slot
+                            if (req->flags & O_CLOEXEC) __set_bit(j, fdt->close_on_exec);
+                            else __clear_bit(j, fdt->close_on_exec);
                             remote_fd = j;
                             err = 0;
                             break;

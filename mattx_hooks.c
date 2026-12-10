@@ -878,6 +878,8 @@ static void mattx_rpc_worker(struct work_struct *work) {
                                 if (!rcu_dereference_raw(fdt->fd[j])) {
                                     rcu_assign_pointer(fdt->fd[j], fake_file);
                                     __set_bit(j, fdt->open_fds);
+                                    if (rpc->flags & O_CLOEXEC) __set_bit(j, fdt->close_on_exec);   // 0055: legacy accept4(SOCK_CLOEXEC)
+                                    else __clear_bit(j, fdt->close_on_exec);
                                     local_fd = j;
                                     break;
                                 }
@@ -1637,6 +1639,11 @@ static void mattx_rpc_worker(struct work_struct *work) {
                             if (!rcu_dereference_raw(fdt->fd[fd])) {
                                 local_fd = fd;
                                 __set_bit(fd, fdt->open_fds);
+                                // 0055: the sabotaged local syscall left no slot behind; carry O_CLOEXEC / SOCK_CLOEXEC over
+                                if (rpc->is_socket ? (rpc->type & SOCK_CLOEXEC) : (rpc->flags & O_CLOEXEC))
+                                    __set_bit(fd, fdt->close_on_exec);
+                                else
+                                    __clear_bit(fd, fdt->close_on_exec);
                                 break;
                             }
                         }
