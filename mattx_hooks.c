@@ -5407,6 +5407,8 @@ struct recvfrom_kretprobe_data {
     void __user *ubuf;
     size_t size;
     unsigned int flags;
+    struct sockaddr __user *uaddr;      // 0054b: recvfrom()'s src_addr / addr_len (5th / 6th argument: R8 / R9 in both ABIs)
+    int __user *uaddrlen;
     bool is_wormhole_fd;
     int remote_fd;
 };
@@ -5423,6 +5425,8 @@ static int entry_handler_recvfrom(struct kretprobe_instance *ri, struct pt_regs 
     data->ubuf = (void __user *)regs->si;
     data->size = (size_t)regs->dx;
     data->flags = (unsigned int)regs->cx;       // 0049: __sys_recvfrom() is a C function, not the syscall wrapper: its 4th argument is in RCX, not R10
+    data->uaddr = (struct sockaddr __user *)regs->r8;       // 0054b: the 5th and 6th argument are R8 / R9 in the C ABI as well
+    data->uaddrlen = (int __user *)regs->r9;
     data->remote_fd = -1;
 
     data->is_wormhole_fd = is_wormhole_fd(data->fd, &data->remote_fd);
@@ -5443,22 +5447,45 @@ struct mattx_recvfrom_tw {
     void __user *ubuf;
     size_t size;
     unsigned int flags;
+    struct sockaddr __user *uaddr;      // 0054b: the caller wants the source address
+    int __user *uaddrlen;
 };
+
+/*
+ * 0054b: the tail of the kernel's own __sys_recvfrom(): move_addr_to_user(). The address is cut to the room the caller
+ * gave (*ulen), *ulen gets the real length (klen). A failure replaces the result, like in the kernel.
+ */
+static int mattx_recvfrom_addr_to_user(const struct sockaddr_storage *kaddr, int klen, struct sockaddr __user *uaddr, int __user *ulen)
+{
+    int len;
+
+    if (!ulen || get_user(len, ulen))
+        return -EFAULT;
+    if (len > klen)
+        len = klen;
+    if (len < 0)
+        return -EINVAL;
+    if (len && copy_to_user(uaddr, kaddr, len))
+        return -EFAULT;
+    return put_user(klen, ulen) ? -EFAULT : 0;
+}
 
 // One request of at most 4096 bytes: the bytes (or -errno) the home node received, already copied to
 // user space at ubuf + off. -EINTR when interrupted before anything arrived.
-static long mattx_recvfrom_one(struct mattx_recvfrom_tw *tw, size_t chunk, size_t off)
+static long mattx_recvfrom_one(struct mattx_recvfrom_tw *tw, size_t chunk, size_t off, struct mattx_recvfrom_blob *meta)
 {
     struct mattx_sys_recv_req req;
     struct mattx_ticket *t;
     struct mattx_link *link;
+    bool want_addr = tw->uaddr != NULL;
     long ret = -EINTR;
 
     link = READ_ONCE(cluster_map[tw->home_node]);
     if (!link)
         return -EIO;
 
-    t = mattx_ticket_add(tw->orig_pid, tw->home_node, chunk);
+    // 0054b: with the source address the ticket carries [addrlen][addr][data] (struct mattx_recvfrom_blob)
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, chunk + (want_addr ? offsetof(struct mattx_recvfrom_blob, data) : 0));
     if (!t)
         return -ENOMEM;
 
@@ -5468,6 +5495,7 @@ static long mattx_recvfrom_one(struct mattx_recvfrom_tw *tw, size_t chunk, size_
     req.size = chunk;
     req.flags = tw->flags;
     req.req_id = t->req_id;
+    req.want_addr = want_addr;
 
     mattx_dbg("[RPC] Thread %d: recvfrom(fd=%d, %zu, flags 0x%x) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, chunk, tw->flags, t->req_id);
 
@@ -5481,11 +5509,26 @@ static long mattx_recvfrom_one(struct mattx_recvfrom_tw *tw, size_t chunk, size_
     // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still
     // hands back the bytes if the home node had already received them; otherwise we return -EINTR.
     if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
-        ret = t->retval;
-        if (ret > 0) {
-            size_t n = min_t(size_t, ret, t->data_len);     // MSG_TRUNC: ret can be the real datagram length
+        const char *payload = t->data;
+        size_t plen = t->data_len;
 
-            if (!t->data || copy_to_user(tw->ubuf + off, t->data, n))
+        ret = t->retval;
+        if (ret >= 0 && want_addr) {
+            const struct mattx_recvfrom_blob *b = t->data;
+
+            if (!b || plen < offsetof(struct mattx_recvfrom_blob, data) || b->addrlen < 0 || b->addrlen > (int)sizeof(b->addr)) {
+                ret = -EIO;
+            } else {
+                meta->addrlen = b->addrlen;
+                memcpy(&meta->addr, &b->addr, b->addrlen);
+                payload = b->data;
+                plen -= offsetof(struct mattx_recvfrom_blob, data);
+            }
+        }
+        if (ret > 0) {
+            size_t n = min_t(size_t, ret, plen);            // MSG_TRUNC: ret can be the real datagram length
+
+            if (!payload || copy_to_user(tw->ubuf + off, payload, n))
                 ret = -EFAULT;
         }
     }
@@ -5500,11 +5543,19 @@ static void mattx_recvfrom_tw_fn(struct callback_head *cb) {
     struct pt_regs *regs = task_pt_regs(current);
     // MSG_WAITALL may ask for more than one request carries (4096 bytes): ask chunk by chunk
     bool waitall = (tw->flags & MSG_WAITALL) && !(tw->flags & MSG_PEEK);
+    struct mattx_recvfrom_blob *meta = NULL;    // 0054b: the source address of the last chunk
     size_t total = 0;
     long ret = -EINTR;
 
     if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
         goto out;
+    if (tw->uaddr) {
+        meta = kzalloc(sizeof(*meta), GFP_KERNEL);
+        if (!meta) {
+            ret = -ENOMEM;
+            goto out;
+        }
+    }
     // 0054a: a peek is ONE request, never chunked (a second chunk would peek the same bytes again; peeking at an offset needs
     // MSG_PEEK_OFF). PEEK|MSG_WAITALL waits at the home node until the chunk is visible, so a peek of more than 4096 bytes stays short.
     if ((tw->flags & MSG_PEEK) && tw->size > 4096)
@@ -5512,7 +5563,7 @@ static void mattx_recvfrom_tw_fn(struct callback_head *cb) {
 
     do {
         size_t chunk = min_t(size_t, tw->size - total, 4096);
-        long r = mattx_recvfrom_one(tw, chunk, total);
+        long r = mattx_recvfrom_one(tw, chunk, total, meta);
 
         if (r < 0) {
             ret = total ? (long)total : r;      // bytes already in the user buffer win over the error
@@ -5524,9 +5575,19 @@ static void mattx_recvfrom_tw_fn(struct callback_head *cb) {
     } while (waitall && total < tw->size);
 
     ret = total;
+    if (meta) {
+        // 0054b: like __sys_recvfrom(): only after a successful receive; a stream socket has no address (klen 0)
+        int err = mattx_recvfrom_addr_to_user(&meta->addr, meta->addrlen, tw->uaddr, tw->uaddrlen);
+
+        mattx_dbg("[RPC] Thread %d: recvfrom source address: %d bytes, family %d, copy-out %d\n", current->pid, meta->addrlen,
+                  meta->addrlen > 0 ? (int)meta->addr.ss_family : 0, err);
+        if (err)
+            ret = err;
+    }
     mattx_dbg("[RPC] Illusion Complete! recvfrom on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 out:
+    kfree(meta);
     regs->ax = mattx_ticket_errno(ret);       // 0037a: nothing received and interrupted: restart
     kfree(tw);
 }
@@ -5570,6 +5631,8 @@ static int ret_handler_recvfrom(struct kretprobe_instance *ri, struct pt_regs *r
                 tw->ubuf = data->ubuf;
                 tw->size = data->size;
                 tw->flags = data->flags;
+                tw->uaddr = data->uaddr;
+                tw->uaddrlen = data->uaddrlen;
 
                 mattx_dbg("[HOOK] Intercepted recvfrom(fd=%d, flags 0x%x). Thread %d waits on its own ticket...\n", data->fd, data->flags, my_pid);
                 // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
@@ -5604,6 +5667,8 @@ static int ret_handler_recvfrom(struct kretprobe_instance *ri, struct pt_regs *r
             rpc->buff = data->ubuf;
             rpc->size = data->size;
             rpc->flags = data->flags;
+            if (data->uaddr)
+                mattx_dbg("[HOOK] recvfrom(src_addr) on the SIGSTOP fallback path: the source address is not delivered (0054b covers the task_work path)\n");
 
             mattx_dbg("[HOOK] Intercepted recvfrom(fd=%d). Freezing Surrogate %d (fallback)...\n", data->fd, my_pid);
             send_sig(SIGSTOP, current, 0);

@@ -3976,12 +3976,16 @@ struct mattx_recvfrom_kworker_ctx {
     int fd;
     size_t size;
     int flags;
+    bool want_addr;     // 0054b: the caller passed a src_addr: send the source address back
     int target_node;
 };
 
 // Returns the bytes received (for MSG_TRUNC on a datagram: its real length), 0 (EOF) or -errno;
 // -EINTR: cancelled, nothing consumed. *abandoned: nobody is left to answer (unload, link gone).
+// *addrlen / *addr (only when want_addr) describe the LAST message that was received, like the recvmsg() receiver:
+// 0 for a stream socket, the source address for UDP and other datagram sockets.
 static ssize_t mattx_recv_cancellable(struct socket *sock, struct file *file, void *buf, size_t size, int flags,
+                                      bool want_addr, struct sockaddr_storage *addr, int *addrlen,
                                       int sender, u32 orig_pid, u32 req_id, bool *abandoned)
 {
     bool nonblock = (flags & MSG_DONTWAIT) || (file->f_flags & O_NONBLOCK);
@@ -3996,15 +4000,32 @@ static ssize_t mattx_recv_cancellable(struct socket *sock, struct file *file, vo
     ssize_t result;
     ssize_t ret;
 
+    if (want_addr)
+        *addrlen = 0;
+
     // On the wait queue BEFORE the first look, so that no wake-up can slip between look and sleep
     add_wait_queue(sk_sleep(sock->sk), &wait);
 
     for (;;) {
         struct msghdr msg = {0};
+        struct sockaddr_storage src;
         struct kvec iov = { .iov_base = buf + total, .iov_len = size - total };
+
+        // Like the kernel's own recvfrom(): the length starts at 0, a protocol that has a source address (UDP, UNIX
+        // datagrams, ...) fills it in and sets the length. A TCP socket leaves it at 0.
+        memset(&src, 0, sizeof(src));
+        if (want_addr) {
+            msg.msg_name = &src;
+            msg.msg_namelen = 0;
+        }
 
         // 1. Look: never blocks
         ret = kernel_recvmsg(sock, &msg, &iov, 1, size - total, (flags & ~MSG_WAITALL) | MSG_DONTWAIT);
+        if (ret >= 0 && want_addr) {
+            *addrlen = min_t(int, max_t(int, msg.msg_namelen, 0), (int)sizeof(src));
+            if (*addrlen > 0)
+                memcpy(addr, &src, *addrlen);
+        }
         if (ret > 0 && peekall && (size_t)ret < size && !mattx_stream_ended(sock)) {
             // 0054a: PEEK|WAITALL and not all of it is visible yet: nothing was consumed, wait for more and look again
             peeked = ret;
@@ -4070,19 +4091,26 @@ static void mattx_recvfrom_kworker(struct work_struct *work) {
     struct mattx_link *link;
     // The Surrogate asks for at most 4096 bytes per request as well
     size_t count = min_t(size_t, ctx->size, 4096);
+    // 0054b: with want_addr the source address travels in a slot in front of the data
+    size_t slot = ctx->want_addr ? sizeof(struct sockaddr_storage) : 0;
+    struct sockaddr_storage srcaddr;
+    int srclen = 0;
     bool abandoned = false;
     ssize_t ret = -EBADF;
 
-    mattx_dbg("[WORMHOLE] Received RECV request for FD %d (req %u) from Node %d (kworker)...\n", ctx->fd, ctx->req_id, ctx->target_node);
+    memset(&srcaddr, 0, sizeof(srcaddr));
+    mattx_dbg("[WORMHOLE] Received RECV request for FD %d (req %u) from Node %d (kworker)%s...\n", ctx->fd, ctx->req_id, ctx->target_node,
+              ctx->want_addr ? ", wants the source address" : "");
 
     if (file) {
         struct socket *sock = sock_from_file(file);
         if (sock && sock->sk) {
-            reply = kmalloc(sizeof(*reply) + count, GFP_KERNEL);
+            reply = kmalloc(sizeof(*reply) + slot + count, GFP_KERNEL);
             if (reply) {
-                memset(reply, 0, sizeof(*reply));
+                memset(reply, 0, sizeof(*reply) + slot);
                 // Receives straight into the reply buffer; may wait, but can be cancelled
-                ret = mattx_recv_cancellable(sock, file, reply->data, count, ctx->flags,
+                ret = mattx_recv_cancellable(sock, file, reply->data + slot, count, ctx->flags,
+                                             ctx->want_addr, &srcaddr, &srclen,
                                              ctx->target_node, ctx->orig_pid, ctx->req_id, &abandoned);
             } else {
                 ret = -ENOMEM;
@@ -4104,7 +4132,15 @@ static void mattx_recvfrom_kworker(struct work_struct *work) {
         reply->req_id = ctx->req_id;
         reply->bytes_recv = ret;
         reply->error = (ret < 0) ? ret : 0;
-        mattx_comm_send(link, MATTX_MSG_SYS_RECV_REPLY, reply, sizeof(*reply) + n);
+        reply->want_addr = ctx->want_addr;
+        if (ctx->want_addr) {
+            reply->addrlen = (ret >= 0) ? srclen : 0;
+            if (reply->addrlen > 0)
+                memcpy(reply->data, &srcaddr, reply->addrlen);
+            mattx_dbg("[WORMHOLE] RECV for FD %d (req %u): source address %d bytes, family %d\n", ctx->fd, ctx->req_id, reply->addrlen,
+                      reply->addrlen > 0 ? (int)srcaddr.ss_family : 0);
+        }
+        mattx_comm_send(link, MATTX_MSG_SYS_RECV_REPLY, reply, sizeof(*reply) + slot + n);
     } else {
         // No such socket (-EBADF / -ENOTSOCK) or out of memory: still answer, the Surrogate is waiting!
         fail.bytes_recv = ret;
@@ -4135,6 +4171,7 @@ static void handle_sys_recv_req(struct mattx_link *link, struct mattx_header *hd
     ctx->fd = req->fd;
     ctx->size = req->size;
     ctx->flags = req->flags;
+    ctx->want_addr = req->want_addr != 0;
     ctx->target_node = hdr->sender_id;
     atomic_inc(&mattx_cancellable_inflight);
     mattx_queue_wait_work(&ctx->work); // Dispatch to the Data Plane!
@@ -4151,10 +4188,32 @@ static void handle_sys_recv_reply(struct mattx_link *link, struct mattx_header *
         long retval = reply->bytes_recv;
         // MSG_TRUNC: retval is the real length of a datagram, only what fitted travelled with it
         size_t n = retval > 0 ? min_t(size_t, retval, datalen) : 0;
+        bool done;
 
         mattx_dbg("[RPC] Received RECV_REPLY for Orig PID %u req %u. Bytes recv: %zd\n",
                   reply->orig_pid, reply->req_id, reply->bytes_recv);
-        if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, retval, reply->data, n))
+        if (reply->want_addr) {
+            // 0054b: [source address slot][data]. The ticket gets the reply from addrlen on: struct mattx_recvfrom_blob
+            const size_t slot = sizeof(struct sockaddr_storage);
+
+            BUILD_BUG_ON(offsetof(struct mattx_sys_recv_reply, data) - offsetof(struct mattx_sys_recv_reply, addrlen) !=
+                         offsetof(struct mattx_recvfrom_blob, addr));
+            BUILD_BUG_ON(offsetof(struct mattx_recvfrom_blob, data) - offsetof(struct mattx_recvfrom_blob, addr) != sizeof(struct sockaddr_storage));
+            if (retval >= 0 && (datalen < slot || reply->addrlen < 0 || reply->addrlen > (int)slot)) {
+                mattx_dbg("[RPC] RECV_REPLY req %u: malformed source address slot (%zu bytes, addrlen %d)\n", reply->req_id, datalen, reply->addrlen);
+                retval = -EIO;
+            }
+            if (retval >= 0) {
+                n = retval > 0 ? min_t(size_t, retval, datalen - slot) : 0;
+                done = mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, retval, &reply->addrlen,
+                                             offsetof(struct mattx_recvfrom_blob, data) + n);
+            } else {
+                done = mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, retval, NULL, 0);
+            }
+        } else {
+            done = mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, retval, reply->data, n);
+        }
+        if (!done)
             mattx_dbg("[RPC] RECV_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
     }

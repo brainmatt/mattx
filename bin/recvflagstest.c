@@ -31,6 +31,7 @@
  *  10 TCP accept(addr, addrlen): the peer address of the new connection (compared with what the client sent)
  *  11 CLOEXEC of the fds the server creates: socket(SOCK_CLOEXEC), pipe2(O_CLOEXEC), epoll_create1(EPOLL_CLOEXEC),
  *     fcntl(F_DUPFD_CLOEXEC)  (server only, no client traffic)
+ *  12 TCP recvfrom(src_addr, addr_len): the data arrives, addr_len is written (0 for a stream socket), src_addr stays untouched
  * Exit status 1 if a case failed.
  */
 #define _GNU_SOURCE
@@ -54,13 +55,13 @@
 #include <arpa/inet.h>
 
 #define TOKEN "COLIEX01"
-#define NCASES 12
+#define NCASES 13
 #define PKT 10                          /* UDP/accept payload: TOKEN + the client's local port (network order) */
 
 static const char *case_name[NCASES] = {
 	"recv MSG_WAITALL", "recv 0 (split)", "recv MSG_PEEK", "recv MSG_DONTWAIT", "recv PEEK|WAITALL",
 	"send MSG_NOSIGNAL", "accept4 SOCK_NONBLOCK", "UDP recvfrom/sendto", "recvmsg/sendmsg",
-	"UDP recvmsg/sendmsg name", "accept(addr, addrlen)", "CLOEXEC of new fds",
+	"UDP recvmsg/sendmsg name", "accept(addr, addrlen)", "CLOEXEC of new fds", "TCP recvfrom(addr, len)",
 };
 
 static volatile sig_atomic_t stop, sigpipes, cur_case = -1;
@@ -349,6 +350,20 @@ static void srv_case(int n, int ls, int us)
 		expect(r == 8 && is_token(b2, r), "recv() after the poll = %zd '%.8s' (errno %d), want 8 '" TOKEN "'", r, b2, r < 0 ? e : 0);
 		break;
 	}
+	case 12: {
+		struct sockaddr_in sa;
+		socklen_t sl = sizeof(sa);
+		unsigned char unt[sizeof(sa)];
+
+		memset(&sa, 0xAA, sizeof(sa));
+		memset(unt, 0xAA, sizeof(unt));
+		r = recvfrom(c, b1, 8, MSG_WAITALL, (struct sockaddr *)&sa, &sl);
+		e = errno;
+		expect(r == 8 && is_token(b1, r), "recvfrom(MSG_WAITALL, src_addr, addr_len) = %zd '%.8s' (errno %d), want 8 '" TOKEN "'", r, b1, r < 0 ? e : 0);
+		expect(sl == 0, "addr_len after recvfrom on a TCP socket = %u, want 0 (a stream socket has no source address)", sl);
+		expect(!memcmp(&sa, unt, sizeof(sa)), "src_addr stays untouched on a TCP socket");
+		break;
+	}
 	case 8: {
 		struct iovec i1 = { b1, 8 }, i2 = { b2, 8 }, i3 = { (void *)TOKEN, 8 };
 		struct msghdr m1 = { .msg_iov = &i1, .msg_iovlen = 1 }, m2 = { .msg_iov = &i2, .msg_iovlen = 1 };
@@ -539,7 +554,7 @@ static int run_client(const char *host, int port)
 			msleep(300);
 			send(c, TOKEN + 4, 4, 0);
 			break;
-		case 2: case 8:
+		case 2: case 8: case 12:
 			send(c, TOKEN, 8, 0);
 			break;
 		case 3:

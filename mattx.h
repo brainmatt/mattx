@@ -1115,13 +1115,31 @@ struct mattx_sys_recv_req {
     size_t size;
     int flags;
     u32 req_id; // ticket id: matches the reply to the one thread that waits for it (0 = legacy SIGSTOP path)
+    u32 want_addr; // 0054b: recvfrom() was called with a src_addr: the reply carries the source address (0 = no)
 };
 
+/*
+ * 0054b: with want_addr the reply carries, in front of the data, a slot of sizeof(struct sockaddr_storage) bytes with the
+ * source address (addrlen of them are valid; a stream socket leaves it at 0). Without want_addr (the bulk TCP path) the
+ * data starts right at data[] and the reply keeps its size. The ticket gets the reply from addrlen on (struct
+ * mattx_recvfrom_blob); the BUILD_BUG_ONs in handle_sys_recv_reply() keep the two layouts in sync.
+ */
 struct mattx_sys_recv_reply {
     u32 orig_pid;
     ssize_t bytes_recv;
     int error;
     u32 req_id; // echo of the request's ticket id (0 = legacy reply)
+    u32 want_addr; // echo of the request's want_addr: the first sizeof(struct sockaddr_storage) bytes of data[] are the source address
+    // From here on this is what the ticket carries when want_addr is set (see struct mattx_recvfrom_blob)
+    int addrlen;   // length of the source address (0: none)
+    int rsvd;
+    char data[];
+};
+
+struct mattx_recvfrom_blob {
+    int addrlen;
+    int rsvd;
+    struct sockaddr_storage addr;
     char data[];
 };
 
