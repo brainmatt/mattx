@@ -8822,7 +8822,7 @@ static void mattx_pte_describe(struct mm_struct *mm, unsigned long addr, char *b
              pte_write(pte) ? "writable (no fault needed)" : "read-only (a write needs a CoW / dirty fault)",
              pte_dirty(pte) ? "dirty" : "clean",
              pte_special(pte) ? "SPECIAL (no struct page)" : "normal page",
-             pte_uffd_wp(pte) ? ", uffd-wp" : "", (unsigned long)pte_val(pte));
+             mattx_pte_uffd(pte) ? ", uffd-wp" : "", (unsigned long)pte_val(pte));
 }
 
 static void mattx_peek_rseq(struct mm_struct *mm) {

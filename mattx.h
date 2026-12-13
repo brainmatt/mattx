@@ -80,6 +80,16 @@
     #define MATTX_SA_CAST(addr) ((struct sockaddr *)(addr))
 #endif
 
+// --- KERNEL 7.0.x COMPATIBILITY: the uffd-wp PTE accessors were renamed ---
+// The mm series "rename uffd-wp PTE accessors to uffd" (userfaultfd RWP, May 2026) turned pte_uffd_wp() into
+// pte_uffd(). It reached Ubuntu 7.0.0-48 although the version still says 7.0, so LINUX_VERSION_CODE cannot tell:
+// the Makefile looks at the headers of the kernel it builds against and defines MATTX_HAVE_PTE_UFFD.
+#ifdef MATTX_HAVE_PTE_UFFD
+    #define mattx_pte_uffd(pte) pte_uffd(pte)
+#else
+    #define mattx_pte_uffd(pte) pte_uffd_wp(pte)
+#endif
+
 // --- KERNEL 7.0 COMPATIBILITY: The FPU Evolution ---
 // In kernel 7.0, 'struct fpu' was removed from 'thread_struct' to keep it a constant size.
 // It is now dynamically allocated at the end of task_struct and accessed via x86_task_fpu().

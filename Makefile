@@ -23,6 +23,13 @@
 
 # --- Kernel Module Build Config ---
 ccflags-y += -Wno-error=date-time
+
+# 7.0.x: pte_uffd_wp() was renamed to pte_uffd() (backported into Ubuntu 7.0.0-48 while the version stays 7.0):
+# probe the headers of the kernel we build against, never guess by version.
+MATTX_KDIR_PROBE := /lib/modules/$(shell uname -r)/build
+ifneq ($(shell grep -rsw 'pte_uffd' --include=pgtable_uffd.h $(MATTX_KDIR_PROBE)/include/ $(MATTX_KDIR_PROBE)/source/include/asm-generic/ 2>/dev/null | head -n 1),)
+ccflags-y += -DMATTX_HAVE_PTE_UFFD
+endif
 obj-m += mattx.o
 mattx-objs := mattx_main.o mattx_comm.o mattx_sched.o mattx_migr.o mattx_proc.o mattx_hooks.o mattx_import.o mattx_guest.o mattx_fileio.o
 
