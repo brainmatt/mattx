@@ -22,6 +22,8 @@
  */
  
 #include "mattx.h"
+#include <linux/sort.h>
+#include <linux/sched/mm.h>
 
 // --- Guest Registry Implementation ---
 struct mattx_guest_info guest_registry[MAX_GUESTS];
@@ -345,6 +347,144 @@ bool is_guest_process(pid_t pid) {
     return found;
 }
 
+// ==============================================================================
+// 0046b (issue #85): THE STUB OWNS ITS MAPPINGS
+//
+// The stub (mattx-stub) is a normal process: its libc, ld.so, libnl, heap, stack and dummy-thread stacks live at ITS
+// OWN ASLR addresses, and the blueprint carve (MAP_FIXED) only replaces what overlaps the app's ranges. A recall that
+// ships every VMA of the Surrogate home therefore ships a new set of stub garbage each time (about 10 VMAs and 2.4 MB
+// per round trip: the Deputy grows until MAX_VMAS), and the next forward migration ships it to the next stub.
+//
+// At import we remember what is stub-own (everything the blueprint did not carve); the return capture subtracts it,
+// at RANGE level (anonymous rwx VMAs merge, so a per-VMA test would be wrong).
+// ==============================================================================
+
+// Writes the pieces of [start, end) that are NOT covered by cuts[] (sorted by start, may overlap) to out[0..cap).
+// Returns the NUMBER of pieces (it can exceed cap: only the first cap are stored).
+int mattx_range_subtract(unsigned long start, unsigned long end, const struct mattx_own_range *cuts, int ncuts,
+                         struct mattx_own_range *out, int cap)
+{
+    unsigned long pos = start;
+    int n = 0;
+
+    for (int i = 0; i < ncuts && pos < end; i++) {
+        if (cuts[i].end <= pos) continue;       // entirely before what is left
+        if (cuts[i].start >= end) break;        // sorted: nothing further can overlap
+        if (cuts[i].start > pos) {
+            if (n < cap) { out[n].start = pos; out[n].end = cuts[i].start; }
+            n++;
+        }
+        pos = cuts[i].end;
+    }
+    if (pos < end) {
+        if (n < cap) { out[n].start = pos; out[n].end = end; }
+        n++;
+    }
+    return n;
+}
+
+static int mattx_own_range_cmp(const void *a, const void *b)
+{
+    const struct mattx_own_range *ra = a, *rb = b;
+
+    if (ra->start < rb->start) return -1;
+    if (ra->start > rb->start) return 1;
+    return 0;
+}
+
+// Everything mapped in the (frozen) stub that the blueprint did not carve. out[] holds cap entries; returns the count
+// stored (truncated at cap: the rest of the garbage then simply keeps travelling home, which only costs memory).
+// The special mappings (vvar, vdso: VM_PFNMAP/VM_IO/VM_DONTEXPAND) are left alone: their handling is unchanged.
+int mattx_own_ranges_collect(struct task_struct *stub, const struct mattx_migration_req *bp,
+                             struct mattx_own_range *out, int cap)
+{
+    struct mattx_own_range *cuts;
+    struct vm_area_struct *vma;
+    struct mm_struct *mm;
+    int ncuts = bp->vma_count;
+    int n = 0, lost = 0;
+
+    if (ncuts < 0 || ncuts > MAX_VMAS) ncuts = 0;
+    cuts = kmalloc_array(ncuts ? ncuts : 1, sizeof(*cuts), GFP_KERNEL);
+    if (!cuts) {
+        printk(KERN_WARNING "MattX:[OWN] Out of memory: the stub-own mappings are NOT recorded, they will travel home again\n");
+        return 0;
+    }
+    for (int i = 0; i < ncuts; i++) {
+        cuts[i].start = bp->vmas[i].vm_start;
+        cuts[i].end = bp->vmas[i].vm_end;
+    }
+    sort(cuts, ncuts, sizeof(*cuts), mattx_own_range_cmp, NULL);
+
+    mm = get_task_mm(stub);
+    if (!mm) {
+        kfree(cuts);
+        return 0;
+    }
+    mmap_read_lock(mm);
+    {
+        VMA_ITERATOR(vmi, mm, 0);
+        for_each_vma(vmi, vma) {
+            int room = cap - n;
+            int np;
+
+            if (vma->vm_flags & (VM_PFNMAP | VM_IO | VM_DONTEXPAND)) continue;
+            if (vma->vm_start == (unsigned long)mm->context.vdso) continue;
+
+            np = mattx_range_subtract(vma->vm_start, vma->vm_end, cuts, ncuts, out + n, room);
+            if (np > room) { lost += np - room; np = room; }
+            n += np;
+        }
+    }
+    mmap_read_unlock(mm);
+    mmput(mm);
+    kfree(cuts);
+
+    if (lost)
+        printk(KERN_WARNING "MattX:[OWN] %d stub-own ranges did not fit the table (%d): they will travel home again\n", lost, cap);
+    return n;
+}
+
+// Takes OWNERSHIP of ranges (kmalloc'd): the guest entry frees it. NULL / 0 clears.
+void mattx_guest_set_own_ranges(pid_t local_pid, struct mattx_own_range *ranges, int n)
+{
+    struct mattx_own_range *old = NULL;
+    bool found = false;
+
+    spin_lock(&guest_lock);
+    for (int i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == local_pid) {
+            old = guest_registry[i].own_ranges;
+            guest_registry[i].own_ranges = ranges;
+            guest_registry[i].own_count = n;
+            found = true;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+
+    kfree(old);
+    if (!found) kfree(ranges);                  // no such Surrogate (registry full?): nobody owns it
+}
+
+// Copies the own ranges of a Surrogate to dst (cap entries): the caller must not sleep under guest_lock, so it copies.
+int mattx_guest_copy_own_ranges(pid_t local_pid, struct mattx_own_range *dst, int cap)
+{
+    int n = 0;
+
+    spin_lock(&guest_lock);
+    for (int i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == local_pid) {
+            n = guest_registry[i].own_count;
+            if (n > cap) n = cap;
+            if (n > 0) memcpy(dst, guest_registry[i].own_ranges, n * sizeof(*dst));
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+    return n;
+}
+
 void add_guest_process(pid_t local_pid, u32 orig_pid, int home_node) {
     spin_lock(&guest_lock);
     if (guest_count < MAX_GUESTS) {
@@ -358,6 +498,8 @@ void add_guest_process(pid_t local_pid, u32 orig_pid, int home_node) {
         guest_registry[guest_count].exit_status_valid = false;
         guest_registry[guest_count].exit_status = 0;
         guest_registry[guest_count].zombie_since = 0;
+        guest_registry[guest_count].own_ranges = NULL;      // 0046b: recorded by mattx_guest_set_own_ranges()
+        guest_registry[guest_count].own_count = 0;
         guest_registry[guest_count].rpc_wq = NULL;
         guest_registry[guest_count].rpc_done = false;
         guest_registry[guest_count].rpc_read_buf = NULL;
@@ -387,6 +529,7 @@ void remove_guest_process(int index) {
     for (int d = 0; d < guest_registry[index].dsm_count; d++)
         mattx_dsm_map_put(&guest_registry[index].dsm_map[d]);
     kfree(guest_registry[index].dsm_map);
+    kfree(guest_registry[index].own_ranges);        // 0046b
 
     guest_registry[index] = guest_registry[guest_count - 1];
     guest_count--;

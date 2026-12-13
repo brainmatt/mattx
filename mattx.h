@@ -115,6 +115,7 @@
 #define FIXED_LOAD_1_0 2048
 #define FIXED_LOAD_0_2 409
 #define MAX_VMAS 1024 
+#define MAX_OWN_RANGES 256      // 0046b (issue #85): stub-own address ranges one Surrogate remembers (see struct mattx_own_range)
 #define MAX_FILE_VMAS 512       // file-backed read-only VMAs a blueprint can carry as "map this file there" (issue #67, P3, 0032/0033: one per shard for colibri COLI_MMAP)
 #define MAX_GUESTS 1024 
 #define MAX_GANG_THREADS 16
@@ -1841,6 +1842,14 @@ struct mattx_dsm_mapping {
 };
 
 
+// 0046b (issue #85): a plain [start, end) address range. A Surrogate remembers the ranges of its stub's OWN mappings (the
+// stub's libc, ld.so, libnl, heap, stack, dummy-thread stacks: everything the blueprint did not carve) so they are not
+// shipped home with every recall. Sorted by start, never overlapping.
+struct mattx_own_range {
+    unsigned long start;
+    unsigned long end;
+};
+
 struct mattx_guest_info {
     pid_t local_pid;
     u32 orig_pid;
@@ -1859,6 +1868,11 @@ struct mattx_guest_info {
     // dies while is_migrating is set but this is not: the recall never delivered anything, the Deputy is still
     // stopped and needs its exit notice, or it stays stopped for ever.
     bool recall_committed;
+
+    // 0046b (issue #85): the stub's own mappings (kmalloc'd, MAX_OWN_RANGES at most), recorded at import, freed in
+    // remove_guest_process(). They are the ranges the return blueprint must NOT carry: they are not the app's memory.
+    struct mattx_own_range *own_ranges;
+    int own_count;
 
     // The real wait status of the Surrogate: the raw status word do_group_exit() takes ((code & 0xff) << 8 for
     // exit_group(), the signal number (| 0x80: core) for a death by signal), recorded by the do_group_exit kprobe
@@ -2633,6 +2647,14 @@ void mattx_clock_fixup_register(pid_t local_pid, s64 offset_ns, int thread_count
 bool mattx_clock_fixup_consume(pid_t local_pid, pid_t tid, s64 *out_offset_ns);
 
 void add_guest_process(pid_t local_pid, u32 orig_pid, int home_node);
+
+// 0046b (issue #85): the stub-own mappings of a Surrogate (mattx_guest.c)
+int mattx_range_subtract(unsigned long start, unsigned long end, const struct mattx_own_range *cuts, int ncuts,
+                         struct mattx_own_range *out, int cap);
+int mattx_own_ranges_collect(struct task_struct *stub, const struct mattx_migration_req *bp,
+                             struct mattx_own_range *out, int cap);
+void mattx_guest_set_own_ranges(pid_t local_pid, struct mattx_own_range *ranges, int n);
+int mattx_guest_copy_own_ranges(pid_t local_pid, struct mattx_own_range *dst, int cap);
 
 // DSM mapping tables of a Surrogate (mattx_guest.c): sized by the segment, freed outside the spinlocks
 int mattx_dsm_map_init(struct mattx_dsm_mapping *m, unsigned long base, u32 shmid, unsigned long size);

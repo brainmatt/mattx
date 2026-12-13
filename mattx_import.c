@@ -576,6 +576,27 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
 
         add_guest_process(hijacked_stub_task->pid, pending_migration->orig_pid, pending_source_node);
 
+        // --- 0046b (issue #85): THE STUB OWNS ITS MAPPINGS ---
+        // Everything mapped in the stub that the blueprint did not carve (its libc, ld.so, libnl, heap, stack, dummy
+        // thread stacks) is NOT the app's memory: remember it so the return blueprint does not ship it home.
+        {
+            struct mattx_own_range *own = kmalloc_array(MAX_OWN_RANGES, sizeof(*own), GFP_KERNEL);
+
+            if (own) {
+                int own_n = mattx_own_ranges_collect(hijacked_stub_task, pending_migration, own, MAX_OWN_RANGES);
+                unsigned long own_kb = 0;
+
+                for (int k = 0; k < own_n; k++)
+                    own_kb += (own[k].end - own[k].start) >> 10;
+                mattx_dbg("[IMPORT] 0046b: %d stub-own ranges (%lu KB) recorded for PID %d: they stay on this node\n",
+                          own_n, own_kb, hijacked_stub_task->pid);
+                mattx_guest_set_own_ranges(hijacked_stub_task->pid, own, own_n);   // the guest entry owns it now
+            } else {
+                printk(KERN_WARNING "MattX:[IMPORT] Out of memory: the stub-own mappings of PID %d are not recorded\n",
+                       hijacked_stub_task->pid);
+            }
+        }
+
         // Populate the TID Translation Map ---
         // (the DSM mappings of the Surrogate are prepared first, see below)
         // --- Prepare the DSM mappings of the Surrogate ---

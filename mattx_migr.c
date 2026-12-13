@@ -1820,6 +1820,11 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     size_t actual_payload_size;
     int vma_count = 0;
     bool vma_overflow = false;                  // 0046a: more VMAs than the blueprint can carry
+    struct mattx_own_range *own_buf = NULL;     // 0046b: [0, MAX_OWN_RANGES) the stub-own ranges, then the pieces scratch
+    struct mattx_own_range *own = NULL;
+    struct mattx_own_range *pieces = NULL;
+    int own_n = 0;
+    unsigned long own_skipped_kb = 0;
 
     is_returning = true; 
 
@@ -1967,31 +1972,69 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
         req->brk = mm->brk;             // Capture Heap End
         req->vdso_addr = (uint64_t)mm->context.vdso; // Capture the vDSO!
 
+        // --- 0046b (issue #85): THE STUB OWNS ITS MAPPINGS ---
+        // The Surrogate mm also holds the mappings of the stub itself (libc, ld.so, libnl, heap, stack...): they are not
+        // the app's memory and must not go home (every recall used to add ~10 VMAs / 2.4 MB to the Deputy). They were
+        // recorded at import; they are subtracted below at RANGE level (anonymous rwx VMAs merge, a VMA can be a mix).
+        // The copy is made BEFORE mmap_lock: guest_lock is a spinlock. No memory: the old behaviour (ship everything).
+        own_buf = kmalloc_array(2 * MAX_OWN_RANGES + 1, sizeof(*own_buf), GFP_KERNEL);
+        if (own_buf) {
+            own = own_buf;
+            pieces = own_buf + MAX_OWN_RANGES;
+            own_n = mattx_guest_copy_own_ranges(task->pid, own, MAX_OWN_RANGES);
+        } else {
+            printk(KERN_WARNING "MattX:[EXTRACT] Out of memory: the stub-own mappings of PID %d are NOT subtracted, they travel home\n", task->pid);
+        }
+
         mmap_read_lock(mm);
         VMA_ITERATOR(vmi, mm, 0);
         for_each_vma(vmi, vma) {
-            if (vma_count >= MAX_VMAS) {
-                vma_overflow = true;            // 0046a: see the forward path, a truncated list loses the highest VMAs
-                break;
-            }
-            req->vmas[vma_count].vm_start = vma->vm_start;
-            req->vmas[vma_count].vm_end = vma->vm_end;
-            req->vmas[vma_count].vm_flags = vma->vm_flags;
+            struct mattx_own_range whole = { vma->vm_start, vma->vm_end };
+            struct mattx_own_range *pc = pieces ? pieces : &whole;
+            int np = 1;
 
-            // The DSM Detector ---
-            req->vmas[vma_count].is_shm = 0;
-            req->vmas[vma_count].shmid = 0;
-            if (vma->vm_file && vma->vm_file->f_path.dentry->d_name.name) {
-                if (strncmp(vma->vm_file->f_path.dentry->d_name.name, "SYSV", 4) == 0) {
-                    req->vmas[vma_count].is_shm = 1;
-                    req->vmas[vma_count].shmid = (u32)vma->vm_file->f_inode->i_ino; // Use inode as unique ID!
-                    mattx_dbg("[EXTRACT] Found System V SHM Segment at 0x%lx (ID: %u)\n", vma->vm_start, req->vmas[vma_count].shmid);
+            if (pieces) {
+                np = mattx_range_subtract(vma->vm_start, vma->vm_end, own, own_n, pieces, MAX_OWN_RANGES + 1);
+                if (np > MAX_OWN_RANGES + 1) np = MAX_OWN_RANGES + 1;   // cannot happen: at most own_n + 1 pieces
+            }
+
+            for (int pi = 0; pi < np; pi++) {
+                if (vma_count >= MAX_VMAS) {
+                    vma_overflow = true;        // 0046a: see the forward path, a truncated list loses the highest VMAs
+                    break;
                 }
-            }
+                req->vmas[vma_count].vm_start = pc[pi].start;
+                req->vmas[vma_count].vm_end = pc[pi].end;
+                req->vmas[vma_count].vm_flags = vma->vm_flags;
 
-            vma_count++;
+                // The DSM Detector ---
+                req->vmas[vma_count].is_shm = 0;
+                req->vmas[vma_count].shmid = 0;
+                if (vma->vm_file && vma->vm_file->f_path.dentry->d_name.name) {
+                    if (strncmp(vma->vm_file->f_path.dentry->d_name.name, "SYSV", 4) == 0) {
+                        req->vmas[vma_count].is_shm = 1;
+                        req->vmas[vma_count].shmid = (u32)vma->vm_file->f_inode->i_ino; // Use inode as unique ID!
+                        mattx_dbg("[EXTRACT] Found System V SHM Segment at 0x%lx (ID: %u)\n", pc[pi].start, req->vmas[vma_count].shmid);
+                    }
+                }
+
+                vma_count++;
+            }
+            if (vma_overflow) break;
+
+            // what the own ranges took out of this VMA stays here
+            {
+                unsigned long kept = 0;
+
+                for (int pi = 0; pi < np; pi++) kept += pc[pi].end - pc[pi].start;
+                own_skipped_kb += (vma->vm_end - vma->vm_start - kept) >> 10;
+            }
         }
         mmap_read_unlock(mm);
+        kfree(own_buf);
+        own_buf = NULL;
+        mattx_dbg("[EXTRACT] 0046b: %d stub-own ranges: %lu KB of stub mappings stay on this node, %d VMAs go home\n",
+                  own_n, own_skipped_kb, vma_count);
 
         if (vma_overflow) {                     // 0046a: refuse the recall instead of sending a truncated blueprint
             struct task_struct *th;
