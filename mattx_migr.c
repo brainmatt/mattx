@@ -570,10 +570,17 @@ static bool is_returning = false;
 // (admin write, balancer, recall) are queued on an ordered workqueue; the worker runs one capture,
 // then waits until its data pump has finished (or a timeout) before it takes the next one.
 // Nothing here blocks a receiver thread, which has to stay free to process the READY signal.
+//
+// 0057 (soak round 42): the 60 s below are the HANDSHAKE (blueprint sent -> READY received), nothing else. The data pump
+// used to run in the receiver thread and the same 60 s were waited until the END of the pump: a big process (3.3 GB) needs
+// 20-60 s to pump, the timeout then freed migrating_task / local_migration_req under the running pump (NULL deref, the
+// receiver thread of the node died, the Deputy stayed stopped). Now the READY handler only completes mig_out_ready and the
+// migration worker runs the pump itself: it is the only owner of the state of the migration in flight.
 #define MATTX_MIG_HANDSHAKE_TIMEOUT_MS 60000
+#define MATTX_PUMP_STALL_MS            30000    // no page could be sent for this long: the pump gives up
 static struct workqueue_struct *mig_out_wq;
-static DECLARE_COMPLETION(mig_out_done);
-static bool mig_out_inflight;   // a blueprint was sent and its data pump has not finished yet
+static DECLARE_COMPLETION(mig_out_ready);
+static bool mig_out_inflight;   // a blueprint was sent and the migration is not finished (or dropped) yet
 static bool mig_out_stopping;
 
 // --- NEW: The Syscall Drainer ---
@@ -2099,14 +2106,16 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
 }
 
 
-void mattx_send_vma_data(void) {
+int mattx_send_vma_data(void) {
     int total_pages = 0;
     int sent_pages = 0;
     int skipped_pages = 0;
     int network_errors = 0;
+    unsigned long last_progress = jiffies;      // 0057: pump watchdog
+    const char *abort_why = "";
 
-    if (!local_migration_req || !migrating_task || migrating_target_node == -1) return;
-    if (!cluster_map[migrating_target_node]) return;
+    if (!local_migration_req || !migrating_task || migrating_target_node == -1) return -ENOENT;
+    if (!cluster_map[migrating_target_node]) return -ENOTCONN;
 
     mattx_dbg("[MIGRATE] =====================================================\n");
     mattx_dbg("[MIGRATE] Starting data pipeline to Node %d...\n", migrating_target_node);
@@ -2164,6 +2173,17 @@ void mattx_send_vma_data(void) {
 
         while (curr < end) {
             u32 chunk_size = PAGE_SIZE;
+
+            // 0057: the pump runs in the migration worker and gives up by itself (nobody frees its state under it any more)
+            if (unlikely(READ_ONCE(mig_out_stopping) || !cluster_map[migrating_target_node])) {
+                abort_why = "the link to the target is gone (or the module is unloading)";
+                goto pump_abort;
+            }
+            if (unlikely(time_after(jiffies, last_progress + msecs_to_jiffies(MATTX_PUMP_STALL_MS)))) {
+                abort_why = "no page could be sent for 30 s (the target does not take data)";
+                goto pump_abort;
+            }
+
             if (curr + chunk_size > end) chunk_size = end - curr;
             total_pages++;
 
@@ -2196,6 +2216,7 @@ void mattx_send_vma_data(void) {
                         } else {
                             sent_pages++;
                             pages_sent_this_vma++;
+                            last_progress = jiffies;
                         }
                         
                         kfree(payload_buf);
@@ -2204,6 +2225,7 @@ void mattx_send_vma_data(void) {
                     }
                 } else {
                     skipped_pages++;
+                    last_progress = jiffies;    // nothing to send there, not a network problem
                 }
                 kfree(page_buf);
             } else {
@@ -2242,11 +2264,13 @@ void mattx_send_vma_data(void) {
         mattx_dbg("[REGISTRY] PID %d registered as Exported to Node %d.\n", migrating_task->pid, migrating_target_node);
     }
     
-    put_task_struct(migrating_task);
-    migrating_task = NULL;
-    kvfree(local_migration_req);
-    local_migration_req = NULL;
-    complete(&mig_out_done);    // the worker may start the next queued migration
+    // 0057: migrating_task / local_migration_req are released by the migration worker (mig_out_free_state())
+    return 0;
+
+pump_abort:
+    printk(KERN_ERR "MattX:[MIGRATE] Data pump of PID %d to Node %d ABORTED after %d pages (%d net errors): %s.\n",
+           migrating_task->pid, migrating_target_node, sent_pages, network_errors, abort_why);
+    return -EIO;
 }
 
 struct mig_out_item {
@@ -2257,23 +2281,68 @@ struct mig_out_item {
     bool ret;
 };
 
+// 0057: the state of the migration in flight is released here, and only here (the worker is its one owner)
+static void mig_out_free_state(void) {
+    if (migrating_task) { put_task_struct(migrating_task); migrating_task = NULL; }
+    if (local_migration_req) { kvfree(local_migration_req); local_migration_req = NULL; }
+    migrating_target_node = -1;             // a READY that arrives later finds nothing waiting for it
+}
+
+// 0057: the migration did not happen. The captured threads were frozen in anticipation of the hand-off: wake them (the same
+// thaw as the failed blueprint send, mattx#17), release the guest bookkeeping of a recall, free the state.
+static void mig_out_drop(struct mig_out_item *m, const char *why) {
+    struct task_struct *th;
+
+    printk(KERN_ERR "MattX:[MIGRATE] %s: the %s of PID %d to Node %d is dropped, waking PID %d (and its gang) back up.\n",
+           why, m->ret ? "recall" : "migration", m->task->pid, m->target, m->task->pid);
+    rcu_read_lock();
+    for_each_thread(m->task, th)
+        send_sig(SIGCONT, th, 0);
+    rcu_read_unlock();
+    if (m->ret) {
+        spin_lock(&guest_lock);
+        for (int i = 0; i < guest_count; i++) {
+            if (guest_registry[i].local_pid == m->task->pid) {
+                guest_registry[i].is_migrating = false;
+                guest_registry[i].recall_committed = false;
+                break;
+            }
+        }
+        spin_unlock(&guest_lock);
+    }
+    mig_out_free_state();
+}
+
 static void mig_out_fn(struct work_struct *work) {
     struct mig_out_item *m = container_of(work, struct mig_out_item, work);
 
     if (!READ_ONCE(mig_out_stopping)) {
-        reinit_completion(&mig_out_done);
+        reinit_completion(&mig_out_ready);
         mig_out_inflight = false;
         if (m->ret)
             mattx_do_capture_and_return_state(m->task, m->orig_pid, m->target);
         else
             mattx_do_capture_and_send_state(m->task, m->target);
 
-        if (mig_out_inflight && !READ_ONCE(mig_out_stopping) &&
-            !wait_for_completion_timeout(&mig_out_done, msecs_to_jiffies(MATTX_MIG_HANDSHAKE_TIMEOUT_MS))) {
+        if (!mig_out_inflight) {
+            mig_out_free_state();           // refused or failed above (the threads were thawed there)
+        } else if (!wait_for_completion_timeout(&mig_out_ready, msecs_to_jiffies(MATTX_MIG_HANDSHAKE_TIMEOUT_MS))) {
+            mig_out_inflight = false;
             printk(KERN_ERR "MattX:[MIGRATE] Node %d never answered the blueprint of PID %d (no READY within %d s), dropping this migration.\n",
                    m->target, m->task->pid, MATTX_MIG_HANDSHAKE_TIMEOUT_MS / 1000);
-            if (migrating_task) { put_task_struct(migrating_task); migrating_task = NULL; }
-            if (local_migration_req) { kvfree(local_migration_req); local_migration_req = NULL; }
+            mig_out_drop(m, "no READY");
+        } else if (READ_ONCE(mig_out_stopping)) {
+            mig_out_inflight = false;
+            mig_out_drop(m, "module is unloading");
+        } else {
+            mattx_dbg("[MIGRATE] READY of Node %d received: the migration worker runs the data pump (the receiver thread stays free)\n", m->target);
+            if (mattx_send_vma_data() < 0) {
+                mig_out_inflight = false;
+                mig_out_drop(m, "data pump aborted");
+            } else {
+                mig_out_inflight = false;
+                mig_out_free_state();
+            }
         }
     }
     put_task_struct(m->task);
@@ -2308,7 +2377,10 @@ void mattx_capture_and_return_state(struct task_struct *task, u32 orig_pid, int 
 // Called first thing in mattx_exit(): the worker stops waiting and drops what is still queued.
 void mattx_migr_queue_stop(void) {
     WRITE_ONCE(mig_out_stopping, true);
-    complete_all(&mig_out_done);
+    complete_all(&mig_out_ready);
+    // 0057: the worker may be pumping pages: it sees mig_out_stopping at once and returns. Wait for it HERE, the links are
+    // disconnected after this.
+    if (mig_out_wq) flush_workqueue(mig_out_wq);
 }
 
 // Called once the receiver threads are gone: waits until no work item runs in module text any more.
@@ -2445,8 +2517,13 @@ void mattx_trigger_recall(pid_t orig_pid) {
 }
 
 static void handle_ready_for_data(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    mattx_dbg("[EXPORT] Received READY signal from Node %u. Starting data pump...\n", hdr->sender_id);
-    mattx_send_vma_data();
+    mattx_dbg("[EXPORT] Received READY signal from Node %u.\n", hdr->sender_id);
+    // 0057: the receiver thread never pumps pages: it hands READY to the migration worker, which owns the migration
+    if (!READ_ONCE(mig_out_inflight) || (int)hdr->sender_id != READ_ONCE(migrating_target_node)) {
+        mattx_dbg("[EXPORT] READY from Node %u ignored: no migration waits for it (dropped already?)\n", hdr->sender_id);
+        return;
+    }
+    complete(&mig_out_ready);
 }
 
 static void handle_recall_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
