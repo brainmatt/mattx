@@ -1,26 +1,4 @@
 #!/bin/bash
-#
-# MattX - The Modern Single System Image (SSI) Cluster
-# 
-# Copyright (c) 2026 by Matthias Rechenburg
-# All rights reserved.
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License
-# along with this program; if not, write to the Free Software
-# Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
-#
-# Commercial licensing options are available upon request.
-#
 # soak-pingpong.sh - migrate / recall one process again and again with random waits (run as root on the HOME node)
 #
 #   soak-pingpong.sh -p PID -n NODE_ID [options]
@@ -51,7 +29,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TRACE=${SOAK_TRACE_SCRIPT:-$HERE/soak-trace.sh}
 MATTX_PROC=${MATTX_PROC:-/proc/mattx}
 BAD_RE=${SOAK_BAD_RE:-'BUG:|Oops|general protection|WARNING:|Call Trace:|REFUSED|FATAL|segfault at|blocked for more than|soft lockup|rcu.*stall|unable to handle|Kernel panic'}
-NOISE_RE=${SOAK_NOISE_RE:-'netlink message: -5'}
+NOISE_RE=${SOAK_NOISE_RE:-'netlink message: -5|SOAK: '}   # our own markers/ANOMALY lines are not findings
 
 PID=; NODE=; ROUNDS=200; MINW=2; MAXW=20; CHAOS=10; TMO=240; OUT=; PEER=; SEED=; STOP_ON_ANOM=1; NOTRACE=0
 usage() { sed -n 2,28p "$0"; exit 3; }
@@ -106,23 +84,32 @@ peer_scan() {   # new suspicious lines of the peer's dmesg.log -> stdout; sets $
 
 # --- home scans --------------------------------------------------------------------
 home_off=0; ft_off=0; sig_bad=0; sig_cancel=0
-home_scan() {   # new suspicious dmesg lines on this node
-    local f=$HOMEDIR/dmesg.log sz
+complete_lines() {  # trim $OUT/.chunk to its last complete line, print the number of bytes kept (a half line is read next time)
+    local n part
+    n=$(wc -c < "$OUT/.chunk")
+    if [ "$n" -gt 0 ] && [ "$(tail -c1 "$OUT/.chunk" | od -An -c | tr -d ' ')" != '\n' ]; then
+        part=$(tail -n1 "$OUT/.chunk" | wc -c)          # the unfinished last line
+        n=$((n-part))
+        head -c "$n" "$OUT/.chunk" > "$OUT/.chunk2" && mv "$OUT/.chunk2" "$OUT/.chunk"
+    fi
+    echo "$n"
+}
+home_scan() {   # new suspicious dmesg lines on this node (the offset advances by the bytes really read)
+    local f=$HOMEDIR/dmesg.log n
     [ -f "$f" ] || return 0
-    sz=$(stat -c %s "$f")
-    tail -c +$((home_off+1)) "$f" | grep -E "$BAD_RE" | grep -vE "$NOISE_RE"
-    home_off=$sz
+    tail -c +$((home_off+1)) "$f" > "$OUT/.chunk"
+    n=$(complete_lines); home_off=$((home_off+n))
+    grep -E "$BAD_RE" "$OUT/.chunk" | grep -vE "$NOISE_RE"
     return 0
 }
 ftrace_scan() { # counts new signal events, prints the dangerous ones
-    local f=$HOMEDIR/ftrace.log sz chunk
+    local f=$HOMEDIR/ftrace.log n
     [ -f "$f" ] || return 0
-    sz=$(stat -c %s "$f")
-    chunk=$(tail -c +$((ft_off+1)) "$f")
-    ft_off=$sz
-    printf '%s\n' "$chunk" | grep -E 'signal_generate.*sig=(6|7|11) '
-    sig_bad=$((sig_bad + $(printf '%s\n' "$chunk" | grep -cE 'signal_generate.*sig=(6|7|11) ')))
-    sig_cancel=$((sig_cancel + $(printf '%s\n' "$chunk" | grep -cE 'signal_generate.*sig=(32|33) ')))
+    tail -c +$((ft_off+1)) "$f" > "$OUT/.chunk"
+    n=$(complete_lines); ft_off=$((ft_off+n))
+    grep -E 'signal_generate.*sig=(6|7|11) ' "$OUT/.chunk"
+    sig_bad=$((sig_bad + $(grep -cE 'signal_generate.*sig=(6|7|11) ' "$OUT/.chunk")))
+    sig_cancel=$((sig_cancel + $(grep -cE 'signal_generate.*sig=(32|33) ' "$OUT/.chunk")))
     return 0
 }
 
@@ -147,17 +134,25 @@ scan_all() {   # $1 = where (text for the log); returns 1 if something bad was s
 
 # --- migration helpers ---------------------------------------------------------------
 is_remote() { grep -q "^$PID:" "$MATTX_PROC/remote" 2>/dev/null; }
-wait_state() {  # $1 = remote|home, polls until the process is there or timeout; echoes seconds
-    local want=$1 t0 t
-    t0=$(now)
+WAIT_RES=
+wait_state() {  # $1 = remote|home: polls until the process is there / gone. Result in $WAIT_RES (seconds, or dead|timeout|anomaly)
+    local want=$1 t0 t lastscan
+    t0=$(now); lastscan=$t0
     while :; do
         if [ "$want" = remote ]; then is_remote && break; else is_remote || break; fi
-        [ -d "/proc/$PID" ] || { echo "dead"; return 1; }
+        [ -d "/proc/$PID" ] || { WAIT_RES=dead; return 1; }
         t=$(now)
-        if awk -v a="$t0" -v b="$t" -v m="$TMO" 'BEGIN{exit !(b-a>m)}'; then echo "timeout"; return 1; fi
+        if awk -v a="$t0" -v b="$t" -v m="$TMO" 'BEGIN{exit !(b-a>m)}'; then WAIT_RES=timeout; return 1; fi
+        # while we wait: look at the logs every 5 s, a BUG / Oops must not cost us the whole timeout
+        if awk -v a="$lastscan" -v b="$t" 'BEGIN{exit !(b-a>=5)}'; then
+            lastscan=$t
+            if ! scan_all "waiting for $want"; then
+                [ "$STOP_ON_ANOM" = 1 ] && { WAIT_RES=anomaly; return 1; }
+            fi
+        fi
         sleep 0.2
     done
-    el "$t0" "$(now)"
+    WAIT_RES=$(el "$t0" "$(now)")
 }
 stuck_threads() {  # threads of PID in T / t state
     local s n=0
@@ -197,7 +192,7 @@ finish() {
         if [ "$ANOMALIES" = 0 ]; then
             say "PID $PID is still remote: recalling it before the end"
             echo "migrate $PID home" > "$MATTX_PROC/admin"
-            wait_state home >/dev/null
+            wait_state home
         else
             say "PID $PID is still remote and LEFT THERE for inspection (recall: echo \"migrate $PID home\" > $MATTX_PROC/admin)"
         fi
@@ -230,7 +225,7 @@ for ROUND in $(seq 1 "$ROUNDS"); do
     mark "round $ROUND forward: migrate $PID $NODE"
     t0=$(now)
     echo "migrate $PID $NODE" > "$MATTX_PROC/admin"
-    r=$(wait_state remote); rc=$?
+    wait_state remote; rc=$?; r=$WAIT_RES
     if [ $rc -ne 0 ]; then
         anomaly "round $ROUND: forward migration $r (PID $PID)"
         scan_all "round $ROUND forward"
@@ -251,7 +246,7 @@ for ROUND in $(seq 1 "$ROUNDS"); do
     # back
     mark "round $ROUND back: migrate $PID home (after ${w1}s remote)"
     echo "migrate $PID home" > "$MATTX_PROC/admin"
-    r=$(wait_state home); rc=$?
+    wait_state home; rc=$?; r=$WAIT_RES
     if [ $rc -ne 0 ]; then
         anomaly "round $ROUND: recall $r (PID $PID, ${w1}s on the remote node)"
         scan_all "round $ROUND back"
