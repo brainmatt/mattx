@@ -25,10 +25,25 @@
 ccflags-y += -Wno-error=date-time
 
 # 7.0.x: pte_uffd_wp() was renamed to pte_uffd() (backported into Ubuntu 7.0.0-48 while the version stays 7.0):
-# probe the headers of the kernel we build against, never guess by version.
+# probe the headers of the kernel we build against, never guess by version. $(srctree) is the REAL source tree of
+# kbuild (Ubuntu splits it from the -generic build dir). Override: make MATTX_PTE_UFFD=new (or old).
 MATTX_KDIR_PROBE := /lib/modules/$(shell uname -r)/build
-ifneq ($(shell grep -rsw 'pte_uffd' --include=pgtable_uffd.h $(MATTX_KDIR_PROBE)/include/ $(MATTX_KDIR_PROBE)/source/include/asm-generic/ 2>/dev/null | head -n 1),)
+MATTX_UFFD_FILES := $(srctree)/include/asm-generic/pgtable_uffd.h $(srctree)/arch/x86/include/asm/pgtable.h \
+                    $(MATTX_KDIR_PROBE)/include/asm-generic/pgtable_uffd.h $(MATTX_KDIR_PROBE)/arch/x86/include/asm/pgtable.h \
+                    $(MATTX_KDIR_PROBE)/source/include/asm-generic/pgtable_uffd.h $(MATTX_KDIR_PROBE)/source/arch/x86/include/asm/pgtable.h
+MATTX_UFFD_NEW := $(shell grep -sw pte_uffd $(MATTX_UFFD_FILES) 2>/dev/null | head -n 1)
+MATTX_UFFD_OLD := $(shell grep -sw pte_uffd_wp $(MATTX_UFFD_FILES) 2>/dev/null | head -n 1)
+ifeq ($(MATTX_PTE_UFFD),new)
 ccflags-y += -DMATTX_HAVE_PTE_UFFD
+else ifeq ($(MATTX_PTE_UFFD),old)
+else ifneq ($(MATTX_UFFD_NEW),)
+ccflags-y += -DMATTX_HAVE_PTE_UFFD
+else ifeq ($(MATTX_UFFD_OLD),)
+# neither name found in the headers we can read: kernels 7.x are past the rename
+ifeq ($(shell uname -r | cut -d. -f1),7)
+$(info MattX: pte_uffd/pte_uffd_wp not found in the kernel headers, assuming the new name pte_uffd (MATTX_PTE_UFFD=old to override))
+ccflags-y += -DMATTX_HAVE_PTE_UFFD
+endif
 endif
 obj-m += mattx.o
 mattx-objs := mattx_main.o mattx_comm.o mattx_sched.o mattx_migr.o mattx_proc.o mattx_hooks.o mattx_import.o mattx_guest.o mattx_fileio.o
