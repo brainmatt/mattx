@@ -31,7 +31,7 @@
 # OUTDIR defaults to /tmp/mattx-soak-$(hostname). Everything is plain text:
 #   dmesg.log     the kernel log, followed live (nothing is lost to the ring buffer)
 #   ftrace.log    signal_generate (with kernel stack) + signal_deliver of SIGABRT, SIGSEGV, SIGBUS,
-#                 SIGCANCEL (32), SIGSETXID (33); trace clock = boot (same base as dmesg time stamps)
+#                 SIGCANCEL (32), SIGSETXID (33), job control (SIGCONT 18, SIGSTOP 19, SIGTSTP 20, SIGTTIN 21, SIGTTOU 22); trace clock = boot (same base as dmesg time stamps)
 #   proc-start/   /proc/mattx/* and /proc/mattx/version when the capture started
 #   proc-stop/    the same when it was stopped, plus a /proc/<pid>/maps count if SOAK_PID is set
 #
@@ -45,7 +45,7 @@ if [ -z "$TRACEFS" ]; then
     done
 fi
 MATTX_PROC=${MATTX_PROC:-/proc/mattx}
-SIGS=${SOAK_SIGS:-"6 7 11 32 33"}        # SIGABRT SIGBUS SIGSEGV SIGCANCEL SIGSETXID
+SIGS=${SOAK_SIGS:-"6 7 11 18 19 20 21 22 32 33"}   # SIGABRT SIGBUS SIGSEGV, SIGCONT SIGSTOP SIGTSTP SIGTTIN SIGTTOU (issue #87: who stops the Deputy?), SIGCANCEL SIGSETXID
 BUF_KB=${SOAK_BUF_KB:-16384}             # per CPU, only matters if the reader stalls
 CMD=${1:-}
 OUT=${2:-/tmp/mattx-soak-$(hostname)}
@@ -71,6 +71,11 @@ snap_proc() {                            # $1 = target dir
     if [ -n "${SOAK_PID:-}" ] && [ -d "/proc/$SOAK_PID" ]; then
         wc -l < "/proc/$SOAK_PID/maps" > "$1/maps-lines-pid$SOAK_PID"
         ps -L -o pid,tid,stat,wchan:24,comm -p "$SOAK_PID" > "$1/threads-pid$SOAK_PID" 2>&1
+        # issue #87: pending / blocked / caught signals and the job control state (pgrp, tpgid) of every thread
+        for t in /proc/$SOAK_PID/task/*; do
+            [ -d "$t" ] || continue
+            { echo "== tid ${t##*/}"; grep -E '^(State|SigQ|SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt)' "$t/status"; cat "$t/stat"; echo "wchan: $(cat "$t/wchan" 2>/dev/null)"; cat "$t/stack" 2>/dev/null; } >> "$1/signals-pid$SOAK_PID" 2>&1
+        done
     fi
 }
 

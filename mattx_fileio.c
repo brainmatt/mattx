@@ -1953,18 +1953,28 @@ static int mattx_fake_release(struct inode *inode, struct file *file) {
 
     if (fd_info) {
         bool is_migrating = false;
-        
-        // Check if the process is currently migrating (Recall phase)
+        bool owner_gone = true;
+
+        // 0060 (issue #87): decide by the file's OWNER (the Surrogate of fd_info->orig_pid), not by
+        // the task that drops the last reference. A child of a Surrogate (fork without any hook)
+        // holds the same ghost files; if it outlives the Surrogate (recall, exit) it is not in the
+        // guest_registry at all. Looking up current->tgid found nothing, so its release sent a
+        // CLOSE_REQ that closed the REAL fd of the Deputy that is back home.
         spin_lock(&guest_lock);
         for (int i = 0; i < guest_count; i++) {
-            if (guest_registry[i].local_pid == current->tgid) {
+            if (guest_registry[i].orig_pid == fd_info->orig_pid &&
+                guest_registry[i].home_node == fd_info->home_node) {
+                owner_gone = false;
                 is_migrating = guest_registry[i].is_migrating;
                 break;
             }
         }
         spin_unlock(&guest_lock);
 
-        if (cluster_map[fd_info->home_node] && !is_migrating) {
+        if (owner_gone) {
+            mattx_dbg("[WORMHOLE] Orphan release: the Surrogate of PID %u (Node %d) is gone. CLOSE of Remote FD %u NOT sent (the Deputy's fd stays alone).\n",
+                      fd_info->orig_pid, fd_info->home_node, fd_info->remote_fd);
+        } else if (cluster_map[fd_info->home_node] && !is_migrating) {
             req.orig_pid = fd_info->orig_pid;
             req.remote_fd = fd_info->remote_fd;
 
