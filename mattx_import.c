@@ -24,6 +24,59 @@
 #include "mattx.h"
 #include <linux/timekeeping.h> // For ktime_get_ns()
 
+#include <linux/version.h>
+#include <linux/sched.h>
+
+/*
+ * 0047: after a recall the Deputy's threads must not hold a kernel rseq cache that disagrees with the restored memory.
+ *
+ * Since 6.19 the kernel keeps, per thread, the cpu/node/mm CID it last wrote into the thread's struct rseq
+ * (t->rseq.ids) and, for a task registered for the optimized ABI (glibc 2.43 does) or on a debug kernel, VALIDATES the
+ * four read-only fields of the user area against that cache on the next update (rseq_set_ids_get_csaddr(): "goto die"
+ * -> force_sig(SIGSEGV), si_code SI_KERNEL; ftrace: rseq_slowpath_update_usr -> rseq_set_ids_get_csaddr() = false ->
+ * force_sig()). The Deputy keeps its kernel state at home while its Surrogate works, so its cache can say another
+ * CPU than the image the return pipeline writes back into its memory: the first update after the wake-up (it can be
+ * seconds later, for a thread that sleeps) finds cache != memory and the thread is killed (about 1 recall in 8-15 with
+ * epoll_threads on Fedora 44, kernel 7.2.11, glibc 2.43; not on AlmaLinux, whose glibc 2.39 registers the old ABI).
+ * Fix: make the cache say what the restored memory says; the kernel rewrites the values on the next resume anyway.
+ * Needs process context (reads the target's memory); the thread is stopped and nobody else touches its cache.
+ */
+#if defined(CONFIG_RSEQ) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+struct mattx_rseq_words {           /* the first 32 bytes of the uapi struct rseq */
+    u32 cpu_id_start;
+    u32 cpu_id;
+    u64 rseq_cs;
+    u32 flags;
+    u32 node_id;
+    u32 mm_cid;
+    u32 pad;
+};
+
+static void mattx_rseq_resync(struct task_struct *t, const char *why)
+{
+    struct mattx_rseq_words ru;
+    unsigned long addr = (unsigned long)t->rseq.usrptr;
+
+    BUILD_BUG_ON(sizeof(ru) != 32);
+    if (!addr || !t->mm)
+        return;
+    if (access_process_vm(t, addr, &ru, sizeof(ru), FOLL_FORCE) != sizeof(ru)) {
+        mattx_dbg("[%s] rseq TID %d: user area 0x%lx not readable, cache left alone\n", why, t->pid, addr);
+        return;
+    }
+    if (t->rseq.ids.cpu_id == ru.cpu_id_start && t->rseq.ids.mm_cid == ru.mm_cid && t->rseq.ids.node_id == ru.node_id)
+        return;
+    mattx_dbg("[%s] rseq TID %d: kernel cache cpu %u cid %u node %u -> memory's cpu %u cid %u node %u\n", why, t->pid,
+              (unsigned int)t->rseq.ids.cpu_id, (unsigned int)t->rseq.ids.mm_cid, (unsigned int)t->rseq.ids.node_id,
+              ru.cpu_id_start, ru.mm_cid, ru.node_id);
+    t->rseq.ids.cpu_id  = ru.cpu_id_start;
+    t->rseq.ids.mm_cid  = ru.mm_cid;
+    t->rseq.ids.node_id = ru.node_id;
+}
+#else
+static inline void mattx_rseq_resync(struct task_struct *t, const char *why) { }
+#endif
+
 // Local state for the import pipeline
 static int injected_pages_count = 0;
 static int skipped_prot_none_pages = 0;
@@ -1074,6 +1127,8 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
         int i;
         pid_t fixup_tids[MAX_GANG_THREADS]; // local tids, for the clock-offset fixup registered below
         int fixup_count = 0;
+        struct task_struct *rseq_tasks[MAX_GANG_THREADS];   // 0047: threads whose rseq cache is re-synced after the loop
+        int rseq_count = 0;
         // Per thread: where its TID word lives in user memory (clear_child_tid == &pthread->tid),
         // the TID it holds from the remote node, and the TID the thread has here.
         unsigned long tidword_addr[MAX_GANG_THREADS] = {0};
@@ -1160,6 +1215,7 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
                     // capture side in mattx_migr.c for why this is needed.
                     mattx_fpu_restore(t, pending_migration, pending_migration_len, t_idx, "RECALL");
                     mattx_sig_restore_thread(t, pending_migration, pending_migration_len, t_idx, "RECALL");   // 0044
+                    if (rseq_count < MAX_GANG_THREADS) { get_task_struct(t); rseq_tasks[rseq_count++] = t; }
                 }
 
                 // Child Comm Fix on Return! ---
@@ -1178,6 +1234,12 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
             t_idx++;
         }
         rcu_read_unlock();
+
+        // 0047: the memory is back; make the kernel's rseq cache of every thread agree with it (see mattx_rseq_resync)
+        for (int k = 0; k < rseq_count; k++) {
+            mattx_rseq_resync(rseq_tasks[k], "RECALL");
+            put_task_struct(rseq_tasks[k]);
+        }
 
         // Threads that were created on the remote node come back as fresh "dummy" threads
         // (Gang Grower) with new local TIDs, but the memory image still holds the TID the
