@@ -81,6 +81,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
         req.old_remote_fd = rpc->remote_fd;
         req.new_local_fd = rpc->new_local_fd;
         req.cloexec = (rpc->flags & O_CLOEXEC) ? 1 : 0;     // 0055b: only F_DUPFD_CLOEXEC sets it (see ret_handler_dup)
+        req.min_fd = (rpc->dup_minfd > 3) ? (u32)rpc->dup_minfd : 0;   // 0061: the Deputy's slot honours the F_DUPFD minimum too
 
         mattx_dbg("[RPC] Worker started for PID %d. Sending DUP_REQ to Node %d...\n", rpc->local_pid, rpc->home_node);
         if (cluster_map[rpc->home_node]) {

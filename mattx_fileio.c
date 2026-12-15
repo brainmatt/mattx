@@ -2270,7 +2270,10 @@ static void handle_sys_close_req(struct mattx_link *link, struct mattx_header *h
                     f_to_close = rcu_dereference_raw(fdt->fd[req->remote_fd]);
                     if (f_to_close) {
                         rcu_assign_pointer(fdt->fd[req->remote_fd], NULL);
-                        __clear_bit(req->remote_fd, fdt->open_fds);
+                        // 0061: give the slot back like a real close does (next_fd, full_fds_bits, close_on_exec), see mattx.h
+                        mattx_files_put_slot_locked(deputy->files, req->remote_fd);
+                        mattx_dbg("[RPC] Remote FD %u: slot given back to the Deputy's allocator (next_fd now %u)\n",
+                                  req->remote_fd, deputy->files->next_fd);
                     }
                 }
                 spin_unlock(&deputy->files->file_lock);
@@ -3201,7 +3204,10 @@ static void mattx_dup_kworker(struct work_struct *work) {
             int target_fd = ctx->req.new_local_fd;
             
             if (target_fd < 0) { // Dynamic dup()
-                for (int j = 3; j < fdt->max_fds; j++) {
+                // 0061: F_DUPFD(_CLOEXEC) wants the lowest free slot >= its argument, exactly like the Surrogate's own pick
+                int min_fd = (ctx->req.min_fd > 3 && ctx->req.min_fd < (u32)INT_MAX) ? (int)ctx->req.min_fd : 3;
+
+                for (int j = min_fd; j < fdt->max_fds; j++) {
                     if (!rcu_dereference_raw(fdt->fd[j])) { target_fd = j; break; }
                 }
             }

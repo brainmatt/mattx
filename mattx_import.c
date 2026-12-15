@@ -1120,6 +1120,9 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
                       hijacked_stub_task->pid, (100 - stop_retries) * 10);
     }
 
+    // 0062: the Deputy's files go to the fd numbers the application uses (before anything looks at an fd number)
+    mattx_fd_restore_table(hijacked_stub_task, pending_migration, pending_migration_len, "RECALL");
+
     // 0035: the file offsets of the files the Surrogate read natively
     mattx_apply_return_fd_offsets(hijacked_stub_task, pending_migration);
         struct task_struct *t;

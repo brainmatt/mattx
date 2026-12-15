@@ -547,6 +547,30 @@ struct mattx_sig_pack {
     u64 blocked[MAX_GANG_THREADS];
 };
 
+/*
+ * 0062: THE FD EXTENSION of the RETURN blueprint.
+ *
+ * The Surrogate's fd numbers are the application's fd numbers; the Deputy's table can hold the very same files under
+ * OTHER numbers (a pipe created at home lands at 9 while the Surrogate hand-picks its own lowest free slot 3, a
+ * F_DUPFD with a minimum, an fd given back out of order ...). Every ghost file of the Surrogate knows its number in
+ * the Deputy's table (struct mattx_fake_fd_info.remote_fd). On the way home the Surrogate lists the ghosts whose two
+ * numbers differ, the home node moves those files to the numbers the application uses before the Deputy is woken, so
+ * a system call restarted at the recall (read/wait/poll ... on that fd) and everything the program does next hits the
+ * right files. The extension sits right behind the signal extension (the stub is never sent it):
+ *
+ *   [ ... | FPU extension | signal extension | struct mattx_fd_ext_hdr | count x struct mattx_fd_ext_ent ]
+ */
+#define MATTX_FD_EXT_MAGIC 0x3044464dU      // "MFD0"
+struct mattx_fd_ext_hdr {
+    u32 magic;
+    u32 count;
+} __attribute__((packed));
+struct mattx_fd_ext_ent {
+    u32 local_fd;       // the number in the Surrogate's table (the application's number)
+    u32 remote_fd;      // the number in the Deputy's table (struct mattx_fake_fd_info.remote_fd)
+} __attribute__((packed));
+#define MATTX_FD_EXT_MAX (sizeof(struct mattx_fd_ext_hdr) + MAX_CARRY_FDS * sizeof(struct mattx_fd_ext_ent))
+
 
 
 struct mattx_page_header {
@@ -652,7 +676,7 @@ struct mattx_sys_dup_req {
     u32 old_remote_fd;
     u32 new_local_fd; // -1 if dynamic dup, else specific fd for dup2/dup3
     u32 cloexec;      // 0055b: F_DUPFD_CLOEXEC: set the close_on_exec bit of the Deputy's new slot (dup/dup2 clear it)
-    u32 rsvd;
+    u32 min_fd;       // 0061: F_DUPFD(_CLOEXEC): the Deputy's slot is the lowest free one >= max(3, min_fd) (0 = plain dup)
 };
 
 struct mattx_sys_dup_reply {
@@ -2355,6 +2379,38 @@ extern struct mattx_guest_info guest_registry[MAX_GUESTS];
 extern int guest_count;
 extern spinlock_t guest_lock;
 
+/*
+ * 0061: the fd table of a Deputy is changed BY HAND in many places (the kworkers plant files into free slots and pluck
+ * them out again). A slot given back that way must hand back everything a real close hands back (__put_unused_fd()):
+ * the open bit, the close_on_exec bit, the full_fds_bits summary bit and the next_fd hint. Without the hint the next
+ * REAL pipe2()/epoll_create()/eventfd() of the Deputy (the kworker runs the syscall as the Deputy) is allocated above
+ * the freed slots, while the Surrogate's own table reuses the lowest free number: the two tables drift apart and a
+ * system call restarted after a recall hits the wrong file (issue #87). The caller holds files->file_lock.
+ */
+static inline void mattx_files_put_slot_locked(struct files_struct *files, unsigned int fd)
+{
+    struct fdtable *fdt = files_fdtable(files);
+
+    __clear_bit(fd, fdt->open_fds);
+    __clear_bit(fd, fdt->close_on_exec);
+    __clear_bit(fd / BITS_PER_LONG, fdt->full_fds_bits);
+    if (fd < files->next_fd)
+        files->next_fd = fd;
+}
+
+static inline void mattx_files_set_slot_locked(struct files_struct *files, unsigned int fd, bool cloexec)
+{
+    struct fdtable *fdt = files_fdtable(files);
+
+    __set_bit(fd, fdt->open_fds);
+    if (cloexec)
+        __set_bit(fd, fdt->close_on_exec);
+    else
+        __clear_bit(fd, fdt->close_on_exec);
+    if (!~fdt->open_fds[fd / BITS_PER_LONG])
+        __set_bit(fd / BITS_PER_LONG, fdt->full_fds_bits);
+}
+
 // guest_registry is keyed by the GUEST's thread-group leader PID (see
 // add_guest_process()), but a wormhole-hooked syscall (open/read/write/
 // lseek/fsync/poll/...) can be issued by ANY thread in a multi-threaded
@@ -2634,6 +2690,8 @@ void mattx_sig_pack_add(struct mattx_sig_pack *p, struct task_struct *t);       
 size_t mattx_sig_pack_place(struct mattx_sig_pack *p, struct task_struct *task, void *dst, const char *tag); // 0044: extension to dst, returns the bytes
 bool mattx_sig_restore_actions(struct task_struct *task, const struct mattx_migration_req *req, size_t req_len, const char *tag); // 0044: sigaction table into the process of task
 bool mattx_sig_restore_thread(struct task_struct *t, const struct mattx_migration_req *req, size_t req_len, int t_idx, const char *tag); // 0044: blocked mask of thread t_idx into t
+size_t mattx_fd_pack_place(struct task_struct *task, u32 orig_pid, void *dst, const char *tag);   // 0062: ghost fds whose number differs at home, extension to dst, returns the bytes
+bool mattx_fd_restore_table(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len, const char *tag); // 0062: moves the Deputy's files to the Surrogate's numbers
 void mattx_homecomer_register(pid_t tgid); // 0041b: a process that was recalled home: its death is recorded (Black Box)
 void mattx_watcher_kick(void); // The Funeral Bell: a guest is about to die, the Guest Watcher looks at once
 void mattx_capture_and_send_state(struct task_struct *task, int target_node);

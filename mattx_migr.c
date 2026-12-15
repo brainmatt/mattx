@@ -1471,6 +1471,228 @@ bool mattx_sig_restore_thread(struct task_struct *t, const struct mattx_migratio
     return false;
 }
 
+/*
+ * 0062: the fd extension (see struct mattx_fd_ext_hdr in mattx.h).
+ */
+
+// Surrogate side: lists the ghost files of the Deputy orig_pid whose number HERE (the application's number) differs
+// from their number in the Deputy's table. The extension is always written (count 0 = "nothing to move"), so the home
+// node can tell an old sender from a clean table. Returns the length of the extension.
+size_t mattx_fd_pack_place(struct task_struct *task, u32 orig_pid, void *dst, const char *tag)
+{
+    struct mattx_fd_ext_hdr hdr = { .magic = MATTX_FD_EXT_MAGIC, .count = 0 };
+    u8 *base = dst;
+    u32 n = 0;
+    bool capped = false;
+
+    BUILD_BUG_ON(sizeof(struct mattx_fd_ext_ent) != 8);
+
+    if (task->files) {
+        struct fdtable *fdt;
+        unsigned int i;
+
+        spin_lock(&task->files->file_lock);
+        fdt = files_fdtable(task->files);
+        for (i = 0; i < fdt->max_fds; i++) {
+            struct file *f = rcu_dereference_raw(fdt->fd[i]);
+            struct mattx_fake_fd_info *fi;
+            struct mattx_fd_ext_ent e;
+
+            if (!f || f->f_op != &mattx_fops)
+                continue;
+            fi = f->private_data;
+            // a ghost of this Deputy that sits at the number it has at home needs nothing; remote_fd >= MATTX_MFS_FD_BASE
+            // is a MattXFS export slot, not a slot of the Deputy's table
+            if (!fi || fi->orig_pid != orig_pid || fi->remote_fd >= MATTX_MFS_FD_BASE || fi->remote_fd == i)
+                continue;
+            if (n >= MAX_CARRY_FDS) {
+                capped = true;
+                break;
+            }
+            e.local_fd = i;
+            e.remote_fd = fi->remote_fd;
+            memcpy(base + sizeof(hdr) + (size_t)n * sizeof(e), &e, sizeof(e));
+            mattx_dbg("[%s] 0062: ghost fd %u of the application is fd %u in the Deputy's table\n", tag, e.local_fd, e.remote_fd);
+            n++;
+        }
+        spin_unlock(&task->files->file_lock);
+    }
+    if (capped)
+        printk(KERN_WARNING "MattX:[%s] more than %d ghost fds with a different number: the rest is NOT renumbered at home\n", tag, MAX_CARRY_FDS);
+
+    hdr.count = n;
+    memcpy(base, &hdr, sizeof(hdr));
+    mattx_dbg("[%s] 0062: %u ghost fd(s) travel home with a number that differs from the Deputy's\n", tag, n);
+    return sizeof(hdr) + (size_t)n * sizeof(struct mattx_fd_ext_ent);
+}
+
+// Finds the fd extension: it follows the FPU extension, and the signal extension if there is one (every length is
+// checked against the message). On success *hdr is its header and *body points at the entries.
+static bool mattx_fd_ext_find(const struct mattx_migration_req *req, size_t req_len, struct mattx_fd_ext_hdr *hdr, const u8 **body)
+{
+    const u8 *base = (const u8 *)req, *p, *end = base + req_len;
+    struct mattx_fpu_ext_hdr fh;
+    struct mattx_fpu_ext_ent ent;
+    struct mattx_sig_ext_hdr sh;
+    size_t off;
+    u32 i;
+
+    off = sizeof(*req) + (size_t)req->vma_count * sizeof(struct mattx_vma_info)
+          + (size_t)req->file_count * sizeof(struct mattx_vma_file)
+          + (size_t)req->fdfile_count * sizeof(struct mattx_fd_file);
+    if (off > req_len || req_len - off < sizeof(fh))
+        return false;
+    memcpy(&fh, base + off, sizeof(fh));
+    if (fh.magic != MATTX_FPU_EXT_MAGIC || fh.count > MAX_GANG_THREADS)
+        return false;
+
+    p = base + off + sizeof(fh);
+    for (i = 0; i < fh.count; i++) {            // skip the FPU images
+        if ((size_t)(end - p) < sizeof(ent))
+            return false;
+        memcpy(&ent, p, sizeof(ent));
+        p += sizeof(ent);
+        if (ent.size > (size_t)(end - p))
+            return false;
+        p += ent.size;
+    }
+
+    if ((size_t)(end - p) < sizeof(sh))
+        return false;
+    memcpy(&sh, p, sizeof(sh));
+    if (sh.magic == MATTX_SIG_EXT_MAGIC) {      // skip the signal extension (it is missing if the sigaction table was unreadable)
+        size_t sig_len;
+
+        if (sh.nthreads > MAX_GANG_THREADS)
+            return false;
+        sig_len = sizeof(sh) + MATTX_SIG_COUNT * sizeof(struct mattx_sig_ext_act) + (size_t)sh.nthreads * sizeof(struct mattx_sig_ext_thr);
+        if ((size_t)(end - p) < sig_len)
+            return false;
+        p += sig_len;
+    }
+
+    if ((size_t)(end - p) < sizeof(*hdr))
+        return false;
+    memcpy(hdr, p, sizeof(*hdr));
+    p += sizeof(*hdr);
+    if (hdr->magic != MATTX_FD_EXT_MAGIC || hdr->count > MAX_CARRY_FDS)
+        return false;
+    if ((size_t)(end - p) < (size_t)hdr->count * sizeof(struct mattx_fd_ext_ent))
+        return false;
+    *body = p;
+    return true;
+}
+
+/*
+ * Home node, the Deputy is stopped: moves the Deputy's files to the numbers the application uses. Entry k says "the file
+ * the Deputy has at remote_fd is the application's fd local_fd". All the files are taken out of their old slots first,
+ * then put into the new ones, so any permutation works (swaps, cycles). A file that is not there any more (its slot is
+ * empty) is skipped. What sits in a target slot and is not one of the moved files is a number the application does
+ * not know (it would have been closed by the application): it is closed, like dup2() does. All or nothing: if one
+ * target is beyond the Deputy's table (it cannot be grown from here) nothing is moved and a warning says so.
+ * The Surrogate is gone and its ghost files are shielded, so nobody uses the old numbers any more.
+ */
+bool mattx_fd_restore_table(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len, const char *tag)
+{
+    struct mattx_fd_ext_hdr hdr;
+    struct mattx_fd_ext_ent e;
+    struct file **mv = NULL, **displaced = NULL;
+    u8 *cx = NULL;
+    const u8 *body;
+    u32 k, moved = 0, missing = 0, closed = 0;
+    bool ok = true;
+
+    if (!mattx_fd_ext_find(req, req_len, &hdr, &body)) {
+        printk_ratelimited(KERN_WARNING "MattX:[%s] WARNING: the blueprint carries no fd table: the Deputy's fd numbers are NOT reconciled with the Surrogate's\n", tag);
+        return false;
+    }
+    if (!hdr.count) {
+        mattx_dbg("[%s] 0062: the fd numbers of the Surrogate and the Deputy agree, nothing to move\n", tag);
+        return true;
+    }
+    if (!deputy->files)
+        return false;
+
+    mv = kcalloc(hdr.count, sizeof(*mv), GFP_KERNEL);
+    displaced = kcalloc(hdr.count, sizeof(*displaced), GFP_KERNEL);
+    cx = kzalloc(hdr.count, GFP_KERNEL);
+    if (!mv || !displaced || !cx) {
+        printk(KERN_WARNING "MattX:[%s] no memory for the fd table: the Deputy's fd numbers are NOT reconciled\n", tag);
+        ok = false;
+        goto out;
+    }
+
+    spin_lock(&deputy->files->file_lock);
+    {
+        struct fdtable *fdt = files_fdtable(deputy->files);
+
+        // 1. look at every entry: all targets must fit, the files are noted (nothing is changed yet)
+        for (k = 0; k < hdr.count && ok; k++) {
+            memcpy(&e, body + (size_t)k * sizeof(e), sizeof(e));
+            if (e.local_fd >= fdt->max_fds || e.local_fd >= MATTX_MFS_FD_BASE || e.remote_fd >= MATTX_MFS_FD_BASE) {
+                printk(KERN_WARNING "MattX:[%s] the application's fd %u does not fit the Deputy's fd table (%u slots): the fd numbers are NOT reconciled\n",
+                       tag, e.local_fd, fdt->max_fds);
+                ok = false;
+                break;
+            }
+            if (e.remote_fd < fdt->max_fds)
+                mv[k] = rcu_dereference_raw(fdt->fd[e.remote_fd]);
+            if (mv[k]) {
+                cx[k] = test_bit(e.remote_fd, fdt->close_on_exec) ? 1 : 0;
+            } else {
+                missing++;
+                mattx_dbg("[%s] 0062: the Deputy has no fd %u (the application's fd %u): skipped\n", tag, e.remote_fd, e.local_fd);
+            }
+        }
+
+        if (ok) {
+            // 2. take every file out of its old slot (the slot's reference goes with the file; a file listed twice gets one more)
+            for (k = 0; k < hdr.count; k++) {
+                memcpy(&e, body + (size_t)k * sizeof(e), sizeof(e));
+                if (!mv[k])
+                    continue;
+                if (rcu_dereference_raw(fdt->fd[e.remote_fd]) == mv[k]) {
+                    rcu_assign_pointer(fdt->fd[e.remote_fd], NULL);
+                    mattx_files_put_slot_locked(deputy->files, e.remote_fd);
+                } else {
+                    get_file(mv[k]);        // the same slot was taken by an earlier entry
+                }
+            }
+            // 3. put every file into the slot the application uses
+            for (k = 0; k < hdr.count; k++) {
+                memcpy(&e, body + (size_t)k * sizeof(e), sizeof(e));
+                if (!mv[k])
+                    continue;
+                displaced[k] = rcu_dereference_raw(fdt->fd[e.local_fd]);
+                rcu_assign_pointer(fdt->fd[e.local_fd], mv[k]);
+                mattx_files_set_slot_locked(deputy->files, e.local_fd, cx[k]);
+                moved++;
+            }
+        }
+    }
+    spin_unlock(&deputy->files->file_lock);
+
+    if (ok) {
+        for (k = 0; k < hdr.count; k++) {
+            memcpy(&e, body + (size_t)k * sizeof(e), sizeof(e));
+            if (!mv[k])
+                continue;
+            mattx_dbg("[%s] 0062: Deputy fd %u -> %u (the application's number)%s\n", tag, e.remote_fd, e.local_fd,
+                      displaced[k] ? ", a file the application does not know was closed there" : "");
+            if (displaced[k]) {
+                fput(displaced[k]);         // outside the lock
+                closed++;
+            }
+        }
+        mattx_dbg("[%s] 0062: %u fd(s) of the Deputy renumbered, %u not there, %u stale file(s) closed\n", tag, moved, missing, closed);
+    }
+out:
+    kfree(mv);
+    kfree(displaced);
+    kfree(cx);
+    return ok;
+}
+
 static void mattx_do_capture_and_send_state(struct task_struct *task, int target_node) {
     struct mm_struct *mm;
     struct vm_area_struct *vma;
@@ -1841,6 +2063,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     max_payload_size = sizeof(struct mattx_migration_req) + (MAX_VMAS * sizeof(struct mattx_vma_info))
                        + (MAX_CARRY_FDS * sizeof(struct mattx_fd_file))              // 0035: offsets of the files opened here, behind vmas[]
                        + MATTX_SIG_EXT_MAX                                     // 0044: the signal extension behind the FPU extension
+                       + MATTX_FD_EXT_MAX                                      // 0062: the fd extension behind the signal extension
                        + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
     
     // FIX: Use kvzalloc!
@@ -2076,6 +2299,9 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
 
     // 0044: the signal dispositions and blocked masks go right behind the FPU images (the stub is never sent them)
     actual_payload_size += mattx_sig_pack_place(&sigpack, task, (char *)req + actual_payload_size, "RETURN");
+
+    // 0062: the ghost fds whose number differs from the Deputy's go right behind the signal extension
+    actual_payload_size += mattx_fd_pack_place(task, orig_pid, (char *)req + actual_payload_size, "RETURN");
 
     // FIX: Use kvfree and kvmalloc!
     if (local_migration_req) kvfree(local_migration_req);
