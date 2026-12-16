@@ -488,7 +488,33 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
             hijacked_stub_task->mm->brk = pending_migration->brk;
         }
         
-        new_cred = prepare_creds();
+        // 0065: a current mattx-stub has already done setresgid()/setresuid() itself (kernel set_user + ucounts +
+        // commit_creds). Then the cred is right and is left alone; the swap below only runs for an old stub or when
+        // the stub could not drop its ids.
+        {
+            kuid_t want_uid = make_kuid(&init_user_ns, pending_migration->uid);
+            kgid_t want_gid = make_kgid(&init_user_ns, pending_migration->gid);
+            const struct cred *sc;
+            bool cred_ok;
+
+            rcu_read_lock();
+            sc = rcu_dereference(hijacked_stub_task->cred);
+            cred_ok = uid_eq(sc->uid, want_uid) && uid_eq(sc->euid, want_uid) &&
+                      uid_eq(sc->suid, want_uid) && uid_eq(sc->fsuid, want_uid) &&
+                      gid_eq(sc->gid, want_gid) && gid_eq(sc->egid, want_gid) &&
+                      gid_eq(sc->sgid, want_gid) && gid_eq(sc->fsgid, want_gid);
+            rcu_read_unlock();
+
+            if (cred_ok) {
+                mattx_dbg("[IMPORT] 0065: stub PID %d already runs as UID %u GID %u (native setresuid), cred swap skipped\n",
+                          hijacked_stub_task->pid, pending_migration->uid, pending_migration->gid);
+                new_cred = NULL;
+            } else {
+                mattx_dbg("[IMPORT] 0065: stub PID %d is not UID %u GID %u yet: old cred swap (stale mattx-stub or setresuid failed)\n",
+                          hijacked_stub_task->pid, pending_migration->uid, pending_migration->gid);
+                new_cred = prepare_creds();
+            }
+        }
         if (new_cred) {
             new_cred->uid = make_kuid(&init_user_ns, pending_migration->uid);
             new_cred->euid = new_cred->uid;

@@ -51,6 +51,8 @@
 #include <stdarg.h>   // stub_msg() (0050c)
 #include <limits.h>      // PATH_MAX
 #include <sys/resource.h> // getrlimit / setrlimit (0048a)
+#include <sys/prctl.h>    // PR_SET_DUMPABLE (0065)
+#include <grp.h>          // setgroups (0065)
 #include <netlink/netlink.h>
 #include <netlink/genl/genl.h>
 #include <netlink/genl/ctrl.h>
@@ -709,6 +711,35 @@ int main() {
         } else {
             perror("MattX-Stub: unshare failed");
         }
+    }
+
+    // --- 0065: BECOME THE USER OF THE ORIGINAL, THE NATIVE WAY ---
+    // The module used to paste the uid/gid of the blueprint into a copy of the cred of a kworker (uid says 1000, the
+    // user_struct / ucounts of that cred still say root): the process counters (RLIMIT_NPROC) then went out of step
+    // for the children of the Surrogate and the target node refused every fork() of that uid with EAGAIN. A real
+    // setresgid()/setresuid() does the whole job in the kernel (set_user, ucounts, commit_creds). This is the last
+    // step before the hijack: the dummy threads above keep the root cred (they are raw clone() threads, glibc does
+    // not broadcast the id change to them), and the chroot/mounts above needed root. If one of the calls fails the
+    // stub stays root and the module falls back to its old cred swap (it only skips it when the cred already matches).
+    if (received_req->uid != 0 || received_req->gid != 0) {
+        int ok = 1;
+        if (setgroups(0, NULL) != 0) {
+            stub_msg(stderr, 4, "MattX-Stub: setgroups(0) failed: %s\n", strerror(errno));
+            ok = 0;
+        }
+        if (ok && setresgid(received_req->gid, received_req->gid, received_req->gid) != 0) {
+            stub_msg(stderr, 4, "MattX-Stub: setresgid(%u) failed: %s\n", received_req->gid, strerror(errno));
+            ok = 0;
+        }
+        if (ok && setresuid(received_req->uid, received_req->uid, received_req->uid) != 0) {
+            stub_msg(stderr, 4, "MattX-Stub: setresuid(%u) failed: %s\n", received_req->uid, strerror(errno));
+            ok = 0;
+        }
+        // an id change makes the mm non-dumpable: /proc/<pid> would belong to root and ptrace/strace of the
+        // migrated process by its own user would stop working
+        prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+        if (ok)
+            stub_msg(stdout, 6, "MattX-Stub: now running as UID %u, GID %u (native setresuid, no cred swap needed)\n", received_req->uid, received_req->gid);
     }
 
     msg = nlmsg_alloc();
