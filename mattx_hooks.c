@@ -53,6 +53,16 @@ static struct kretprobe read_kprobe;
 static struct kretprobe write_kprobe;
 
 
+static void mattx_uname_inflight_dec(pid_t tgid)
+{
+    int i;
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == tgid) { atomic_dec_if_positive(&guest_registry[i].uname_inflight); break; }
+    }
+    spin_unlock(&guest_lock);
+}
+
 static void mattx_rpc_worker(struct work_struct *work) {
     struct mattx_rpc_work *rpc = container_of(work, struct mattx_rpc_work, work);
     int i;
@@ -655,6 +665,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
     // If the Surrogate was assassinated, we just quietly exit and free our memory!
     if (!is_alive) {
         mattx_dbg("[RPC] Surrogate %d disappeared! Kworker aborting cleanly.\n", rpc->local_pid);
+        if (rpc->is_uname) mattx_uname_inflight_dec(rpc->uname_tgid);
         kfree(rpc);
         return; 
     }
@@ -694,8 +705,25 @@ static void mattx_rpc_worker(struct work_struct *work) {
             // If we aborted due to migration, inject -EINTR and skip the rest!
             if (aborted) {
                 struct pt_regs *regs = task_pt_regs(surrogate);
-                if (regs) regs->ax = -EINTR; // Interrupted System Call
-                mattx_dbg("[RPC] Migration initiated! Aborted RPC for Surrogate %d\n", rpc->local_pid);
+                if (regs && rpc->is_uname) {
+                    // uname is idempotent: re-execute it (what the kernel does for -ERESTARTNOINTR) instead of returning
+                    // the sabotaged -EFAULT or an -EINTR; the recalled process runs it natively at home (mattx#88).
+                    // ONLY if the task is still at the end of that very syscall: orig_ax is the syscall number and ax is
+                    // still the sabotaged -EFAULT. A task that was woken and ran on (the drain's SIGCONT) is somewhere
+                    // else in user space, and rewinding its ip by 2 corrupts it (RIP in the middle of an instruction).
+                    if (regs->orig_ax == __NR_uname && regs->ax == -EFAULT) {
+                        regs->di = (unsigned long)rpc->buff;
+                        regs->ax = regs->orig_ax;
+                        regs->ip -= 2;
+                    } else mattx_dbg("[RPC] aborted uname of TID %d: task no longer at the syscall (orig_ax %ld ax %ld), left alone\n", rpc->local_pid, (long)regs->orig_ax, (long)regs->ax);
+                } else if (regs) regs->ax = -EINTR; // Interrupted System Call
+                mattx_dbg("[RPC] Migration initiated! Aborted RPC for Surrogate %d [kind:%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s]\n", rpc->local_pid,
+                    rpc->is_uname ? " uname" : "", rpc->is_read ? " read" : "", rpc->is_write ? " write" : "",
+                    rpc->is_statx ? " statx" : "", rpc->is_lseek ? " lseek" : "", rpc->is_fsync ? " fsync" : "",
+                    rpc->is_poll ? " poll" : "", rpc->is_select || rpc->is_pselect6 ? " select" : "",
+                    rpc->is_epoll_wait ? " epoll_wait" : "", rpc->is_accept ? " accept" : "", rpc->is_prlimit64 ? " prlimit64" : "",
+                    rpc->is_fcntl || rpc->is_ioctl ? " fcntl/ioctl" : "", rpc->is_getdents64 ? " getdents64" : "",
+                    rpc->is_dup || rpc->is_unlink ? " dup/unlink" : "", rpc->is_prctl ? " prctl" : "");
 
             // NOW it is safe to apply the Illusion!
             // --- LSEEK AWAKENING ---
@@ -1718,6 +1746,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
         put_task_struct(surrogate);
     }
 
+    if (rpc->is_uname) mattx_uname_inflight_dec(rpc->uname_tgid);
     kfree(rpc);
 }
 
@@ -9013,12 +9042,22 @@ static int pre_handler_do_group_exit(struct kprobe *p, struct pt_regs *regs) {
 }
 
 // --- BATCH 1: WORMHOLE TUNNELERS ---
-struct uname_kretprobe_data { void __user *buf; };
+struct uname_kretprobe_data { void __user *buf; bool counted; };
 static struct kretprobe uname_kprobe;
 static int entry_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct uname_kretprobe_data *d = (struct uname_kretprobe_data *)ri->data;
+    d->counted = false;
     if (is_guest_process(current->tgid)) {
-        ((struct uname_kretprobe_data *)ri->data)->buf = (void __user *)SYSCALL_REGS(regs)->di;
+        int i;
+        d->buf = (void __user *)SYSCALL_REGS(regs)->di;
         SYSCALL_REGS(regs)->di = 0; // Sabotage!
+        // The proxied uname is "in flight" from HERE (not from the return hook): from now on the syscall returns -EFAULT
+        // until the worker patches the result, and a drain that looks at is_rpc_pending() must see it (mattx#88).
+        spin_lock(&guest_lock);
+        for (i = 0; i < guest_count; i++) {
+            if (guest_registry[i].local_pid == current->tgid) { atomic_inc(&guest_registry[i].uname_inflight); d->counted = true; break; }
+        }
+        spin_unlock(&guest_lock);
     }
     return 0;
 }
@@ -9029,8 +9068,12 @@ static int ret_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs
     struct uname_kretprobe_data *data = (struct uname_kretprobe_data *)ri->data;
     int home_node = -1; u32 orig_pid = 0; int i;
 
-    if (!is_guest_process(my_pid)) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
+    // By TGID, like the entry hook (and the registry): a uname() from a non-leader thread of the Surrogate is sabotaged
+    // too, and with a TID lookup it was never proxied: the application got -EFAULT for ever.
+    if (!is_guest_process(current->tgid) || fatal_signal_pending(current) || (current->flags & PF_EXITING)) {
+        if (data->counted) mattx_uname_inflight_dec(current->tgid);
+        return 0;
+    }
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -9046,10 +9089,10 @@ static int ret_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs
         if (rpc) {
             INIT_WORK(&rpc->work, mattx_rpc_worker);
             rpc->local_pid = my_pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_uname = true; rpc->buff = data->buf;
+            rpc->is_uname = true; rpc->buff = data->buf; rpc->uname_tgid = current->tgid;
             send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
-    }
+        } else if (data->counted) mattx_uname_inflight_dec(current->tgid);
+    } else if (data->counted) mattx_uname_inflight_dec(current->tgid);
     return 0;
 }
 

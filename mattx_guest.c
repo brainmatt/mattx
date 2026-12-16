@@ -501,6 +501,7 @@ void add_guest_process(pid_t local_pid, u32 orig_pid, int home_node) {
         guest_registry[guest_count].own_ranges = NULL;      // 0046b: recorded by mattx_guest_set_own_ranges()
         guest_registry[guest_count].own_count = 0;
         guest_registry[guest_count].rpc_wq = NULL;
+        atomic_set(&guest_registry[guest_count].uname_inflight, 0);
         guest_registry[guest_count].rpc_done = false;
         guest_registry[guest_count].rpc_read_buf = NULL;
         guest_registry[guest_count].rpc_read_bytes = 0;
@@ -805,16 +806,68 @@ static void handle_kill_surrogate(struct mattx_link *link, struct mattx_header *
 
 bool is_rpc_pending(pid_t pid) {
     bool pending = false;
+    struct task_struct *t;
+    pid_t tgid = pid;
+
+    // The registry is keyed by the TGID (the leader): a non-leader thread must be looked up through its group.
+    rcu_read_lock();
+    t = pid_task(find_vpid(pid), PIDTYPE_PID);
+    if (t) tgid = t->tgid;
+    rcu_read_unlock();
+
     spin_lock(&guest_lock);
     for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == pid) {
+        if (guest_registry[i].local_pid == tgid) {
             // If rpc_wq is not NULL, the process is currently waiting for Node 1!
-            pending = (guest_registry[i].rpc_wq != NULL);
+            pending = (guest_registry[i].rpc_wq != NULL) || atomic_read(&guest_registry[i].uname_inflight) > 0;
             break;
         }
     }
     spin_unlock(&guest_lock);
     return pending;
+}
+
+// True if the only thing keeping the process "pending" is a proxied uname in flight (no blocking RPC on rpc_wq).
+bool mattx_only_uname_inflight(pid_t pid)
+{
+    struct task_struct *t;
+    pid_t tgid = pid;
+    bool only = false;
+
+    rcu_read_lock();
+    t = pid_task(find_vpid(pid), PIDTYPE_PID);
+    if (t) tgid = t->tgid;
+    rcu_read_unlock();
+
+    spin_lock(&guest_lock);
+    for (int i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == tgid) {
+            only = guest_registry[i].rpc_wq == NULL && atomic_read(&guest_registry[i].uname_inflight) > 0;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+    return only;
+}
+
+/*
+ * Wait (bounded) until the process has no RPC in flight. A leaked counter or a stuck worker must not hang a recall for
+ * ever with the Deputy frozen: give up after timeout_ms, say so, and let the caller go on. Returns true if idle.
+ */
+bool mattx_wait_rpc_idle(pid_t pid, unsigned int timeout_ms, const char *where)
+{
+    unsigned int waited = 0;
+
+    while (is_rpc_pending(pid)) {
+        if (waited >= timeout_ms) {
+            printk(KERN_WARNING "MattX:[DRAIN] WARNING: PID %d still has an RPC in flight after %u ms (%s), going on\n",
+                   pid, waited, where);
+            return false;
+        }
+        msleep(10);
+        waited += 10;
+    }
+    return true;
 }
 
 void mattx_guest_init_handlers(void) {

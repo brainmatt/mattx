@@ -613,9 +613,22 @@ static void __mattx_freeze_task(struct task_struct *task, bool gang_member) {
     struct mattx_drain_ctx ctx;
     int ret;
 
-    while (is_rpc_pending(task->pid)) {
-        printk_once(KERN_INFO "MattX:[DRAIN] Waiting for RPC Wormhole to close for PID %d...\n", task->pid);
-        msleep(50);
+    {
+        unsigned int uname_waited = 0;
+
+        while (is_rpc_pending(task->pid)) {
+            printk_once(KERN_INFO "MattX:[DRAIN] Waiting for RPC Wormhole to close for PID %d...\n", task->pid);
+            // A blocking RPC (rpc_wq) may take as long as it takes; a proxied uname must not hold the recall for more than 5 s
+            // (a leaked counter or a stuck worker would otherwise hang it for ever with the Deputy frozen).
+            if (mattx_only_uname_inflight(task->pid)) {
+                if (uname_waited >= 5000) {
+                    printk(KERN_WARNING "MattX:[DRAIN] WARNING: PID %d still has a uname in flight after %u ms, going on\n", task->pid, uname_waited);
+                    break;
+                }
+                uname_waited += 50;
+            }
+            msleep(50);
+        }
     }
 
     // The SIGCONT RICOCHET: the Mother is frozen first and its SIGSTOP stops the WHOLE gang. Waking a thread that is
@@ -642,6 +655,10 @@ static void __mattx_freeze_task(struct task_struct *task, bool gang_member) {
         mattx_dbg("[DRAIN] Injected Task Work into PID %d. Waiting for stable state...\n", task->pid);
         
         if (READ_ONCE(task->__state) & __TASK_STOPPED) {
+            // A task stopped by a proxied uname (SIGSTOP of the return hook) that started AFTER the check at the top still
+            // holds the sabotaged -EFAULT. A SIGCONT now cancels that stop and lets the -EFAULT reach user space (mattx#88).
+            // Wait for the worker (it aborts on is_migrating and rewinds the syscall) before waking the task.
+            mattx_wait_rpc_idle(task->pid, 5000, "before the SIGCONT");
             send_sig(SIGCONT, task, 0);
         }
         
@@ -658,6 +675,11 @@ static void __mattx_freeze_task(struct task_struct *task, bool gang_member) {
             retries--;
         }
         
+        // A proxied uname that the task started after the first check (the restart of an aborted one, for instance) is
+        // still in flight and the task is stopped holding the sabotaged -EFAULT: let its worker patch/rewind the registers
+        // BEFORE they are captured (mattx#88).
+        mattx_wait_rpc_idle(task->pid, 5000, "after the final freeze");
+
         if (retries == 0) {
             printk(KERN_WARNING "MattX:[DRAIN] WARNING: PID %d took too long to freeze!\n", task->pid);
         } else {

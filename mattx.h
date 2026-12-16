@@ -1692,6 +1692,7 @@ static inline void mattx_proxy_allow_positional(struct file *f)
 
 struct mattx_rpc_work {
     struct work_struct work;
+    pid_t uname_tgid;   // the guest entry whose uname_inflight this work holds (is_uname only)
     pid_t local_pid;
     u32 orig_pid;
     int home_node;
@@ -1895,6 +1896,10 @@ struct mattx_guest_info {
     u32 orig_pid;
     int home_node;
     wait_queue_head_t *rpc_wq;
+    // Proxied uname RPCs in flight (SIGSTOP sent by the return hook, worker not finished). They do not use rpc_wq,
+    // so is_rpc_pending() could not see them and a drain/capture woke a task whose syscall result was still the
+    // sabotaged -EFAULT (mattx#88).
+    atomic_t uname_inflight;
     int rpc_remote_fd;
     bool rpc_done;
     void *rpc_read_buf;
@@ -2706,6 +2711,8 @@ int mattx_send_vma_data(void);   // 0057: 0 = done, <0 = aborted (the migration 
 void mattx_freeze_task_safely(struct task_struct *task); // Expose the Freezer!
 
 bool is_guest_process(pid_t pid);
+bool mattx_only_uname_inflight(pid_t pid);
+bool mattx_wait_rpc_idle(pid_t pid, unsigned int timeout_ms, const char *where);
 bool is_rpc_pending(pid_t pid); // Check if a Wormhole is open!
 bool check_rpc_done(pid_t pid);
 
