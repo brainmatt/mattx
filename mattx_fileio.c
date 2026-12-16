@@ -1161,7 +1161,8 @@ static int mattx_fake_getattr(mattx_idmap_t *idmap, const struct path *path, str
     struct file *file = NULL;
     struct mattx_fake_fd_info *fd_info = NULL;
     struct mattx_sys_statx_req req;
-    DECLARE_WAIT_QUEUE_HEAD_ONSTACK(rpc_wq);
+    struct mattx_ticket *t;
+    struct mattx_link *link;
     pid_t my_pid = current->pid;
     int i;
     int ret_error = -EIO;
@@ -1185,76 +1186,73 @@ static int mattx_fake_getattr(mattx_idmap_t *idmap, const struct path *path, str
     }
     rcu_read_unlock();
 
-    if (!fd_info || !cluster_map[fd_info->home_node]) return -EIO;
+    if (!fd_info) return -EIO;
+    link = READ_ONCE(cluster_map[fd_info->home_node]);
+    if (!link) return -EIO;
 
+    // 0063: the thread that asks waits on its own ticket. The old per-guest slot was found by the TGID of the caller,
+    // which a forked child of the Surrogate (its own TGID: bash's pipeline, glibc's fstat() of stdout) never has:
+    // it attached no wait queue, nobody woke it, it slept for ever (issue #87).
+    t = mattx_ticket_add(fd_info->orig_pid, fd_info->home_node, sizeof(struct statx));
+    if (!t) return -ENOMEM;
+
+    memset(&req, 0, sizeof(req));
     req.orig_pid = fd_info->orig_pid;
     req.fd = fd_info->remote_fd;
     req.mask = request_mask;
     req.flags = query_flags;
+    req.req_id = t->req_id;
 
-    // 1. Attach our wait queue to the registry
-    spin_lock(&guest_lock);
-    for (i = 0; i < guest_count; i++) {
-        if (mattx_pid_shares_tgid_with_guest(my_pid, guest_registry[i].local_pid)) {
-            guest_registry[i].rpc_wq = &rpc_wq;
-            guest_registry[i].rpc_done = false;
-            guest_registry[i].rpc_statx_buf = NULL; 
-            break;
+    mattx_dbg("[WORMHOLE] Surrogate %d requesting GETATTR for FD %u (req %u). Sleeping...\n", my_pid, req.fd, req.req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_STATX_REQ, &req, sizeof(req)) < 0) {
+        ret_error = -EIO;
+        goto out;
+    }
+
+    // Sleep until the home node replies; interrupted (signal, freeze of a migration or recall) the wait sends the CANCEL
+    // and still hands back the real result (a stat consumes nothing, so -EINTR is restarted, not shown to the application)
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
+        ret_error = mattx_ticket_errno(-EINTR);
+        goto out;
+    }
+    ret_error = (int)mattx_ticket_errno(t->retval);
+
+    if (ret_error == 0) {
+        const struct statx *s = t->data;
+
+        if (!s || t->data_len < sizeof(*s)) {
+            ret_error = -EBADF;
+        } else {
+            // Manually convert statx back to kstat for the VFS layer
+            stat->result_mask = s->stx_mask;
+            stat->blksize = s->stx_blksize;
+            stat->attributes = s->stx_attributes;
+            stat->nlink = s->stx_nlink;
+            stat->uid = make_kuid(current_user_ns(), s->stx_uid);
+            stat->gid = make_kgid(current_user_ns(), s->stx_gid);
+            stat->mode = s->stx_mode;
+            stat->ino = s->stx_ino;
+            stat->size = s->stx_size;
+            stat->blocks = s->stx_blocks;
+            stat->attributes_mask = s->stx_attributes_mask;
+            stat->atime.tv_sec = s->stx_atime.tv_sec;
+            stat->atime.tv_nsec = s->stx_atime.tv_nsec;
+            stat->btime.tv_sec = s->stx_btime.tv_sec;
+            stat->btime.tv_nsec = s->stx_btime.tv_nsec;
+            stat->ctime.tv_sec = s->stx_ctime.tv_sec;
+            stat->ctime.tv_nsec = s->stx_ctime.tv_nsec;
+            stat->mtime.tv_sec = s->stx_mtime.tv_sec;
+            stat->mtime.tv_nsec = s->stx_mtime.tv_nsec;
+            stat->rdev = MKDEV(s->stx_rdev_major, s->stx_rdev_minor);
+            stat->dev = MKDEV(s->stx_dev_major, s->stx_dev_minor);
         }
     }
-    spin_unlock(&guest_lock);
 
-    mattx_dbg("[WORMHOLE] Surrogate %d requesting GETATTR for FD %u. Sleeping...\n", my_pid, req.fd);
-
-    // 2. Send the request to Node 1
-    mattx_comm_send(cluster_map[fd_info->home_node], MATTX_MSG_SYS_STATX_REQ, &req, sizeof(req));
-
-    // 3. Go to sleep until Node 1 replies!
-    wait_event_interruptible(rpc_wq, check_rpc_done(my_pid));
-
-    // 4. We woke up! Collect the data from the registry
-    spin_lock(&guest_lock);
-    for (i = 0; i < guest_count; i++) {
-        if (mattx_pid_shares_tgid_with_guest(my_pid, guest_registry[i].local_pid)) {
-            if (guest_registry[i].rpc_statx_buf) {
-                struct statx *s = guest_registry[i].rpc_statx_buf;
-                
-                // Manually convert statx back to kstat for the VFS layer
-                stat->result_mask = s->stx_mask;
-                stat->blksize = s->stx_blksize;
-                stat->attributes = s->stx_attributes;
-                stat->nlink = s->stx_nlink;
-                stat->uid = make_kuid(current_user_ns(), s->stx_uid);
-                stat->gid = make_kgid(current_user_ns(), s->stx_gid);
-                stat->mode = s->stx_mode;
-                stat->ino = s->stx_ino;
-                stat->size = s->stx_size;
-                stat->blocks = s->stx_blocks;
-                stat->attributes_mask = s->stx_attributes_mask;
-                stat->atime.tv_sec = s->stx_atime.tv_sec;
-                stat->atime.tv_nsec = s->stx_atime.tv_nsec;
-                stat->btime.tv_sec = s->stx_btime.tv_sec;
-                stat->btime.tv_nsec = s->stx_btime.tv_nsec;
-                stat->ctime.tv_sec = s->stx_ctime.tv_sec;
-                stat->ctime.tv_nsec = s->stx_ctime.tv_nsec;
-                stat->mtime.tv_sec = s->stx_mtime.tv_sec;
-                stat->mtime.tv_nsec = s->stx_mtime.tv_nsec;
-                stat->rdev = MKDEV(s->stx_rdev_major, s->stx_rdev_minor);
-                stat->dev = MKDEV(s->stx_dev_major, s->stx_dev_minor);
-                
-                ret_error = 0;
-                kfree(s);
-            } else {
-                ret_error = -EBADF;
-            }
-            guest_registry[i].rpc_wq = NULL;
-            guest_registry[i].rpc_statx_buf = NULL;
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
-
-    mattx_dbg("[WORMHOLE] Surrogate %d woke up! GETATTR result: %d (Size: %lld).\n", my_pid, ret_error, stat->size);
+out:
+    mattx_dbg("[WORMHOLE] Surrogate %d woke up! GETATTR result: %d (Size: %lld, req %u).\n", my_pid, ret_error,
+              ret_error ? 0LL : (long long)stat->size, req.req_id);
+    mattx_ticket_del(t);
     return ret_error;
 }
 
@@ -1317,55 +1315,48 @@ const struct inode_operations mattx_iops = {
 static loff_t mattx_fake_llseek(struct file *file, loff_t offset, int whence) {
     struct mattx_fake_fd_info *fd_info = file->private_data;
     struct mattx_sys_lseek_req req;
-    DECLARE_WAIT_QUEUE_HEAD_ONSTACK(rpc_wq);
+    struct mattx_ticket *t;
+    struct mattx_link *link;
     pid_t my_pid = current->pid;
-    int i;
-    loff_t ret_offset = -EINVAL;
+    loff_t ret_offset;
 
-    if (!fd_info || !cluster_map[fd_info->home_node]) return -EIO;
+    if (!fd_info) return -EIO;
+    link = READ_ONCE(cluster_map[fd_info->home_node]);
+    if (!link) return -EIO;
 
+    // 0063: own ticket (see mattx_fake_getattr(): a forked child of the Surrogate never found the per-guest slot)
+    t = mattx_ticket_add(fd_info->orig_pid, fd_info->home_node, 0);
+    if (!t) return -ENOMEM;
+
+    memset(&req, 0, sizeof(req));
     req.orig_pid = fd_info->orig_pid;
     req.fd = fd_info->remote_fd;
     req.offset = offset;
     req.whence = whence;
+    req.req_id = t->req_id;
 
-    // 1. Attach our wait queue to the registry
-    spin_lock(&guest_lock);
-    for (i = 0; i < guest_count; i++) {
-        if (mattx_pid_shares_tgid_with_guest(my_pid, guest_registry[i].local_pid)) {
-            guest_registry[i].rpc_wq = &rpc_wq;
-            guest_registry[i].rpc_done = false;
-            guest_registry[i].rpc_lseek_res = -1;
-            break;
-        }
+    mattx_dbg("[WORMHOLE] Surrogate %d seeking FD %u (offset %lld, whence %d, req %u). Sleeping...\n", my_pid, req.fd, offset, whence, req.req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_LSEEK_REQ, &req, sizeof(req)) < 0) {
+        ret_offset = -EIO;
+        goto out;
     }
-    spin_unlock(&guest_lock);
 
-    mattx_dbg("[WORMHOLE] Surrogate %d seeking FD %u (offset %lld, whence %d). Sleeping...\n", my_pid, req.fd, offset, whence);
-
-    // 2. Send the request to Node 1
-    mattx_comm_send(cluster_map[fd_info->home_node], MATTX_MSG_SYS_LSEEK_REQ, &req, sizeof(req));
-
-    // 3. Go to sleep until Node 1 replies!
-    wait_event_interruptible(rpc_wq, check_rpc_done(my_pid));
-
-    // 4. We woke up! Collect the data from the registry
-    spin_lock(&guest_lock);
-    for (i = 0; i < guest_count; i++) {
-        if (mattx_pid_shares_tgid_with_guest(my_pid, guest_registry[i].local_pid)) {
-            ret_offset = guest_registry[i].rpc_lseek_res;
-            guest_registry[i].rpc_wq = NULL;
-            break;
-        }
+    // Sleep until the home node replies (interrupted: CANCEL, and the real result if it was already there)
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT)) {
+        ret_offset = mattx_ticket_errno(-EINTR);
+        goto out;
     }
-    spin_unlock(&guest_lock);
+    ret_offset = mattx_ticket_errno(t->retval);
 
-    // 5. Update local f_pos
+    // Update local f_pos
     if (ret_offset >= 0) {
         file->f_pos = ret_offset;
     }
 
-    mattx_dbg("[WORMHOLE] Surrogate %d woke up! Seek result: %lld.\n", my_pid, ret_offset);
+out:
+    mattx_dbg("[WORMHOLE] Surrogate %d woke up! Seek result: %lld (req %u).\n", my_pid, ret_offset, req.req_id);
+    mattx_ticket_del(t);
     return ret_offset;
 }
 
@@ -3030,34 +3021,73 @@ static ssize_t mattx_send_proxy(int sender, u32 orig_pid, u32 req_id, u32 fd, st
 
 
 // === DATA PLANE: LSEEK ===
+/*
+ * LSEEK_REQ (0063): the thread of the Surrogate that called lseek() waits on its own ticket, the reply echoes the req_id.
+ * It runs in its own kworker (mattx_wait_wq) like FSYNC, so the receiver thread never waits; a CANCEL mark is consumed
+ * after the answer. req_id 0 is the legacy request (kprobe fallback, per-guest slot).
+ */
 struct mattx_lseek_kworker_ctx { struct work_struct work; struct mattx_sys_lseek_req req; int target_node; };
+
+static void mattx_lseek_reply_send(int node, u32 orig_pid, u32 req_id, loff_t ret)
+{
+    struct mattx_sys_lseek_reply reply;
+    struct mattx_link *link = READ_ONCE(cluster_map[node]);
+
+    memset(&reply, 0, sizeof(reply));
+    reply.orig_pid = orig_pid;
+    reply.result_offset = ret;
+    reply.error = (ret < 0) ? ret : 0;
+    reply.req_id = req_id;
+    if (link)
+        mattx_comm_send(link, MATTX_MSG_SYS_LSEEK_REPLY, &reply, sizeof(reply));
+}
 
 static void mattx_lseek_kworker(struct work_struct *work) {
     struct mattx_lseek_kworker_ctx *ctx = container_of(work, struct mattx_lseek_kworker_ctx, work);
-    struct file *file = mattx_get_remote_file(ctx->req.orig_pid, ctx->req.fd);
-    struct mattx_sys_lseek_reply reply;
+    struct mattx_sys_lseek_req *req = &ctx->req;
     loff_t ret = -EBADF;
 
-    if (file) {
-        ret = vfs_llseek(file, ctx->req.offset, ctx->req.whence);
-        fput(file);
+    if (READ_ONCE(mattx_cancellable_stopping) || !READ_ONCE(cluster_map[ctx->target_node])) {
+        mattx_dbg("[WORMHOLE] LSEEK for FD %u (req %u): nobody left to answer, reply dropped\n", req->fd, req->req_id);
+    } else {
+        struct file *file = mattx_get_remote_file(req->orig_pid, req->fd);
+
+        if (file) {
+            ret = vfs_llseek(file, req->offset, req->whence);
+            fput(file);
+        }
+        mattx_dbg("[WORMHOLE] LSEEK for FD %u (req %u, offset %lld, whence %d) from Node %d done: %lld\n",
+                  req->fd, req->req_id, req->offset, req->whence, ctx->target_node, ret);
+        mattx_lseek_reply_send(ctx->target_node, req->orig_pid, req->req_id, ret);
     }
 
-    reply.orig_pid = ctx->req.orig_pid;
-    reply.result_offset = ret;
-    reply.error = (ret < 0) ? ret : 0;
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_LSEEK_REPLY, &reply, sizeof(reply));
+    // A CANCEL that came in meanwhile is of no use any more: the real result was sent
+    if (req->req_id)
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);
+
     kfree(ctx);
+    atomic_dec(&mattx_cancellable_inflight);
 }
 
 static void handle_sys_lseek_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_lseek_req *req = payload;
-    struct mattx_lseek_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) {
-        INIT_WORK(&ctx->work, mattx_lseek_kworker);
-        memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id;
-        schedule_work(&ctx->work);
+    struct mattx_lseek_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
+    if (!ctx) {
+        // Still answer: the Surrogate thread sleeps on this ticket
+        printk(KERN_ERR "MattX:[WORMHOLE] LSEEK_REQ %u of PID %u: out of memory\n", req->req_id, req->orig_pid);
+        mattx_lseek_reply_send(hdr->sender_id, req->orig_pid, req->req_id, -ENOMEM);
+        return;
     }
+    INIT_WORK(&ctx->work, mattx_lseek_kworker);
+    memcpy(&ctx->req, req, sizeof(*req));
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
 }
 
 // === DATA PLANE: FSYNC ===
@@ -3140,48 +3170,100 @@ static void handle_sys_fsync_req(struct mattx_link *link, struct mattx_header *h
 }
 
 // === DATA PLANE: STATX ===
+/*
+ * STATX_REQ (0063): fstat() of a Ghost file. Same skeleton as LSEEK and FSYNC: own kworker, own ticket on the Surrogate,
+ * req_id echoed. req_id 0 is the legacy request (kprobe fallback, per-guest slot).
+ */
 struct mattx_statx_kworker_ctx { struct work_struct work; struct mattx_sys_statx_req req; int target_node; };
+
+static void mattx_statx_reply_send(int node, struct mattx_sys_statx_reply *reply)
+{
+    struct mattx_link *link = READ_ONCE(cluster_map[node]);
+
+    if (link)
+        mattx_comm_send(link, MATTX_MSG_SYS_STATX_REPLY, reply, sizeof(*reply));
+}
 
 static void mattx_statx_kworker(struct work_struct *work) {
     struct mattx_statx_kworker_ctx *ctx = container_of(work, struct mattx_statx_kworker_ctx, work);
-    struct file *file = mattx_get_remote_file(ctx->req.orig_pid, ctx->req.fd);
-    struct mattx_sys_statx_reply reply;
-    int ret = -EBADF;
+    struct mattx_sys_statx_req *req = &ctx->req;
+    struct mattx_sys_statx_reply *reply;
 
-    memset(&reply, 0, sizeof(reply));
-    reply.orig_pid = ctx->req.orig_pid;
+    reply = kzalloc(sizeof(*reply), GFP_KERNEL);        // struct statx is too big for a comfortable kworker stack
+    if (!reply) {
+        struct mattx_sys_statx_reply oom;
 
-    if (file) {
-        struct kstat stat;
-        ret = vfs_getattr(&file->f_path, &stat, ctx->req.mask, ctx->req.flags & AT_STATX_SYNC_TYPE);
-        if (ret == 0) {
-            reply.statx_buf.stx_mask = stat.result_mask;
-            reply.statx_buf.stx_blksize = stat.blksize;
-            reply.statx_buf.stx_attributes = stat.attributes;
-            reply.statx_buf.stx_nlink = stat.nlink;
-            reply.statx_buf.stx_uid = from_kuid_munged(&init_user_ns, stat.uid);
-            reply.statx_buf.stx_gid = from_kgid_munged(&init_user_ns, stat.gid);
-            reply.statx_buf.stx_mode = stat.mode;
-            reply.statx_buf.stx_ino = stat.ino;
-            reply.statx_buf.stx_size = stat.size;
-            reply.statx_buf.stx_blocks = stat.blocks;
+        memset(&oom, 0, sizeof(oom));
+        oom.orig_pid = req->orig_pid;
+        oom.req_id = req->req_id;
+        oom.error = -ENOMEM;
+        mattx_statx_reply_send(ctx->target_node, &oom);
+    } else if (READ_ONCE(mattx_cancellable_stopping) || !READ_ONCE(cluster_map[ctx->target_node])) {
+        mattx_dbg("[WORMHOLE] STATX for FD %u (req %u): nobody left to answer, reply dropped\n", req->fd, req->req_id);
+    } else {
+        struct file *file = mattx_get_remote_file(req->orig_pid, req->fd);
+        int ret = -EBADF;
+
+        reply->orig_pid = req->orig_pid;
+        reply->req_id = req->req_id;
+
+        if (file) {
+            struct kstat stat;
+            ret = vfs_getattr(&file->f_path, &stat, req->mask, req->flags & AT_STATX_SYNC_TYPE);
+            if (ret == 0) {
+                reply->statx_buf.stx_mask = stat.result_mask;
+                reply->statx_buf.stx_blksize = stat.blksize;
+                reply->statx_buf.stx_attributes = stat.attributes;
+                reply->statx_buf.stx_nlink = stat.nlink;
+                reply->statx_buf.stx_uid = from_kuid_munged(&init_user_ns, stat.uid);
+                reply->statx_buf.stx_gid = from_kgid_munged(&init_user_ns, stat.gid);
+                reply->statx_buf.stx_mode = stat.mode;
+                reply->statx_buf.stx_ino = stat.ino;
+                reply->statx_buf.stx_size = stat.size;
+                reply->statx_buf.stx_blocks = stat.blocks;
+            }
+            fput(file);
         }
-        fput(file);
-    }
 
-    reply.error = ret;
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_STATX_REPLY, &reply, sizeof(reply));
+        reply->error = ret;
+        mattx_dbg("[WORMHOLE] STATX for FD %u (req %u) from Node %d done: %d\n", req->fd, req->req_id, ctx->target_node, ret);
+        mattx_statx_reply_send(ctx->target_node, reply);
+    }
+    kfree(reply);
+
+    // A CANCEL that came in meanwhile is of no use any more: the real result was sent
+    if (req->req_id)
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);
+
     kfree(ctx);
+    atomic_dec(&mattx_cancellable_inflight);
 }
 
 static void handle_sys_statx_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_statx_req *req = payload;
-    struct mattx_statx_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) {
-        INIT_WORK(&ctx->work, mattx_statx_kworker);
-        memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id;
-        schedule_work(&ctx->work);
+    struct mattx_statx_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
+    if (!ctx) {
+        struct mattx_sys_statx_reply oom;
+
+        // Still answer: the Surrogate thread sleeps on this ticket
+        printk(KERN_ERR "MattX:[WORMHOLE] STATX_REQ %u of PID %u: out of memory\n", req->req_id, req->orig_pid);
+        memset(&oom, 0, sizeof(oom));
+        oom.orig_pid = req->orig_pid;
+        oom.req_id = req->req_id;
+        oom.error = -ENOMEM;
+        mattx_statx_reply_send(hdr->sender_id, &oom);
+        return;
     }
+    INIT_WORK(&ctx->work, mattx_statx_kworker);
+    memcpy(&ctx->req, req, sizeof(*req));
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
 }
 
 // === CONTROL PLANE: DUP (Kworker Native Injector) ===
@@ -3608,7 +3690,14 @@ static void handle_sys_lseek_reply(struct mattx_link *link, struct mattx_header 
         struct mattx_sys_lseek_reply *reply = (struct mattx_sys_lseek_reply *)payload;
         int i;
 
-        mattx_dbg("[RPC] Received LSEEK_REPLY for Orig PID %u. Result: %lld\n", reply->orig_pid, reply->result_offset);
+        mattx_dbg("[RPC] Received LSEEK_REPLY for Orig PID %u req %u. Result: %lld\n", reply->orig_pid, reply->req_id, reply->result_offset);
+
+        // 0063: a ticket request: only the thread that asked is woken
+        if (reply->req_id) {
+            if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->result_offset, NULL, 0))
+                mattx_dbg("[RPC] LSEEK_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
+            return;
+        }
 
         spin_lock(&guest_lock);
         for (i = 0; i < guest_count; i++) {
@@ -3632,7 +3721,24 @@ static void handle_sys_statx_reply(struct mattx_link *link, struct mattx_header 
         struct mattx_sys_statx_reply *reply = (struct mattx_sys_statx_reply *)payload;
         int i;
 
-        mattx_dbg("[RPC] Received STATX_REPLY for Orig PID %u. Error: %d\n", reply->orig_pid, reply->error);
+        mattx_dbg("[RPC] Received STATX_REPLY for Orig PID %u req %u. Error: %d\n", reply->orig_pid, reply->req_id, reply->error);
+
+        // 0063: a ticket request: only the thread that asked is woken; the statx buffer travels in the ticket
+        if (reply->req_id) {
+            bool ok;
+
+            if (reply->error == 0 && hdr->length < sizeof(*reply)) {
+                mattx_dbg("[RPC] STATX_REPLY req %u: message too short (%u of %zu bytes), dropped\n", reply->req_id, hdr->length, sizeof(*reply));
+                return;
+            }
+            ok = (reply->error == 0) ?
+                mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, 0, &reply->statx_buf, sizeof(reply->statx_buf)) :
+                mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0);
+
+            if (!ok)
+                mattx_dbg("[RPC] STATX_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
+            return;
+        }
 
         spin_lock(&guest_lock);
         for (i = 0; i < guest_count; i++) {

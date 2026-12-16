@@ -115,12 +115,22 @@ static int mattxfs_remote_file_open(struct inode *inode, struct file *file) {
     return err;
 }
 
-static ssize_t mattxfs_remote_file_read(struct file *file, char __user *buf, size_t count, loff_t *pos) {
+/*
+ * read() of a remote file, as ->read_iter (0064). It was a plain ->read: read(2) worked, but the kernel's own readers
+ * (kernel_read(): the ELF loader reading the header of a binary that only the home node has, e.g. /usr/bin/gawk opened as
+ * 945/usr/bin/gawk) refuse a file that has ->read or no ->read_iter ("kernel read not supported for file ...", -EINVAL,
+ * __kernel_read() -> warn_unsupported()), and the exec of the program failed. read(2) goes through the iterator, too
+ * (new_sync_read(): kiocb.ki_pos in, the advanced ki_pos out), so there is only one read operation and no ->read.
+ */
+static ssize_t mattxfs_remote_file_read_iter(struct kiocb *iocb, struct iov_iter *to) {
+    struct file *file = iocb->ki_filp;
     struct mattxfs_file_info *fi = file->private_data;
+    size_t count = iov_iter_count(to);
     void *kbuf;
     ssize_t bytes_read;
 
     if (!fi) return -EIO;
+    if (!count) return 0;
 
     if (count > MATTX_VFS_READ_MAX)     // one request carries at most that: a short read is fine
         count = MATTX_VFS_READ_MAX;
@@ -128,17 +138,17 @@ static ssize_t mattxfs_remote_file_read(struct file *file, char __user *buf, siz
     kbuf = kvmalloc(count, GFP_KERNEL);
     if (!kbuf) return -ENOMEM;
 
-    bytes_read = mattx_rpc_vfs_read(fi->node_id, fi->remote_fd, kbuf, count, pos);
-    
+    bytes_read = mattx_rpc_vfs_read(fi->node_id, fi->remote_fd, kbuf, count, &iocb->ki_pos);
+
     if (bytes_read > (ssize_t)count)    // never copy more than was asked for (and allocated)
         bytes_read = -EIO;
 
     if (bytes_read > 0) {
-        if (copy_to_user(buf, kbuf, bytes_read)) {
+        if (copy_to_iter(kbuf, bytes_read, to) != (size_t)bytes_read) {
             bytes_read = -EFAULT;
         }
     }
-    
+
     kvfree(kbuf);
     return bytes_read;
 }
@@ -418,7 +428,7 @@ static int mattxfs_remote_file_mmap(struct file *file, struct vm_area_struct *vm
 
 static const struct file_operations mattxfs_remote_file_fops = {
     .open    = mattxfs_remote_file_open,
-    .read    = mattxfs_remote_file_read,
+    .read_iter = mattxfs_remote_file_read_iter,   // 0064: ->read_iter only, kernel_read() (exec) needs it
     .write   = mattxfs_remote_file_write,
     .release = mattxfs_remote_file_release,
     .llseek  = mattxfs_remote_file_llseek,

@@ -650,12 +650,14 @@ struct mattx_sys_lseek_req {
     u32 fd;
     loff_t offset;
     int whence;
+    u32 req_id;                 // 0063: ticket id (the thread that asked waits on its own ticket); 0: legacy request, answered through the per-guest slot
 };
 
 struct mattx_sys_lseek_reply {
     u32 orig_pid;
     loff_t result_offset;
     int error;
+    u32 req_id;                 // 0063: echo of the request's ticket id (0: legacy)
 };
 
 struct mattx_sys_statx_req {
@@ -663,11 +665,13 @@ struct mattx_sys_statx_req {
     u32 fd;
     u32 mask;
     u32 flags;
+    u32 req_id;                 // 0063: ticket id (the thread that asked waits on its own ticket); 0: legacy request, answered through the per-guest slot
 };
 
 struct mattx_sys_statx_reply {
     u32 orig_pid;
     int error;
+    u32 req_id;                 // 0063: echo of the request's ticket id (0: legacy)
     struct statx statx_buf;
 };
 

@@ -60,6 +60,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
     
     // LSEEK WORKER ---
     if (rpc->is_lseek) {
+        // req_id 0 (0063): legacy request, answered through the per-guest slot
         struct mattx_sys_lseek_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->remote_fd, .offset = rpc->offset, .whence = rpc->whence };
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_LSEEK_REQ, &req, sizeof(req));
 
@@ -71,6 +72,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
 
     // STATX WORKER ---
     } else if (rpc->is_statx) {
+        // req_id 0 (0063): legacy request, answered through the per-guest slot
         struct mattx_sys_statx_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->remote_fd, .mask = rpc->mask, .flags = rpc->flags };
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_STATX_REQ, &req, sizeof(req));
         
