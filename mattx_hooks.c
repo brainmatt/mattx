@@ -508,7 +508,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
         }
 
     } else if (rpc->is_uname) {
-        struct mattx_sys_uname_req req = { .orig_pid = rpc->orig_pid };
+        struct mattx_sys_uname_req req = { .orig_pid = rpc->orig_pid, .req_id = 0 };   // req_id 0 = legacy
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_UNAME_REQ, &req, sizeof(req));
 
     } else if (rpc->is_prlimit64) {
@@ -9023,13 +9023,90 @@ static int entry_handler_uname(struct kretprobe_instance *ri, struct pt_regs *re
     return 0;
 }
 
+/*
+ * uname() on the ticket + task_work pattern (as pipe2 in 0066, inotify_init, open, accept). The sabotaged native call
+ * returns -EFAULT (the buffer pointer was replaced by NULL); the task_work of the CALLING thread asks the home node for
+ * its struct new_utsname, waits on its own ticket and writes the result into the thread's registers. Before, the legacy
+ * path (SIGSTOP + a worker that polls every 100 ms) left the raw -EFAULT in the registers when a recall caught the call
+ * in flight: the recalled process got "OSError: [Errno 14] Bad address" from os.uname() (brainmatt/mattx#88). Now an
+ * interrupted call answers -ERESTARTSYS (restarted by the kernel with the arguments put back), no SIGSTOP, no worker,
+ * nothing for the recall drain to wait for. The legacy path stays for real_task_work_add == NULL.
+ */
+struct mattx_uname_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    void __user *buf;           // the application's struct new_utsname: written by the task_work (the thread's own context)
+};
+
+static void mattx_uname_tw_fn(struct callback_head *cb) {
+    struct mattx_uname_tw *tw = container_of(cb, struct mattx_uname_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_uname_req req;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, sizeof(struct new_utsname));
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.orig_pid = tw->orig_pid;
+    req.req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: uname() as req %u, sleeping on its own ticket...\n", current->pid, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_UNAME_REQ, &req, sizeof(req)) < 0) {
+        // Never sleep for a reply to a request that was never sent
+        mattx_dbg("[RPC] Thread %d: UNAME_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) != 0) {
+        mattx_dbg("[RPC] Thread %d: uname req %u got no answer\n", current->pid, t->req_id);
+        ret = -EINTR;
+        goto done;
+    }
+
+    ret = t->retval;
+    if (ret == 0) {
+        if (!t->data || t->data_len != sizeof(struct new_utsname))
+            ret = -EIO;
+        else if (copy_to_user(tw->buf, t->data, sizeof(struct new_utsname)))
+            ret = -EFAULT;      // the application's own bad pointer
+    }
+
+    mattx_dbg("[RPC] Illusion Complete! uname() returned %ld (thread %d)\n", ret, current->pid);
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);       // a uname interrupted by the recall is restarted, not shown to the application
+    kfree(tw);
+}
+
 // --- UNAME RET HANDLER ---
 static int ret_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs) {
     pid_t my_pid = current->pid;
     struct uname_kretprobe_data *data = (struct uname_kretprobe_data *)ri->data;
     int home_node = -1; u32 orig_pid = 0; int i;
 
-    if (!is_guest_process(my_pid)) return 0;
+    // By TGID, like the entry hook and the registry: a uname() from a non-leader thread of the Surrogate is sabotaged too,
+    // and with a TID lookup it was never proxied (the application got -EFAULT for ever).
+    if (!is_guest_process(current->tgid)) return 0;
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
 
     spin_lock(&guest_lock);
@@ -9040,6 +9117,34 @@ static int ret_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs
         }
     }
     spin_unlock(&guest_lock);
+
+    if (home_node != -1 && real_task_work_add) {
+        struct mattx_uname_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+
+        // The entry handler zeroed the buffer pointer in the user registers (the sabotage). A restart of the call
+        // (-ERESTARTSYS after a recall) runs the syscall instruction again with the registers as they are now:
+        // put the application's argument back.
+        task_pt_regs(current)->di = (unsigned long)data->buf;
+
+        if (!tw) {
+            regs->ax = -ENOMEM;
+            return 0;
+        }
+        init_task_work(&tw->cb, mattx_uname_tw_fn);
+        tw->orig_pid = orig_pid;
+        tw->home_node = home_node;
+        tw->buf = data->buf;
+
+        mattx_dbg("[HOOK] Intercepted uname() for %s. Thread %d waits on its own ticket...\n", current->comm, current->pid);
+        // The sabotaged call returned -EFAULT; the task_work overwrites it with the real result.
+        regs->ax = -EINTR;
+
+        if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+            kfree(tw);
+            regs->ax = -EAGAIN;
+        }
+        return 0;
+    }
 
     if (home_node != -1) {
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 

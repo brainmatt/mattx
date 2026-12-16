@@ -1516,11 +1516,13 @@ struct mattx_sys_recvmsg_reply {
 
 struct mattx_sys_uname_req { 
     u32 orig_pid; 
+    u32 req_id;                 // ticket id, 0 = legacy request of the SIGSTOP fallback (per-guest slot)
 };
 struct mattx_sys_uname_reply { 
     u32 orig_pid; 
     int error; 
     struct new_utsname uts; 
+    u32 req_id;                 // echo of the request's ticket id (0: legacy slot reply)
 };
 
 struct mattx_sys_prlimit64_req { 

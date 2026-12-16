@@ -7204,7 +7204,11 @@ static void handle_sys_recvmsg_reply(struct mattx_link *link, struct mattx_heade
 static void handle_sys_uname_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_uname_req *req = payload;
     struct mattx_sys_uname_reply reply;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    memset(&reply, 0, sizeof(reply));
     reply.orig_pid = req->orig_pid;
+    reply.req_id = req->req_id;
     reply.error = 0;
     
     memcpy(&reply.uts, utsname(), sizeof(struct new_utsname));
@@ -7214,6 +7218,17 @@ static void handle_sys_uname_req(struct mattx_link *link, struct mattx_header *h
 
 static void handle_sys_uname_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_uname_reply *reply = payload;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+
+    // A request with a ticket id: only its own thread is woken (the data are the struct new_utsname of the home node)
+    if (reply->req_id) {
+        if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error,
+                                   reply->error ? NULL : &reply->uts, reply->error ? 0 : sizeof(reply->uts)))
+            mattx_dbg("[RPC] UNAME_REPLY req %u: nobody waits for it any more\n", reply->req_id);
+        return;
+    }
+
     spin_lock(&guest_lock);
     for (int i = 0; i < guest_count; i++) {
         if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
