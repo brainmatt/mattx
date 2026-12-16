@@ -571,7 +571,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
         struct mattx_sys_getdents64_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->getdents64_fd, .count = min_t(u32, rpc->getdents64_count, 32768) };
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_GETDENTS64_REQ, &req, sizeof(req));
     } else if (rpc->is_pipe2) {
-        struct mattx_sys_pipe2_req req = { .orig_pid = rpc->orig_pid, .flags = rpc->pipe2_flags };
+        struct mattx_sys_pipe2_req req = { .orig_pid = rpc->orig_pid, .flags = rpc->pipe2_flags, .req_id = 0 };   // 0066: req_id 0 = legacy
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_PIPE2_REQ, &req, sizeof(req));
 
     // --- DSM WORKERS ---
@@ -9766,6 +9766,143 @@ static int ret_handler_getdents64(struct kretprobe_instance *ri, struct pt_regs 
 }
 
 // --- BATCH 2.3: PIPE2 ---
+/*
+ * 0066: pipe2() on the ticket + task_work pattern (as inotify_init, open, accept). The sabotaged native call returns -EFAULT
+ * (pipefd was replaced by NULL); the task_work of the CALLING thread asks the home node for a pipe in the Deputy's table,
+ * waits on its own ticket and writes the result into the thread's registers. Before, the legacy path (SIGSTOP + a worker that
+ * polls every 100 ms) left the raw -EFAULT / a hard -EINTR in the registers when a recall caught the call in flight, and the
+ * home node kept two orphaned pipe FDs. Now an interrupted call answers -ERESTARTSYS (restarted by the kernel) and a reply
+ * nobody waits for closes both ends at the home node. The legacy path stays for real_task_work_add == NULL.
+ */
+struct mattx_pipe2_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int flags;
+    int __user *pipefd;         // the application's int[2]: written by the task_work (the thread's own process context)
+};
+
+static void mattx_pipe2_tw_close_remote(struct mattx_pipe2_tw *tw, int remote_fd)
+{
+    struct mattx_link *link = READ_ONCE(cluster_map[tw->home_node]);
+
+    if (link) {
+        struct mattx_sys_close_req close_req = { .orig_pid = tw->orig_pid, .remote_fd = remote_fd };
+        mattx_comm_send(link, MATTX_MSG_SYS_CLOSE_REQ, &close_req, sizeof(close_req));
+    }
+}
+
+static void mattx_pipe2_tw_fn(struct callback_head *cb) {
+    struct mattx_pipe2_tw *tw = container_of(cb, struct mattx_pipe2_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_pipe2_req req;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 2 * sizeof(int));
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.orig_pid = tw->orig_pid;
+    req.flags = tw->flags;
+    req.req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: pipe2(flags 0x%x) as req %u, sleeping on its own ticket...\n", current->pid, tw->flags, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_PIPE2_REQ, &req, sizeof(req)) < 0) {
+        // Never sleep for a reply to a request that was never sent
+        mattx_dbg("[RPC] Thread %d: PIPE2_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) != 0) {
+        mattx_dbg("[RPC] Thread %d: pipe2 req %u got no answer (the reply, if it still comes, closes the pipe at home)\n", current->pid, t->req_id);
+        ret = -EINTR;
+        goto done;
+    }
+
+    ret = t->retval;
+    if (ret == 0) {
+        int *remote_fds = (int *)t->data;
+
+        if (!remote_fds || t->data_len != 2 * sizeof(int)) {
+            ret = -EIO;
+        } else {
+            struct mattx_fake_fd_info *fd_info[2] = { NULL, NULL };
+            struct file *fake_file[2] = { NULL, NULL };
+            int local_fd[2] = { -1, -1 };
+            int fdflags = (tw->flags & O_CLOEXEC) ? O_CLOEXEC : 0;
+            int k;
+
+            // Two proxy files, one per end (same file ops and flags as the legacy twin injector)
+            for (k = 0; k < 2 && ret == 0; k++) {
+                fd_info[k] = kmalloc(sizeof(*fd_info[k]), GFP_KERNEL);
+                if (!fd_info[k]) { ret = -ENOMEM; break; }
+                fd_info[k]->home_node = tw->home_node;
+                fd_info[k]->orig_pid = tw->orig_pid;
+                fd_info[k]->remote_fd = remote_fds[k];
+                fake_file[k] = anon_inode_getfile("mattx_pipe_proxy", &mattx_fops, fd_info[k], O_RDWR);
+                if (IS_ERR(fake_file[k])) {
+                    ret = PTR_ERR(fake_file[k]);
+                    fake_file[k] = NULL;
+                    kfree(fd_info[k]);
+                    fd_info[k] = NULL;
+                    break;
+                }
+            }
+            for (k = 0; k < 2 && ret == 0; k++) {
+                local_fd[k] = get_unused_fd_flags(fdflags);       // native allocation: table growth, RLIMIT_NOFILE, O_CLOEXEC
+                if (local_fd[k] < 0) { ret = local_fd[k]; local_fd[k] = -1; }
+            }
+            if (ret == 0) {
+                int out_fds[2] = { local_fd[0], local_fd[1] };
+
+                if (copy_to_user(tw->pipefd, out_fds, sizeof(out_fds)))
+                    ret = -EFAULT;
+            }
+
+            if (ret == 0) {
+                fd_install(local_fd[0], fake_file[0]);
+                fd_install(local_fd[1], fake_file[1]);
+                mattx_dbg("[RPC] Twin Injector Complete! Mapped Remote FDs [%d, %d] to Local FDs [%d, %d] (thread %d, req %u)\n",
+                          remote_fds[0], remote_fds[1], local_fd[0], local_fd[1], current->pid, t->req_id);
+            } else {
+                // Undo: a proxy that exists closes its remote end in release(), the others are closed here
+                for (k = 0; k < 2; k++) {
+                    if (local_fd[k] >= 0) put_unused_fd(local_fd[k]);
+                    if (fake_file[k])
+                        fput(fake_file[k]);
+                    else
+                        mattx_pipe2_tw_close_remote(tw, remote_fds[k]);
+                }
+                mattx_dbg("[RPC] pipe2: could not build the local FDs (%ld), pipe at home closed again\n", ret);
+            }
+        }
+    }
+
+    mattx_dbg("[RPC] Illusion Complete! pipe2() returned %ld (thread %d)\n", ret, current->pid);
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);       // a pipe2 interrupted by the recall is restarted, not shown to the application
+    kfree(tw);
+}
+
 struct pipe2_kretprobe_data { void __user *pipefd; int flags; };
 static struct kretprobe pipe2_kprobe;
 
@@ -9790,6 +9927,35 @@ static int ret_handler_pipe2(struct kretprobe_instance *ri, struct pt_regs *regs
         if (guest_registry[i].local_pid == current->tgid) { home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid; guest_registry[i].rpc_done = false; break; }
     }
     spin_unlock(&guest_lock);
+
+    if (home_node != -1 && real_task_work_add) {
+        struct mattx_pipe2_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+
+        // The entry handler zeroed pipefd in the user registers (the sabotage). A restart of the call (-ERESTARTSYS after a
+        // recall) runs the syscall instruction again with the registers as they are now: put the application's arguments back.
+        task_pt_regs(current)->di = (unsigned long)data->pipefd;
+        task_pt_regs(current)->si = (unsigned long)(unsigned int)data->flags;
+
+        if (!tw) {
+            regs->ax = -ENOMEM;
+            return 0;
+        }
+        init_task_work(&tw->cb, mattx_pipe2_tw_fn);
+        tw->orig_pid = orig_pid;
+        tw->home_node = home_node;
+        tw->flags = data->flags;
+        tw->pipefd = (int __user *)data->pipefd;
+
+        mattx_dbg("[HOOK] Intercepted pipe2(flags 0x%x) for %s. Thread %d waits on its own ticket...\n", data->flags, current->comm, current->pid);
+        // The sabotaged call returned -EFAULT; the task_work overwrites it with the real result.
+        regs->ax = -EINTR;
+
+        if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+            kfree(tw);
+            regs->ax = -EAGAIN;
+        }
+        return 0;
+    }
 
     if (home_node != -1) {
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 

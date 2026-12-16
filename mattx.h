@@ -1656,6 +1656,7 @@ struct mattx_sys_getdents64_reply {
 struct mattx_sys_pipe2_req { 
     u32 orig_pid; 
     int flags; 
+    u32 req_id;                 // 0066: ticket id, 0 = legacy request of the SIGSTOP fallback (per-guest slot)
 };
 
 struct mattx_sys_pipe2_reply { 
@@ -1663,6 +1664,7 @@ struct mattx_sys_pipe2_reply {
     int error; 
     int fd0; 
     int fd1; 
+    u32 req_id;                 // 0066: echo of the request's ticket id (0: legacy slot reply)
 };
 
 

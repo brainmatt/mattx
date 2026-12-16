@@ -7964,18 +7964,30 @@ static void mattx_pipe2_kworker(struct work_struct *work) {
     struct pt_regs regs; memset(&regs, 0, sizeof(regs));
     int ret = -ENOSYS; void *out_buf = kmalloc(8, GFP_KERNEL); // 2 integers = 8 bytes
     struct task_struct *deputy = NULL;
+    struct mattx_link *link;
 
     regs.si = ctx->req.flags;
     rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (real_sys_pipe2) ret = mattx_execute_as_deputy(deputy, real_sys_pipe2, &regs, NULL, 0, out_buf, 8, 1, -1, 0);
+
+    mattx_dbg("[KWORKER] pipe2(flags 0x%x) as Deputy %u (req %u)...\n", ctx->req.flags, ctx->req.orig_pid, ctx->req.req_id);
+    if (!out_buf)
+        ret = -ENOMEM;
+    else if (real_sys_pipe2) ret = mattx_execute_as_deputy(deputy, real_sys_pipe2, &regs, NULL, 0, out_buf, 8, 1, -1, 0);
     if (deputy) put_task_struct(deputy);
 
-    struct mattx_sys_pipe2_reply reply = { .orig_pid = ctx->req.orig_pid, .error = ret, .fd0 = -1, .fd1 = -1 };
+    struct mattx_sys_pipe2_reply reply = { .orig_pid = ctx->req.orig_pid, .error = ret, .fd0 = -1, .fd1 = -1, .req_id = ctx->req.req_id };
     if (ret == 0 && out_buf) {
         int *fds = (int *)out_buf;
         reply.fd0 = fds[0]; reply.fd1 = fds[1];
     }
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_PIPE2_REPLY, &reply, sizeof(reply));
+    mattx_dbg("[KWORKER] pipe2 (req %u) done: error %d, Deputy FDs %d / %d\n", reply.req_id, reply.error, reply.fd0, reply.fd1);
+    link = READ_ONCE(cluster_map[ctx->target_node]);
+    if (link) {
+        mattx_comm_send(link, MATTX_MSG_SYS_PIPE2_REPLY, &reply, sizeof(reply));
+    } else if (ret == 0) {
+        // Nobody can ever claim the pipe (dead link): it dies with the Deputy
+        mattx_dbg("[KWORKER] pipe2: link to Node %d is gone, the new FDs %d / %d are orphaned\n", ctx->target_node, reply.fd0, reply.fd1);
+    }
     if (out_buf) kfree(out_buf); 
     kfree(ctx);
 }
@@ -7987,6 +7999,31 @@ static void handle_sys_pipe2_req(struct mattx_link *link, struct mattx_header *h
 
 static void handle_sys_pipe2_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_pipe2_reply *reply = payload;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+
+    // 0066: a request with a ticket id: only its own thread is woken. Result: 0 or -errno, the data are the two Deputy FDs.
+    if (reply->req_id) {
+        int fds[2] = { reply->fd0, reply->fd1 };
+
+        mattx_dbg("[RPC] Received PIPE2_REPLY for Orig PID %u req %u. error %d, Remote FDs %d / %d\n", reply->orig_pid, reply->req_id, reply->error, reply->fd0, reply->fd1);
+        if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, reply->error ? NULL : fds, reply->error ? 0 : sizeof(fds))) {
+            mattx_dbg("[RPC] PIPE2_REPLY req %u: nobody waits for it any more\n", reply->req_id);
+            // The thread gave up for good and nobody will ever claim the pipe the home node created for it:
+            // close both ends there instead of leaking them in the Deputy's table.
+            if (reply->error == 0) {
+                struct mattx_sys_close_req close_req;
+
+                close_req.orig_pid = reply->orig_pid;
+                close_req.remote_fd = reply->fd0;
+                mattx_comm_send(link, MATTX_MSG_SYS_CLOSE_REQ, &close_req, sizeof(close_req));
+                close_req.remote_fd = reply->fd1;
+                mattx_comm_send(link, MATTX_MSG_SYS_CLOSE_REQ, &close_req, sizeof(close_req));
+            }
+        }
+        return;
+    }
+
     spin_lock(&guest_lock);
     for (int i = 0; i < guest_count; i++) {
         if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
