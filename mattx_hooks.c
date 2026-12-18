@@ -9180,7 +9180,9 @@ static int ret_handler_prlimit64(struct kretprobe_instance *ri, struct pt_regs *
     struct prlimit_kretprobe_data *data = (struct prlimit_kretprobe_data *)ri->data;
     int home_node = -1; u32 orig_pid = 0; int i;
 
-    if (!is_guest_process(my_pid)) return 0;
+    // By TGID, like the entry hook and the registry lookup below: a call from a non-leader thread of the Surrogate is sabotaged
+    // on entry, and with a TID gate here it was never proxied (the application kept the sabotaged error for ever).
+    if (!is_guest_process(current->tgid)) return 0;
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
 
     spin_lock(&guest_lock);
@@ -9227,7 +9229,9 @@ static int ret_handler_prctl(struct kretprobe_instance *ri, struct pt_regs *regs
     struct prctl_kretprobe_data *data = (struct prctl_kretprobe_data *)ri->data;
     int home_node = -1; u32 orig_pid = 0; int i;
 
-    if (!is_guest_process(my_pid)) return 0;
+    // By TGID, like the entry hook and the registry lookup below: a call from a non-leader thread of the Surrogate is sabotaged
+    // on entry, and with a TID gate here it was never proxied (the application kept the sabotaged error for ever).
+    if (!is_guest_process(current->tgid)) return 0;
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
 
     spin_lock(&guest_lock);
@@ -10197,7 +10201,9 @@ static int ret_handler_inotify_rm_watch(struct kretprobe_instance *ri, struct pt
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(current->pid) || !data->is_ghost) return 0;
+    // By TGID, like the entry hook and the registry lookup below: a call from a non-leader thread of the Surrogate is sabotaged
+    // on entry, and with a TID gate here it was never proxied (the application kept the sabotaged error for ever).
+    if (!is_guest_process(current->tgid) || !data->is_ghost) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -10342,7 +10348,9 @@ static int ret_handler_inotify_add_watch(struct kretprobe_instance *ri, struct p
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(current->pid) || !data->is_ghost) return 0;
+    // By TGID, like the entry hook and the registry lookup below: a call from a non-leader thread of the Surrogate is sabotaged
+    // on entry, and with a TID gate here it was never proxied (the application kept the sabotaged error for ever).
+    if (!is_guest_process(current->tgid) || !data->is_ghost) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
