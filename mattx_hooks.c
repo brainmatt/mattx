@@ -8229,6 +8229,13 @@ struct mattx_uname_tw {
     void __user *buf;           // the application's struct new_utsname: written by the task_work (the thread's own context)
 };
 
+/* Coverage counters of the proxied uname(), read from /sys/module/mattx/parameters/uname_*: calls proxied, calls
+ * turned into -ERESTARTSYS (interrupted by a freeze/recall and restarted by the kernel), interrupted but left -EINTR. */
+static unsigned long mattx_uname_proxied, mattx_uname_restarted, mattx_uname_eintr;
+module_param_named(uname_proxied, mattx_uname_proxied, ulong, 0444);
+module_param_named(uname_restarted, mattx_uname_restarted, ulong, 0444);
+module_param_named(uname_eintr, mattx_uname_eintr, ulong, 0444);
+
 static void mattx_uname_tw_fn(struct callback_head *cb) {
     struct mattx_uname_tw *tw = container_of(cb, struct mattx_uname_tw, cb);
     struct pt_regs *regs = task_pt_regs(current);
@@ -8285,6 +8292,11 @@ done:
     mattx_ticket_del(t);
 out:
     regs->ax = mattx_ticket_errno(ret);       // a uname interrupted by the recall is restarted, not shown to the application
+    __sync_fetch_and_add(&mattx_uname_proxied, 1);
+    if (regs->ax == -ERESTARTSYS)
+        __sync_fetch_and_add(&mattx_uname_restarted, 1);
+    else if (ret == -EINTR)
+        __sync_fetch_and_add(&mattx_uname_eintr, 1);
     kfree(tw);
 }
 
