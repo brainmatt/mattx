@@ -2081,6 +2081,190 @@ static int ret_handler_openat(struct kretprobe_instance *ri, struct pt_regs *reg
 // Removed statx hooks
 
 // --- DUP HOOK ---
+/*
+ * dup() of a Ghost FD (dup, dup2, fcntl F_DUPFD / F_DUPFD_CLOEXEC): the Deputy needs a second slot for the same
+ * file and the Surrogate a second proxy. The calling thread waits for the home node on a ticket of its own, in a
+ * task_work that runs when the (sabotaged) syscall returns to user mode, and then allocates the local FD in its own
+ * table. Same pattern as socket(); the old path froze the whole process and answered through ONE slot per process.
+ */
+struct mattx_dup_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;      // the home node's FD behind the source proxy
+    int newfd;          // dup2: the FD the application wants, -1 otherwise
+    unsigned int minfd; // F_DUPFD: lowest FD the application accepts, 0 otherwise
+    int flags;          // access mode of the source file, plus O_CLOEXEC if the new FD gets it
+};
+
+/*
+ * The lowest free FD >= @from in the caller's own table. get_unused_fd_flags() has no minimum, so the free FDs below
+ * @from are reserved for a moment and handed back (only exported fd helpers are used).
+ */
+static int mattx_get_unused_fd_from(unsigned int from, unsigned int flags)
+{
+    unsigned long *held;
+    unsigned int i;
+    int fd;
+
+    if (!from)
+        return get_unused_fd_flags(flags);
+    if (from >= rlimit(RLIMIT_NOFILE))
+        return -EINVAL;                 // like f_dupfd()
+
+    held = bitmap_zalloc(from, GFP_KERNEL);
+    if (!held)
+        return -ENOMEM;
+    while ((fd = get_unused_fd_flags(flags)) >= 0 && fd < from)
+        __set_bit(fd, held);
+    for_each_set_bit(i, held, from)
+        put_unused_fd(i);
+    bitmap_free(held);
+    return fd;
+}
+
+static void mattx_dup_tw_close_remote(struct mattx_dup_tw *tw, int remote_fd)
+{
+    struct mattx_sys_close_req close_req = { .orig_pid = tw->orig_pid, .remote_fd = remote_fd };
+    struct mattx_link *link = READ_ONCE(cluster_map[tw->home_node]);
+
+    if (link)
+        mattx_comm_send(link, MATTX_MSG_SYS_CLOSE_REQ, &close_req, sizeof(close_req));
+}
+
+// Installs the proxy for the home node's new FD. Returns the local FD or -errno (the remote FD is closed then).
+static long mattx_dup_tw_install(struct mattx_dup_tw *tw, int remote_fd)
+{
+    struct mattx_fake_fd_info *fd_info;
+    struct file *fake_file;
+    int local_fd = -1, tries;
+
+    fd_info = kmalloc(sizeof(*fd_info), GFP_KERNEL);
+    if (!fd_info) {
+        mattx_dup_tw_close_remote(tw, remote_fd);
+        return -ENOMEM;
+    }
+    fd_info->home_node = tw->home_node;
+    fd_info->orig_pid = tw->orig_pid;
+    fd_info->remote_fd = remote_fd;
+
+    fake_file = anon_inode_getfile("mattx_vfs_proxy", &mattx_fops, fd_info, tw->flags & O_ACCMODE);
+    mattx_proxy_allow_positional(fake_file);
+    if (IS_ERR(fake_file)) {
+        kfree(fd_info);
+        mattx_dup_tw_close_remote(tw, remote_fd);
+        return PTR_ERR(fake_file);
+    }
+    mattx_ghost_install_iops(fake_file);
+
+    if (tw->newfd < 0) {
+        local_fd = mattx_get_unused_fd_from(tw->minfd, tw->flags & O_CLOEXEC);
+    } else if (tw->newfd >= rlimit(RLIMIT_NOFILE)) {
+        local_fd = -EBADF;
+    } else {
+        // dup2: the application names the FD. Free it, then take exactly that one (-EBUSY if another thread wins)
+        for (tries = 0; tries < 3; tries++) {
+            close_fd(tw->newfd);
+            local_fd = mattx_get_unused_fd_from(tw->newfd, tw->flags & O_CLOEXEC);
+            if (local_fd < 0 || local_fd == tw->newfd)
+                break;
+            put_unused_fd(local_fd);
+            local_fd = -EBUSY;
+        }
+    }
+    if (local_fd < 0) {
+        fput(fake_file);                // its release closes the remote FD at the home node
+        return local_fd;
+    }
+
+    fd_install(local_fd, fake_file);
+    mattx_dbg("[RPC] Illusion Complete! Mapped Remote FD %d to Local FD %d (dup, thread %d)\n", remote_fd, local_fd, current->pid);
+    return local_fd;
+}
+
+static void mattx_dup_tw_fn(struct callback_head *cb) {
+    struct mattx_dup_tw *tw = container_of(cb, struct mattx_dup_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_dup_req req;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.orig_pid = tw->orig_pid;
+    req.old_remote_fd = tw->remote_fd;
+    req.new_local_fd = tw->newfd;
+    req.cloexec = (tw->flags & O_CLOEXEC) ? 1 : 0;
+    req.min_fd = (tw->minfd > 3) ? tw->minfd : 0;
+    req.req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: dup(remote fd %d) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_DUP_REQ, &req, sizeof(req)) < 0) {
+        mattx_dbg("[RPC] Thread %d: DUP_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
+        ret = t->retval;
+        if (ret >= 0)
+            ret = mattx_dup_tw_install(tw, ret);
+    }
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);
+    kfree(tw);
+}
+
+// Called from a ret handler (atomic): queues the ticket path. Sets regs->ax in every case.
+static void mattx_dup_queue(struct pt_regs *regs, u32 orig_pid, int home_node, int old_fd, int remote_fd,
+                            int newfd, unsigned int minfd, bool cloexec)
+{
+    struct mattx_dup_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    struct file *f;
+
+    if (!tw) {
+        regs->ax = -ENOMEM;             // not the sabotaged -EBADF
+        return;
+    }
+    init_task_work(&tw->cb, mattx_dup_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->remote_fd = remote_fd;
+    tw->newfd = newfd;
+    tw->minfd = minfd;
+    f = fget(old_fd);
+    tw->flags = (f ? f->f_flags : O_RDWR) & ~O_CLOEXEC;     // 0055b: dup() never carries the close_on_exec bit over
+    if (f) fput(f);
+    if (cloexec)
+        tw->flags |= O_CLOEXEC;
+
+    mattx_dbg("[HOOK] Intercepted dup(fd=%d). Thread %d waits on its own ticket...\n", old_fd, current->pid);
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
+    }
+}
+
 
 struct dup_kretprobe_data {
     int oldfd;
@@ -2093,11 +2277,11 @@ static struct kretprobe dup_kprobe;
 static struct kretprobe dup2_kprobe;
 
 static int entry_handler_dup(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
     struct dup_kretprobe_data *data = (struct dup_kretprobe_data *)ri->data;
     struct pt_regs *sys_regs = SYSCALL_REGS(regs); // Unwrap!
 
-    if (!is_guest_process(my_pid)) return 0;
+    // By TGID: a dup() from a non-leader thread of the Surrogate must be proxied too
+    if (!is_guest_process(current->tgid)) return 0;
     if (config_mattxfs_enabled) return 0; 
 
     data->oldfd = (int)sys_regs->di;
@@ -2125,6 +2309,9 @@ static int entry_handler_dup(struct kretprobe_instance *ri, struct pt_regs *regs
         }
     }
 
+    // dup2(fd, fd) changes nothing and returns fd: the kernel does that correctly by itself
+    if (data->is_wormhole_fd && data->newfd == data->oldfd) data->is_wormhole_fd = false;
+
     if (data->is_wormhole_fd) {
         sys_regs->di = -1; // Sabotage inner FD!
     }
@@ -2138,14 +2325,13 @@ static int ret_handler_dup(struct kretprobe_instance *ri, struct pt_regs *regs) 
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(my_pid) || !data->is_wormhole_fd) return 0;
+    if (!is_guest_process(current->tgid) || !data->is_wormhole_fd) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node;
             orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; 
             break;
         }
     }
@@ -2160,8 +2346,26 @@ static int ret_handler_dup(struct kretprobe_instance *ri, struct pt_regs *regs) 
             return 0;
         }
 
+        if (real_task_work_add) {
+            // Put the sabotaged argument back first: a restarted call must run with the application's FD
+            task_pt_regs(current)->di = data->oldfd;
+            mattx_dup_queue(regs, orig_pid, home_node, data->oldfd, data->old_remote_fd, data->newfd, 0, false);
+            return 0;
+        }
+
+        // Fallback if the task_work resolver is missing: the old SIGSTOP + rpc worker way
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
         if (rpc) {
+            // Fallback path only: reset the per-guest slot the rpc worker waits on
+            spin_lock(&guest_lock);
+            for (i = 0; i < guest_count; i++) {
+                if (guest_registry[i].local_pid == current->tgid) {
+                    guest_registry[i].rpc_done = false;
+                    break;
+                }
+            }
+            spin_unlock(&guest_lock);
+
             INIT_WORK(&rpc->work, mattx_rpc_worker);
             rpc->local_pid = my_pid;
             rpc->orig_pid = orig_pid;
@@ -7602,7 +7806,7 @@ static int ret_handler_fileio(struct kretprobe_instance *ri, struct pt_regs *reg
 struct epoll_create_kretprobe_data {
     int flags;
     bool is_guest;
-    bool is_epolltest;
+    unsigned long orig_di;      // the sabotaged user argument (flags or size), restored before a restart
 };
 
 static struct kretprobe epoll_create_kprobe;
@@ -7613,16 +7817,123 @@ static int entry_handler_epoll_create(struct kretprobe_instance *ri, struct pt_r
     struct pt_regs *sys_regs = SYSCALL_REGS(regs);
     
     data->is_guest = is_guest_process(current->tgid);
-    data->is_epolltest = (strcmp(current->comm, "epolltest") == 0);
 
-    // STERILE LABORATORY: Only intercept if it's a guest AND it's exactly "epolltest"
-    if (data->is_guest && data->is_epolltest) {
+    if (data->is_guest) {
         // For epoll_create1, flags are in DI. For epoll_create, size is in DI.
         // We just grab DI so we can pass it to the Home Node.
+        data->orig_di = sys_regs->di;
         data->flags = (int)sys_regs->di;
+        if (get_kretprobe(ri) == &epoll_create_kprobe) {
+            // epoll_create(size): the argument is a size, not flags. A bad size keeps its native EINVAL.
+            if (data->flags <= 0) {
+                data->is_guest = false;
+                return 0;
+            }
+            data->flags = 0;
+        }
         sys_regs->di = -1; // Sabotage! Force the local syscall to fail.
     }
     return 0;
+}
+
+/*
+ * epoll_create(1) whose instance lives on the home node: the calling thread waits on a ticket of its own in a
+ * task_work and installs the proxy FD in its own table. Same pattern as socket().
+ */
+struct mattx_epoll_create_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int flags;
+};
+
+static void mattx_epoll_create_tw_close_remote(struct mattx_epoll_create_tw *tw, int remote_fd)
+{
+    struct mattx_sys_close_req close_req = { .orig_pid = tw->orig_pid, .remote_fd = remote_fd };
+    struct mattx_link *link = READ_ONCE(cluster_map[tw->home_node]);
+
+    if (link)
+        mattx_comm_send(link, MATTX_MSG_SYS_CLOSE_REQ, &close_req, sizeof(close_req));
+}
+
+static void mattx_epoll_create_tw_fn(struct callback_head *cb) {
+    struct mattx_epoll_create_tw *tw = container_of(cb, struct mattx_epoll_create_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_epoll_create_req req;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.orig_pid = tw->orig_pid;
+    req.flags = tw->flags;
+    req.req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: epoll_create1(0x%x) as req %u, sleeping on its own ticket...\n", current->pid, tw->flags, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_EPOLL_CREATE_REQ, &req, sizeof(req)) < 0) {
+        mattx_dbg("[RPC] Thread %d: EPOLL_CREATE_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
+        ret = t->retval;
+        if (ret >= 0) {
+            int remote_fd = ret;
+            struct mattx_fake_fd_info *fd_info = kmalloc(sizeof(*fd_info), GFP_KERNEL);
+            struct file *fake_file;
+            int local_fd;
+
+            if (!fd_info) {
+                mattx_epoll_create_tw_close_remote(tw, remote_fd);
+                ret = -ENOMEM;
+                goto done;
+            }
+            fd_info->home_node = tw->home_node;
+            fd_info->orig_pid = tw->orig_pid;
+            fd_info->remote_fd = remote_fd;
+
+            fake_file = anon_inode_getfile("mattx_epoll_proxy", &mattx_fops, fd_info, O_RDWR);
+            if (IS_ERR(fake_file)) {
+                ret = PTR_ERR(fake_file);
+                kfree(fd_info);
+                mattx_epoll_create_tw_close_remote(tw, remote_fd);
+                goto done;
+            }
+
+            local_fd = get_unused_fd_flags((tw->flags & EPOLL_CLOEXEC) ? O_CLOEXEC : 0);
+            if (local_fd < 0) {
+                fput(fake_file);        // its release closes the remote FD at the home node
+                ret = local_fd;
+                goto done;
+            }
+            fd_install(local_fd, fake_file);
+            ret = local_fd;
+            mattx_dbg("[RPC] Illusion Complete! Mapped Remote FD %d to Local FD %d (epoll_create, thread %d)\n", remote_fd, local_fd, current->pid);
+        }
+    }
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);
+    kfree(tw);
 }
 
 static int ret_handler_epoll_create(struct kretprobe_instance *ri, struct pt_regs *regs) {
@@ -7631,14 +7942,13 @@ static int ret_handler_epoll_create(struct kretprobe_instance *ri, struct pt_reg
     u32 orig_pid = 0;
     int i;
 
-    if (!data->is_guest || !data->is_epolltest) return 0;
+    if (!data->is_guest) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node;
             orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; 
             break;
         }
     }
@@ -7654,8 +7964,43 @@ static int ret_handler_epoll_create(struct kretprobe_instance *ri, struct pt_reg
             return 0;
         }
 
+        if (real_task_work_add) {
+            struct mattx_epoll_create_tw *tw;
+
+            // Put the sabotaged argument back first: a restarted call must run with the application's value
+            task_pt_regs(current)->di = data->orig_di;
+
+            tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+            if (tw) {
+                init_task_work(&tw->cb, mattx_epoll_create_tw_fn);
+                tw->orig_pid = orig_pid;
+                tw->home_node = home_node;
+                tw->flags = data->flags;
+
+                mattx_dbg("[HOOK] Intercepted epoll_create() for %s. Thread %d waits on its own ticket...\n", current->comm, current->pid);
+                regs->ax = -EINTR;
+                if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+                    kfree(tw);
+                    regs->ax = -EAGAIN;
+                }
+            } else {
+                regs->ax = -ENOMEM;
+            }
+            return 0;
+        }
+
+        // Fallback if the task_work resolver is missing: the old SIGSTOP + rpc worker way
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
         if (rpc) {
+            spin_lock(&guest_lock);
+            for (i = 0; i < guest_count; i++) {
+                if (guest_registry[i].local_pid == current->tgid) {
+                    guest_registry[i].rpc_done = false;
+                    break;
+                }
+            }
+            spin_unlock(&guest_lock);
+
             INIT_WORK(&rpc->work, mattx_rpc_worker);
             rpc->local_pid = current->pid;
             rpc->orig_pid = orig_pid;
@@ -7684,6 +8029,7 @@ struct epoll_ctl_kretprobe_data {
     int fd;
     struct epoll_event __user *event_ptr;
     bool is_ghost;
+    unsigned long orig_di;      // the sabotaged user argument (epfd), restored before a restart
 };
 
 static int entry_handler_epoll_ctl(struct kretprobe_instance *ri, struct pt_regs *regs) {
@@ -7698,11 +8044,93 @@ static int entry_handler_epoll_ctl(struct kretprobe_instance *ri, struct pt_regs
             data->epfd = epfd;
             data->op = (int)sys_regs->si;
             data->fd = (int)sys_regs->dx;
+            data->orig_di = sys_regs->di;
+            // The home epoll watches the home FD: a ghost FD opened after the migration (a new connection, say)
+            // can have another number here than at home. Other FDs keep their number, as before.
+            {
+                int remote_fd;
+
+                if (is_wormhole_fd(data->fd, &remote_fd))
+                    data->fd = remote_fd;
+            }
             data->event_ptr = (struct epoll_event __user *)sys_regs->r10; // 4th arg is R10
             sys_regs->di = -1; // Sabotage!
         }
     }
     return 0;
+}
+
+/*
+ * epoll_ctl() on an epoll instance that lives on the home node: the calling thread waits on a ticket of its own
+ * in a task_work. The old path froze the whole process for at least 100 ms per call and read the event from
+ * outside; here the thread copies its own event.
+ *
+ * ADD is not idempotent: an interrupted wait sends CANCEL and still gets the real result of a call the home
+ * node had already done, so the restart does not answer EEXIST.
+ */
+struct mattx_epoll_ctl_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int epfd;
+    int op;
+    int fd;             // as the home node knows it
+    struct epoll_event __user *event_ptr;
+};
+
+static void mattx_epoll_ctl_tw_fn(struct callback_head *cb) {
+    struct mattx_epoll_ctl_tw *tw = container_of(cb, struct mattx_epoll_ctl_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_epoll_ctl_req req;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    if ((tw->op == EPOLL_CTL_ADD || tw->op == EPOLL_CTL_MOD) &&
+        copy_from_user(&req.event, tw->event_ptr, sizeof(req.event))) {
+        ret = -EFAULT;
+        goto out;
+    }
+
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    req.orig_pid = tw->orig_pid;
+    req.epfd = tw->epfd;
+    req.op = tw->op;
+    req.fd = tw->fd;
+    req.req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: epoll_ctl(epfd=%d, op=%d, fd=%d) as req %u, sleeping on its own ticket...\n",
+              current->pid, tw->epfd, tw->op, tw->fd, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_EPOLL_CTL_REQ, &req, sizeof(req)) < 0) {
+        mattx_dbg("[RPC] Thread %d: EPOLL_CTL_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
+        ret = t->retval;
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);
+    kfree(tw);
 }
 
 static int ret_handler_epoll_ctl(struct kretprobe_instance *ri, struct pt_regs *regs) {
@@ -7723,15 +8151,51 @@ static int ret_handler_epoll_ctl(struct kretprobe_instance *ri, struct pt_regs *
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node;
             orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; 
             break;
         }
     }
     spin_unlock(&guest_lock);
 
     if (home_node != -1) {
+        if (real_task_work_add) {
+            struct mattx_epoll_ctl_tw *tw;
+
+            // Put the sabotaged argument back first: a restarted call must run with the application's epfd
+            task_pt_regs(current)->di = data->orig_di;
+
+            tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+            if (tw) {
+                init_task_work(&tw->cb, mattx_epoll_ctl_tw_fn);
+                tw->orig_pid = orig_pid;
+                tw->home_node = home_node;
+                tw->epfd = data->epfd;
+                tw->op = data->op;
+                tw->fd = data->fd;
+                tw->event_ptr = data->event_ptr;
+
+                regs->ax = -EINTR;
+                if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+                    kfree(tw);
+                    regs->ax = -EAGAIN;
+                }
+            } else {
+                regs->ax = -ENOMEM;
+            }
+            return 0;
+        }
+
+        // Fallback if the task_work resolver is missing: the old SIGSTOP + rpc worker way
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
         if (rpc) {
+            spin_lock(&guest_lock);
+            for (i = 0; i < guest_count; i++) {
+                if (guest_registry[i].local_pid == current->tgid) {
+                    guest_registry[i].rpc_done = false;
+                    break;
+                }
+            }
+            spin_unlock(&guest_lock);
+
             INIT_WORK(&rpc->work, mattx_rpc_worker);
             rpc->local_pid = current->pid;
             rpc->orig_pid = orig_pid;
@@ -9792,12 +10256,28 @@ static int ret_handler_fcntl(struct kretprobe_instance *ri, struct pt_regs *regs
     for (int i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; break;
+            // the ticket path of F_DUPFD must not touch the slot another thread may be waiting on
+            if (!(real_task_work_add && !strstr(get_kretprobe(ri)->kp.symbol_name, "ioctl") &&
+                  (data->cmd == F_DUPFD || data->cmd == F_DUPFD_CLOEXEC)))
+                guest_registry[i].rpc_done = false;
+            break;
         }
     }
     spin_unlock(&guest_lock);
 
     if (home_node != -1) {
+        // F_DUPFD / F_DUPFD_CLOEXEC is a dup(): the ticket path of dup(), unless the task_work resolver is missing
+        if (real_task_work_add && !strstr(get_kretprobe(ri)->kp.symbol_name, "ioctl") &&
+            (data->cmd == F_DUPFD || data->cmd == F_DUPFD_CLOEXEC)) {
+            task_pt_regs(current)->di = data->fd;   // put the sabotaged argument back first
+            if ((int)data->arg < 0)
+                regs->ax = -EINVAL;                 // like the kernel: a negative minimum
+            else
+                mattx_dup_queue(regs, orig_pid, home_node, data->fd, data->remote_fd, -1, (unsigned int)data->arg,
+                                data->cmd == F_DUPFD_CLOEXEC);
+            return 0;
+        }
+
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
         if (rpc) {
             INIT_WORK(&rpc->work, mattx_rpc_worker);

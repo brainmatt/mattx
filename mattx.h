@@ -681,12 +681,14 @@ struct mattx_sys_dup_req {
     u32 new_local_fd; // -1 if dynamic dup, else specific fd for dup2/dup3
     u32 cloexec;      // 0055b: F_DUPFD_CLOEXEC: set the close_on_exec bit of the Deputy's new slot (dup/dup2 clear it)
     u32 min_fd;       // 0061: F_DUPFD(_CLOEXEC): the Deputy's slot is the lowest free one >= max(3, min_fd) (0 = plain dup)
+    u32 req_id;     // ticket id: matches the reply to the one thread that waits for it (0 = legacy SIGSTOP path)
 };
 
 struct mattx_sys_dup_reply {
     u32 orig_pid;
     int new_remote_fd;
     int error;
+    u32 req_id;     // echo of the request's ticket id (0 = legacy reply)
 };
 
 struct mattx_sys_fsync_req {
@@ -1111,12 +1113,6 @@ struct mattx_sys_bind_reply {
     u32 req_id; // echo of the request's ticket id (0 = legacy reply)
 };
 
-// A reply that is only {orig_pid, error}: the layout handle_sys_generic_int_reply reads (epoll_ctl answers with it)
-struct mattx_sys_int_reply {
-    u32 orig_pid;
-    int error;
-};
-
 struct mattx_sys_listen_req {
     u32 orig_pid;
     u32 fd;
@@ -1240,12 +1236,14 @@ struct mattx_sys_poll_reply {
 struct mattx_sys_epoll_create_req {
     u32 orig_pid;
     int flags; // For epoll_create1
+    u32 req_id; // ticket id of the waiting thread (0 = legacy SIGSTOP path)
 };
 
 struct mattx_sys_epoll_create_reply {
     u32 orig_pid;
     int remote_fd;
     int error;
+    u32 req_id; // echo of the request's ticket id (0 = legacy reply)
 };
 
 struct mattx_sys_epoll_ctl_req {
@@ -1254,6 +1252,14 @@ struct mattx_sys_epoll_ctl_req {
     int op;
     int fd;
     struct epoll_event event; // We pass the actual struct, not a pointer!
+    u32 req_id; // ticket id of the waiting thread (0 = legacy SIGSTOP path)
+};
+
+// The first two members are the layout handle_sys_generic_int_reply reads (legacy path)
+struct mattx_sys_epoll_ctl_reply {
+    u32 orig_pid;
+    int error;
+    u32 req_id; // echo of the request's ticket id (0 = legacy reply)
 };
 
 struct mattx_sys_epoll_wait_req {

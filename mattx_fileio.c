@@ -3313,7 +3313,9 @@ static void mattx_dup_kworker(struct work_struct *work) {
         fput(file); // Release the reference we got from mattx_get_remote_file
     }
 
+    memset(&reply, 0, sizeof(reply));
     reply.orig_pid = ctx->req.orig_pid;
+    reply.req_id = ctx->req.req_id;         // the ticket of the thread that waits for this dup (0 = legacy)
     reply.new_remote_fd = new_fd;
     reply.error = (new_fd < 0) ? new_fd : 0;
     if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_DUP_REPLY, &reply, sizeof(reply));
@@ -3325,7 +3327,9 @@ static void handle_sys_dup_req(struct mattx_link *link, struct mattx_header *hdr
     struct mattx_dup_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
     if (ctx) {
         INIT_WORK(&ctx->work, mattx_dup_kworker);
-        memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id;
+        // A request shorter than the struct comes from a Surrogate without req_id: a legacy request (req_id 0)
+        memset(&ctx->req, 0, sizeof(ctx->req));
+        memcpy(&ctx->req, req, min_t(size_t, hdr->length, sizeof(*req))); ctx->target_node = hdr->sender_id;
         schedule_work(&ctx->work);
     }
 }
@@ -3772,6 +3776,28 @@ static void handle_sys_statx_reply(struct mattx_link *link, struct mattx_header 
 }
 
 static void handle_sys_dup_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+    // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
+    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot below.
+    if (payload && hdr->length >= sizeof(struct mattx_sys_dup_reply) &&
+        ((struct mattx_sys_dup_reply *)payload)->req_id) {
+        struct mattx_sys_dup_reply *reply = (struct mattx_sys_dup_reply *)payload;
+        // The ticket's result is the new remote FD, or -errno
+        long retval = reply->error ? reply->error : (reply->new_remote_fd >= 0 ? reply->new_remote_fd : -EIO);
+
+        mattx_dbg("[RPC] Received DUP_REPLY for Orig PID %u req %u. New remote FD: %d, error %d\n",
+                  reply->orig_pid, reply->req_id, reply->new_remote_fd, reply->error);
+        if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, retval, NULL, 0)) {
+            mattx_dbg("[RPC] DUP_REPLY req %u: nobody waits for it any more\n", reply->req_id);
+            // Nobody will ever claim the second FD the home node created: close it there instead of leaking it
+            if (reply->error == 0 && reply->new_remote_fd >= 0) {
+                struct mattx_sys_close_req close_req = { .orig_pid = reply->orig_pid, .remote_fd = reply->new_remote_fd };
+
+                mattx_comm_send(link, MATTX_MSG_SYS_CLOSE_REQ, &close_req, sizeof(close_req));
+            }
+        }
+        return;
+    }
+
     if (payload) {
         struct mattx_sys_dup_reply *reply = (struct mattx_sys_dup_reply *)payload;
         int i;
@@ -4013,6 +4039,22 @@ static void handle_sys_listen_reply(struct mattx_link *link, struct mattx_header
         // Nothing to clean up if the thread gave up: a listening socket simply keeps listening on the home node
         if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0))
             mattx_dbg("[RPC] LISTEN_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
+        return;
+    }
+
+    handle_sys_generic_int_reply(link, hdr, payload);
+}
+
+static void handle_sys_epoll_ctl_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+    // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
+    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot of the generic int reply.
+    if (payload && hdr->length >= sizeof(struct mattx_sys_epoll_ctl_reply) &&
+        ((struct mattx_sys_epoll_ctl_reply *)payload)->req_id) {
+        struct mattx_sys_epoll_ctl_reply *reply = (struct mattx_sys_epoll_ctl_reply *)payload;
+
+        mattx_dbg("[RPC] Received EPOLL_CTL_REPLY for Orig PID %u req %u. Error: %d\n", reply->orig_pid, reply->req_id, reply->error);
+        if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0))
+            mattx_dbg("[RPC] EPOLL_CTL_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
     }
 
@@ -5002,6 +5044,7 @@ struct mattx_epoll_hijack_ctx {
     struct callback_head cb;
     int flags;
     u32 orig_pid;
+    u32 req_id;             // the Surrogate thread's ticket (0 = legacy)
     int target_node;
 };
 
@@ -5037,6 +5080,7 @@ static void mattx_epoll_hijack_fail(struct mattx_epoll_hijack_ctx *ctx, int err)
     reply.orig_pid = ctx->orig_pid;
     reply.remote_fd = err;
     reply.error = err;
+    reply.req_id = ctx->req_id;
     mattx_dbg("[GUARD] epoll_create1 of PID %u not executed (Deputy exiting or not reachable), answering %d\n", ctx->orig_pid, err);
     if (cluster_map[ctx->target_node])
         mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_EPOLL_CREATE_REPLY, &reply, sizeof(reply));
@@ -5054,6 +5098,8 @@ static void mattx_epoll_hijack_cb(struct callback_head *cb) {
     int fd = -ENOSYS;
     struct mattx_sys_epoll_create_reply reply;
 
+    memset(&reply, 0, sizeof(reply));
+
     // Build a dummy pt_regs to pass the flags to the x86_64 syscall wrapper
     memset(&regs, 0, sizeof(regs));
     regs.di = ctx->flags;
@@ -5064,6 +5110,7 @@ static void mattx_epoll_hijack_cb(struct callback_head *cb) {
     }
 
     reply.orig_pid = ctx->orig_pid;
+    reply.req_id = ctx->req_id;
     reply.remote_fd = fd;
     reply.error = (fd < 0) ? fd : 0;
 
@@ -5077,8 +5124,12 @@ static void mattx_epoll_hijack_cb(struct callback_head *cb) {
 
 static void handle_sys_epoll_create_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     if (payload) {
-        struct mattx_sys_epoll_create_req *req = payload;
+        struct mattx_sys_epoll_create_req wire, *req = &wire;
         struct task_struct *deputy = NULL;
+
+        // A request shorter than the struct comes from a Surrogate without req_id: a legacy request (req_id 0)
+        memset(&wire, 0, sizeof(wire));
+        memcpy(&wire, payload, min_t(size_t, hdr->length, sizeof(wire)));
 
         mattx_dbg("[RPC] Received EPOLL_CREATE_REQ from Node %u for PID %u\n", hdr->sender_id, req->orig_pid);
 
@@ -5092,6 +5143,7 @@ static void handle_sys_epoll_create_req(struct mattx_link *link, struct mattx_he
             if (ctx) {
                 ctx->flags = req->flags;
                 ctx->orig_pid = req->orig_pid;
+                ctx->req_id = req->req_id;
                 ctx->target_node = hdr->sender_id;
                 
                 init_task_work(&ctx->cb, mattx_epoll_hijack_cb);
@@ -5105,12 +5157,38 @@ static void handle_sys_epoll_create_req(struct mattx_link *link, struct mattx_he
                 }
             }
             put_task_struct(deputy);
+        } else {
+            // No Deputy: answer, a waiting thread must not sleep for ever
+            struct mattx_epoll_hijack_ctx none = { .orig_pid = req->orig_pid, .req_id = req->req_id, .target_node = hdr->sender_id };
+
+            mattx_epoll_hijack_fail(&none, -ESRCH);
         }
     }
 }
 
 
 static void handle_sys_epoll_create_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+    // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
+    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot below.
+    if (payload && hdr->length >= sizeof(struct mattx_sys_epoll_create_reply) &&
+        ((struct mattx_sys_epoll_create_reply *)payload)->req_id) {
+        struct mattx_sys_epoll_create_reply *reply = payload;
+        long retval = reply->error ? reply->error : (reply->remote_fd >= 0 ? reply->remote_fd : -EIO);
+
+        mattx_dbg("[RPC] Received EPOLL_CREATE_REPLY for Orig PID %u req %u. Remote FD: %d, error %d\n",
+                  reply->orig_pid, reply->req_id, reply->remote_fd, reply->error);
+        if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, retval, NULL, 0)) {
+            mattx_dbg("[RPC] EPOLL_CREATE_REPLY req %u: nobody waits for it any more\n", reply->req_id);
+            // Close the epoll instance nobody will ever claim instead of leaking it in the Deputy
+            if (reply->error == 0 && reply->remote_fd >= 0) {
+                struct mattx_sys_close_req close_req = { .orig_pid = reply->orig_pid, .remote_fd = reply->remote_fd };
+
+                mattx_comm_send(link, MATTX_MSG_SYS_CLOSE_REQ, &close_req, sizeof(close_req));
+            }
+        }
+        return;
+    }
+
     if (payload) {
         struct mattx_sys_epoll_create_reply *reply = payload;
         int i;
@@ -5138,11 +5216,12 @@ struct mattx_epoll_ctl_ctx {
 
 
 static void mattx_epoll_ctl_fail(struct mattx_epoll_ctl_ctx *ctx, int err) {
-    struct mattx_sys_int_reply reply;   // {orig_pid, error}, the layout the callback answers with
+    struct mattx_sys_epoll_ctl_reply reply;
 
     memset(&reply, 0, sizeof(reply));
     reply.orig_pid = ctx->req.orig_pid;
     reply.error = err;
+    reply.req_id = ctx->req.req_id;
     mattx_dbg("[GUARD] epoll_ctl of PID %u not executed (Deputy exiting or not reachable), answering %d\n", ctx->req.orig_pid, err);
     if (cluster_map[ctx->target_node])
         mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_EPOLL_CTL_REPLY, &reply, sizeof(reply));
@@ -5158,7 +5237,7 @@ static void mattx_epoll_ctl_cb(struct callback_head *cb) {
     struct pt_regs *task_regs = task_pt_regs(current); // We are the Deputy!
     struct pt_regs regs;
     int ret = -EFAULT;
-    struct mattx_sys_int_reply reply;   // {orig_pid, error} for handle_sys_generic_int_reply (not the connect reply: it carries a req_id now)
+    struct mattx_sys_epoll_ctl_reply reply;
 
     // --- THE USER-SPACE SCRATCHPAD HACK ---
     // x86_64 has a 128-byte "red zone" below the stack pointer.
@@ -5179,8 +5258,10 @@ static void mattx_epoll_ctl_cb(struct callback_head *cb) {
         }
     }
 
+    memset(&reply, 0, sizeof(reply));
     reply.orig_pid = ctx->req.orig_pid;
     reply.error = ret;
+    reply.req_id = ctx->req.req_id;
 
     if (cluster_map[ctx->target_node]) {
         mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_EPOLL_CTL_REPLY, &reply, sizeof(reply));
@@ -5193,8 +5274,12 @@ static void mattx_epoll_ctl_cb(struct callback_head *cb) {
 
 static void handle_sys_epoll_ctl_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     if (payload) {
-        struct mattx_sys_epoll_ctl_req *req = payload;
+        struct mattx_sys_epoll_ctl_req wire, *req = &wire;
         struct task_struct *deputy = NULL;
+
+        // A request shorter than the struct comes from a Surrogate without req_id: a legacy request (req_id 0)
+        memset(&wire, 0, sizeof(wire));
+        memcpy(&wire, payload, min_t(size_t, hdr->length, sizeof(wire)));
 
         rcu_read_lock();
         deputy = pid_task(find_vpid(req->orig_pid), PIDTYPE_PID);
@@ -5217,6 +5302,11 @@ static void handle_sys_epoll_ctl_req(struct mattx_link *link, struct mattx_heade
                 }
             }
             put_task_struct(deputy);
+        } else {
+            // No Deputy: answer, a waiting thread must not sleep for ever
+            struct mattx_epoll_ctl_ctx none = { .req = *req, .target_node = hdr->sender_id };
+
+            mattx_epoll_ctl_fail(&none, -ESRCH);
         }
     }
 }
@@ -16089,7 +16179,7 @@ void mattx_fileio_init_handlers(void) {
     mattx_register_handler(MATTX_MSG_SYS_EPOLL_CREATE_REQ, handle_sys_epoll_create_req);
     mattx_register_handler(MATTX_MSG_SYS_EPOLL_CREATE_REPLY, handle_sys_epoll_create_reply);
     mattx_register_handler(MATTX_MSG_SYS_EPOLL_CTL_REQ, handle_sys_epoll_ctl_req);
-    mattx_register_handler(MATTX_MSG_SYS_EPOLL_CTL_REPLY, handle_sys_generic_int_reply);
+    mattx_register_handler(MATTX_MSG_SYS_EPOLL_CTL_REPLY, handle_sys_epoll_ctl_reply);
     mattx_register_handler(MATTX_MSG_SYS_EPOLL_WAIT_REQ, handle_sys_epoll_wait_req);
     mattx_register_handler(MATTX_MSG_SYS_EPOLL_WAIT_REPLY, handle_sys_epoll_wait_reply);
     mattx_register_handler(MATTX_MSG_SYS_EPOLL_WAIT_CANCEL, handle_sys_epoll_wait_cancel);

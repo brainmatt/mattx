@@ -16,6 +16,10 @@
  *   probe STORM : the leader and STORM_THREADS more threads run socket+bind+listen+connect+accept
  *                 at the same moment, STORM_ITERS times each. Many threads in one process is what a
  *                 thread pool does; it needs a ticket per thread for every one of these calls - 0070..0073
+ *   probe DUP   : the focused thread does F_DUPFD_CLOEXEC (minimum 100), dup2() and dup2(fd, fd) on a
+ *                 leader-owned ghost listener; a connection is accepted through the duplicate - 0074
+ *   probe EPOLL : the focused thread does epoll_ctl(ADD/MOD/DEL) on an epoll instance created BEFORE the
+ *                 migration, watching a socket created AFTER it - 0076, and on a NEW instance - 0075.
  *   probe PRCTL : prctl(PR_GET_DUMPABLE)        (sabotaged-but-never-proxied -> EINVAL)
  *   probe RLIM  : getrlimit(RLIMIT_NOFILE)      (same, prlimit64)
  *   probe INOT  : inotify_add_watch / rm_watch on an inotify fd the leader created
@@ -32,6 +36,8 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <fcntl.h>
+#include <sys/epoll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -342,6 +348,111 @@ static void probe_storm(void)
     else LOG("ALL", "STORM", "PASS", "%d threads x %d iterations of socket+bind+listen+connect+accept", STORM_THREADS + 1, STORM_ITERS);
 }
 
+/* ---------- probe DUP ---------- */
+struct dup_ctx { int ls, d1, d2; const char *step; int err; };
+
+static void do_dup(void *p)
+{
+    struct dup_ctx *c = p;
+    c->d1 = fcntl(c->ls, F_DUPFD_CLOEXEC, 100);
+    if (c->d1 < 0) { c->step = "F_DUPFD_CLOEXEC"; c->err = errno; return; }
+    if (c->d1 < 100 || !(fcntl(c->d1, F_GETFD) & FD_CLOEXEC)) { c->step = "F_DUPFD_CLOEXEC (number below 100 or no CLOEXEC)"; c->err = 0; return; }
+    c->d2 = dup2(c->ls, 200);
+    if (c->d2 != 200) { c->step = "dup2 (not the requested number)"; c->err = c->d2 < 0 ? errno : 0; return; }
+    if (dup2(c->ls, c->ls) != c->ls) { c->step = "dup2(fd, fd)"; c->err = errno; return; }
+    c->step = NULL;
+}
+
+static void probe_dup(int who)
+{
+    struct dup_ctx c = { .d1 = -1, .d2 = -1 };
+    int port = g_port++, cs = -1, as = -1;
+    struct sockaddr_in a = addr_of(port);
+
+    c.ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (c.ls < 0 || bind(c.ls, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(c.ls, 4) < 0) {
+        LOG(whoname(who), "DUP", "FAIL", "leader setup: %s", strerror(errno)); goto out;
+    }
+    run_as(who, do_dup, &c);
+    if (c.step) { LOG(whoname(who), "DUP", "FAIL", "%s: %s", c.step, strerror(c.err)); goto out; }
+    cs = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(cs, (struct sockaddr *)&a, sizeof(a)) < 0 || (as = accept(c.d1, NULL, NULL)) < 0)
+        LOG(whoname(who), "DUP", "FAIL", "connect/accept through the duplicate: %s", strerror(errno));
+    else
+        LOG(whoname(who), "DUP", "PASS", "F_DUPFD_CLOEXEC -> %d, dup2 -> %d, accept through the duplicate", c.d1, c.d2);
+out:
+    if (as >= 0) close(as);
+    if (cs >= 0) close(cs);
+    if (c.d2 >= 0) close(c.d2);
+    if (c.d1 >= 0) close(c.d1);
+    if (c.ls >= 0) close(c.ls);
+}
+
+/* ---------- probe EPOLL ---------- */
+static int g_epfd = -1;                 /* created by the leader before the migration */
+struct ep_ctx { int epfd, fd, op, own; const char *step; int err; };
+
+static void do_epoll_ctl(void *p)
+{
+    struct ep_ctx *c = p;
+    struct epoll_event ev = { .events = EPOLLIN, .data.u32 = 0x4d617474 };
+    errno = 0;
+    c->step = NULL;
+    if (epoll_ctl(c->epfd, c->op, c->fd, &ev) < 0) { c->step = "epoll_ctl"; c->err = errno; }
+}
+
+static void do_epoll_create(void *p)
+{
+    struct ep_ctx *c = p;
+    c->own = epoll_create1(EPOLL_CLOEXEC);
+    c->step = NULL;
+    if (c->own < 0) { c->step = "epoll_create1"; c->err = errno; }
+}
+
+/* one listener, created now (after the migration), on @epfd: ADD, MOD, wait for a connection, DEL */
+static int epoll_round(int who, int epfd, const char *what)
+{
+    struct ep_ctx c = { .epfd = epfd };
+    struct epoll_event got = { 0 };
+    int port = g_port++, cs = -1, ok = 0, n;
+    struct sockaddr_in a = addr_of(port);
+
+    c.fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (c.fd < 0 || bind(c.fd, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(c.fd, 4) < 0) {
+        LOG(whoname(who), "EPOLL", "FAIL", "%s: leader setup: %s", what, strerror(errno)); goto out;
+    }
+    c.op = EPOLL_CTL_ADD; run_as(who, do_epoll_ctl, &c);
+    if (c.step) { LOG(whoname(who), "EPOLL", "FAIL", "%s: ADD: %s", what, strerror(c.err)); goto out; }
+    c.op = EPOLL_CTL_MOD; run_as(who, do_epoll_ctl, &c);
+    if (c.step) { LOG(whoname(who), "EPOLL", "FAIL", "%s: MOD: %s", what, strerror(c.err)); goto out; }
+    cs = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(cs, (struct sockaddr *)&a, sizeof(a)) < 0) { LOG(whoname(who), "EPOLL", "FAIL", "%s: connect: %s", what, strerror(errno)); goto out; }
+    n = epoll_wait(epfd, &got, 1, 3000);
+    if (n != 1 || got.data.u32 != 0x4d617474) {
+        LOG(whoname(who), "EPOLL", "FAIL", "%s: epoll_wait = %d (%s): the listener is not watched", what, n, n < 0 ? strerror(errno) : "no event");
+        goto out;
+    }
+    c.op = EPOLL_CTL_DEL; run_as(who, do_epoll_ctl, &c);
+    if (c.step) { LOG(whoname(who), "EPOLL", "FAIL", "%s: DEL: %s", what, strerror(c.err)); goto out; }
+    ok = 1;
+out:
+    if (cs >= 0) close(cs);
+    if (c.fd >= 0) close(c.fd);
+    return ok;
+}
+
+static void probe_epoll(int who)
+{
+    struct ep_ctx c = { .own = -1 };
+
+    if (!epoll_round(who, g_epfd, "old instance")) return;
+    run_as(who, do_epoll_create, &c);
+    if (c.step) { LOG(whoname(who), "EPOLL", "FAIL", "%s: %s", c.step, strerror(c.err)); return; }
+    if (epoll_round(who, c.own, "new instance"))
+        LOG(whoname(who), "EPOLL", "PASS", "ADD/MOD/wait/DEL on the old instance %d and a new one %d", g_epfd, c.own);
+    close(c.own);
+}
+
 /* ---------- probes PRCTL / RLIM ---------- */
 struct simple_ctx { int rc, err; long v; };
 
@@ -422,6 +533,7 @@ int main(int argc, char **argv)
     pthread_mutex_lock(&mb_lock);
     while (!worker_tid) pthread_cond_wait(&mb_cv, &mb_lock);
     pthread_mutex_unlock(&mb_lock);
+    g_epfd = epoll_create1(0);      /* before the migration: round 1 runs at home */
     printf("thrsocktest: leader tid %d, worker (non-leader) tid %d, %d rounds every %ds\n",
            (int)getpid(), (int)worker_tid, rounds, interval);
     fflush(stdout);
@@ -432,6 +544,8 @@ int main(int argc, char **argv)
             probe_net(who);              wd_progress++;
             probe_ghost(who);            wd_progress++;
             probe_udp(who);              wd_progress++;
+            probe_dup(who);              wd_progress++;
+            probe_epoll(who);            wd_progress++;
             probe_simple(who, "PRCTL", do_prctl, 0); wd_progress++;
             probe_simple(who, "RLIM", do_rlim, 1);   wd_progress++;
             probe_inotify(who);          wd_progress++;
