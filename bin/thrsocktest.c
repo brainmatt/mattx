@@ -11,6 +11,11 @@
  *                 shows up as ENOTSOCK.
  *   probe GHOST : leader owns a listening ghost socket + an unconnected socket. The
  *                 focused thread does connect(), poll(POLLIN), read(), write().
+ *   probe UDP   : the focused thread does sendto() of a datagram to a leader-owned UDP socket and
+ *                 recvfrom() of the answer (with the source address) - 0070
+ *   probe STORM : the leader and STORM_THREADS more threads run socket+bind+listen+connect+accept
+ *                 at the same moment, STORM_ITERS times each. Many threads in one process is what a
+ *                 thread pool does; it needs a ticket per thread for every one of these calls - 0070..0073
  *   probe PRCTL : prctl(PR_GET_DUMPABLE)        (sabotaged-but-never-proxied -> EINVAL)
  *   probe RLIM  : getrlimit(RLIMIT_NOFILE)      (same, prlimit64)
  *   probe INOT  : inotify_add_watch / rm_watch on an inotify fd the leader created
@@ -198,6 +203,145 @@ out:
     close(c.cs); close(ls);
 }
 
+/* ---------- probe UDP ---------- */
+struct udp_ctx { int cs, port; const char *step; int err; char got; int from_port; };
+
+static void udp_send(void *p)
+{
+    struct udp_ctx *c = p;
+    struct sockaddr_in a = addr_of(c->port);
+    if (sendto(c->cs, "u", 1, 0, (struct sockaddr *)&a, sizeof(a)) != 1) { c->step = "sendto"; c->err = errno; return; }
+    c->step = NULL;
+}
+
+static void udp_recv(void *p)
+{
+    struct udp_ctx *c = p;
+    struct sockaddr_in from;
+    socklen_t fl = sizeof(from);
+    memset(&from, 0, sizeof(from));
+    if (recvfrom(c->cs, &c->got, 1, 0, (struct sockaddr *)&from, &fl) != 1) { c->step = "recvfrom"; c->err = errno; return; }
+    c->from_port = ntohs(from.sin_port);
+    c->step = NULL;
+}
+
+static void probe_udp(int who)
+{
+    struct udp_ctx c = { .port = g_port++ };
+    struct sockaddr_in a = addr_of(c.port), from;
+    socklen_t fl = sizeof(from);
+    char buf = 0;
+    int ls = socket(AF_INET, SOCK_DGRAM, 0);
+
+    if (ls < 0 || bind(ls, (struct sockaddr *)&a, sizeof(a)) < 0) {
+        LOG(whoname(who), "UDP", "FAIL", "leader setup: %s", strerror(errno)); if (ls >= 0) close(ls); return;
+    }
+    c.cs = socket(AF_INET, SOCK_DGRAM, 0);
+    run_as(who, udp_send, &c);
+    if (c.step) { LOG(whoname(who), "UDP", "FAIL", "%s: %s", c.step, strerror(c.err)); goto out; }
+    memset(&from, 0, sizeof(from));
+    if (recvfrom(ls, &buf, 1, 0, (struct sockaddr *)&from, &fl) != 1 || buf != 'u') {
+        LOG(whoname(who), "UDP", "FAIL", "leader did not receive the datagram: %s", strerror(errno)); goto out;
+    }
+    if (sendto(ls, "v", 1, 0, (struct sockaddr *)&from, fl) != 1) {
+        LOG(whoname(who), "UDP", "FAIL", "leader sendto: %s", strerror(errno)); goto out;
+    }
+    run_as(who, udp_recv, &c);
+    if (c.step) LOG(whoname(who), "UDP", "FAIL", "%s: %s", c.step, strerror(c.err));
+    else if (c.got != 'v' || c.from_port != c.port) LOG(whoname(who), "UDP", "FAIL", "answer '%c' from port %d (expected 'v' from %d)", c.got, c.from_port, c.port);
+    else LOG(whoname(who), "UDP", "PASS", "sendto + recvfrom(src_addr) from a leader-owned datagram socket");
+out:
+    close(c.cs); close(ls);
+}
+
+/* ---------- probe STORM: many threads, every one with its own socket calls at the same time ---------- */
+#define STORM_THREADS 3
+#define STORM_ITERS   20
+enum { S_SOCKET, S_BIND, S_LISTEN, S_CONNECT, S_ACCEPT, S_N };
+static const char *st_name[S_N] = { "socket", "bind", "listen", "connect", "accept" };
+static pthread_t storm_t[STORM_THREADS];
+static pthread_mutex_t st_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t st_cv = PTHREAD_COND_INITIALIZER;
+static int st_gen, st_done, st_stop, st_port;
+static int st_cnt[S_N], st_first[S_N];
+
+static void st_fail(int step, int err)
+{
+    __sync_fetch_and_add(&st_cnt[step], 1);
+    __sync_val_compare_and_swap(&st_first[step], 0, err);
+}
+
+static void storm_loop(void)
+{
+    int i;
+    for (i = 0; i < STORM_ITERS; i++) {
+        struct sockaddr_in a = addr_of(__sync_fetch_and_add(&st_port, 1));
+        int ls, cs = -1, as = -1;
+
+        ls = socket(AF_INET, SOCK_STREAM, 0);
+        if (ls < 0) { st_fail(S_SOCKET, errno); continue; }
+        if (bind(ls, (struct sockaddr *)&a, sizeof(a)) < 0) { st_fail(S_BIND, errno); goto closeall; }
+        if (listen(ls, 4) < 0) { st_fail(S_LISTEN, errno); goto closeall; }
+        cs = socket(AF_INET, SOCK_STREAM, 0);
+        if (cs < 0) { st_fail(S_SOCKET, errno); goto closeall; }
+        if (connect(cs, (struct sockaddr *)&a, sizeof(a)) < 0) { st_fail(S_CONNECT, errno); goto closeall; }
+        as = accept(ls, NULL, NULL);
+        if (as < 0) st_fail(S_ACCEPT, errno);
+closeall:
+        if (as >= 0) close(as);
+        if (cs >= 0) close(cs);
+        close(ls);
+    }
+}
+
+static void *storm_main(void *unused)
+{
+    int seen = 0;
+    (void)unused;
+    pthread_mutex_lock(&st_lock);
+    for (;;) {
+        while (!st_stop && st_gen == seen) pthread_cond_wait(&st_cv, &st_lock);
+        if (st_stop) break;
+        seen = st_gen;
+        pthread_mutex_unlock(&st_lock);
+        storm_loop();
+        pthread_mutex_lock(&st_lock);
+        st_done++;
+        pthread_cond_broadcast(&st_cv);
+    }
+    pthread_mutex_unlock(&st_lock);
+    return NULL;
+}
+
+static void probe_storm(void)
+{
+    int s, total = 0, off = 0;
+    char msg[256] = "";
+
+    memset(st_cnt, 0, sizeof(st_cnt)); memset(st_first, 0, sizeof(st_first));
+    st_port = g_port;
+    g_port += (STORM_THREADS + 1) * STORM_ITERS + 8;
+
+    pthread_mutex_lock(&st_lock);
+    st_done = 0; st_gen++;
+    pthread_cond_broadcast(&st_cv);
+    pthread_mutex_unlock(&st_lock);
+
+    storm_loop();                                    /* the leader takes part */
+
+    pthread_mutex_lock(&st_lock);
+    while (st_done < STORM_THREADS) pthread_cond_wait(&st_cv, &st_lock);
+    pthread_mutex_unlock(&st_lock);
+
+    for (s = 0; s < S_N; s++) {
+        total += st_cnt[s];
+        if (st_cnt[s])
+            off += snprintf(msg + off, sizeof(msg) - off, "%s x%d (first: %s) ", st_name[s], st_cnt[s], strerror(st_first[s]));
+    }
+    if (total) LOG("ALL", "STORM", "FAIL", "%s", msg);
+    else LOG("ALL", "STORM", "PASS", "%d threads x %d iterations of socket+bind+listen+connect+accept", STORM_THREADS + 1, STORM_ITERS);
+}
+
 /* ---------- probes PRCTL / RLIM ---------- */
 struct simple_ctx { int rc, err; long v; };
 
@@ -272,6 +416,8 @@ int main(int argc, char **argv)
 
     g_port = argc > 3 ? atoi(argv[3]) : 39500;
     pthread_create(&w, NULL, worker_main, NULL);
+    for (r = 0; r < STORM_THREADS; r++)
+        pthread_create(&storm_t[r], NULL, storm_main, NULL);
     pthread_create(&d, NULL, watchdog, NULL);
     pthread_mutex_lock(&mb_lock);
     while (!worker_tid) pthread_cond_wait(&mb_cv, &mb_lock);
@@ -285,14 +431,18 @@ int main(int argc, char **argv)
         for (who = 0; who <= 1; who++) {          /* leader first (control), then the non-leader */
             probe_net(who);              wd_progress++;
             probe_ghost(who);            wd_progress++;
+            probe_udp(who);              wd_progress++;
             probe_simple(who, "PRCTL", do_prctl, 0); wd_progress++;
             probe_simple(who, "RLIM", do_rlim, 1);   wd_progress++;
             probe_inotify(who);          wd_progress++;
         }
+        probe_storm();                   wd_progress++;   /* all threads at once */
         if (r < rounds) sleep(interval);
     }
     pthread_mutex_lock(&mb_lock); mb_stop = 1; pthread_cond_broadcast(&mb_cv); pthread_mutex_unlock(&mb_lock);
     pthread_join(w, NULL);
+    pthread_mutex_lock(&st_lock); st_stop = 1; pthread_cond_broadcast(&st_cv); pthread_mutex_unlock(&st_lock);
+    for (r = 0; r < STORM_THREADS; r++) pthread_join(storm_t[r], NULL);
     printf("thrsocktest: %d FAIL(s)\n", g_fails);
     return g_fails;
 }

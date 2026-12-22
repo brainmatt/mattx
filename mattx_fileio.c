@@ -3395,6 +3395,7 @@ static void mattx_socket_kworker(struct work_struct *work) {
 
     memset(&reply, 0, sizeof(reply));
     reply.orig_pid = ctx->req.orig_pid;
+    reply.req_id = ctx->req.req_id;         // the ticket of the thread that waits for this socket (0 = legacy)
 
     // Strip non-type flags for sock_create, but keep them for the file!
     int type = ctx->req.type & SOCK_TYPE_MASK;
@@ -3464,7 +3465,9 @@ static void handle_sys_socket_req(struct mattx_link *link, struct mattx_header *
         
         if (ctx) {
             INIT_WORK(&ctx->work, mattx_socket_kworker);
-            memcpy(&ctx->req, req, sizeof(*req));
+            // A request of a Surrogate that is older than the req_id has no such field: it is a legacy request (req_id 0)
+            memset(&ctx->req, 0, sizeof(ctx->req));
+            memcpy(&ctx->req, req, min_t(size_t, hdr->length, sizeof(*req)));
             ctx->target_node = hdr->sender_id;
             
             mattx_dbg("[RPC] Dispatching SOCKET_REQ to Kworker...\n");
@@ -3489,6 +3492,7 @@ static void mattx_bind_kworker(struct work_struct *work) {
 
     memset(&reply, 0, sizeof(reply));
     reply.orig_pid = ctx->req.orig_pid;
+    reply.req_id = ctx->req.req_id;         // the ticket of the thread that waits for this bind (0 = legacy)
 
     if (file) {
         struct socket *sock = sock_from_file(file);
@@ -3515,7 +3519,9 @@ static void handle_sys_bind_req(struct mattx_link *link, struct mattx_header *hd
         struct mattx_bind_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
         if (ctx) {
             INIT_WORK(&ctx->work, mattx_bind_kworker);
-            memcpy(&ctx->req, req, sizeof(*req));
+            // A request of a Surrogate that is older than the req_id has no such field: it is a legacy request (req_id 0)
+            memset(&ctx->req, 0, sizeof(ctx->req));
+            memcpy(&ctx->req, req, min_t(size_t, hdr->length, sizeof(*req)));
             ctx->target_node = hdr->sender_id;
             
             mattx_dbg("[RPC] Dispatching BIND_REQ to Kworker...\n");
@@ -3818,6 +3824,29 @@ static void handle_sys_fsync_reply(struct mattx_link *link, struct mattx_header 
 }
 
 static void handle_sys_socket_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+    // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
+    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot below.
+    if (payload && hdr->length >= sizeof(struct mattx_sys_socket_reply) &&
+        ((struct mattx_sys_socket_reply *)payload)->req_id) {
+        struct mattx_sys_socket_reply *reply = (struct mattx_sys_socket_reply *)payload;
+        // The ticket's result is the new remote FD, or -errno
+        long retval = reply->error ? reply->error : (reply->remote_fd >= 0 ? reply->remote_fd : -EIO);
+
+        mattx_dbg("[RPC] Received SOCKET_REPLY for Orig PID %u req %u. Remote FD: %d, error %d\n",
+                  reply->orig_pid, reply->req_id, reply->remote_fd, reply->error);
+        if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, retval, NULL, 0)) {
+            mattx_dbg("[RPC] SOCKET_REPLY req %u: nobody waits for it any more\n", reply->req_id);
+            // The thread gave up for good (dead link, killed) and nobody will ever claim the socket the
+            // home node created for it: close the orphaned FD there instead of leaking it.
+            if (reply->error == 0 && reply->remote_fd >= 0) {
+                struct mattx_sys_close_req close_req = { .orig_pid = reply->orig_pid, .remote_fd = reply->remote_fd };
+
+                mattx_comm_send(link, MATTX_MSG_SYS_CLOSE_REQ, &close_req, sizeof(close_req));
+            }
+        }
+        return;
+    }
+
     if (payload) {
         struct mattx_sys_socket_reply *reply = (struct mattx_sys_socket_reply *)payload;
         int i;
@@ -3891,6 +3920,7 @@ static void mattx_listen_kworker(struct work_struct *work) {
 
     memset(&reply, 0, sizeof(reply));
     reply.orig_pid = ctx->req.orig_pid;
+    reply.req_id = ctx->req.req_id;         // the ticket of the thread that waits for this listen (0 = legacy)
 
     if (file) {
         struct socket *sock = sock_from_file(file);
@@ -3917,7 +3947,9 @@ static void handle_sys_listen_req(struct mattx_link *link, struct mattx_header *
         struct mattx_listen_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
         if (ctx) {
             INIT_WORK(&ctx->work, mattx_listen_kworker);
-            memcpy(&ctx->req, req, sizeof(*req));
+            // A request of a Surrogate that is older than the req_id has no such field: it is a legacy request (req_id 0)
+            memset(&ctx->req, 0, sizeof(ctx->req));
+            memcpy(&ctx->req, req, min_t(size_t, hdr->length, sizeof(*req)));
             ctx->target_node = hdr->sender_id;
             
             mattx_dbg("[RPC] Dispatching LISTEN_REQ to Kworker...\n");
@@ -3952,6 +3984,40 @@ static void handle_sys_generic_int_reply(struct mattx_link *link, struct mattx_h
     }
 }
 
+
+static void handle_sys_bind_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+    // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
+    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot of the generic int reply.
+    if (payload && hdr->length >= sizeof(struct mattx_sys_bind_reply) &&
+        ((struct mattx_sys_bind_reply *)payload)->req_id) {
+        struct mattx_sys_bind_reply *reply = (struct mattx_sys_bind_reply *)payload;
+
+        mattx_dbg("[RPC] Received BIND_REPLY for Orig PID %u req %u. Error: %d\n", reply->orig_pid, reply->req_id, reply->error);
+        // Nothing to clean up if the thread gave up: a bound socket simply stays bound on the home node
+        if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0))
+            mattx_dbg("[RPC] BIND_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
+        return;
+    }
+
+    handle_sys_generic_int_reply(link, hdr, payload);
+}
+
+static void handle_sys_listen_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+    // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
+    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot of the generic int reply.
+    if (payload && hdr->length >= sizeof(struct mattx_sys_listen_reply) &&
+        ((struct mattx_sys_listen_reply *)payload)->req_id) {
+        struct mattx_sys_listen_reply *reply = (struct mattx_sys_listen_reply *)payload;
+
+        mattx_dbg("[RPC] Received LISTEN_REPLY for Orig PID %u req %u. Error: %d\n", reply->orig_pid, reply->req_id, reply->error);
+        // Nothing to clean up if the thread gave up: a listening socket simply keeps listening on the home node
+        if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0))
+            mattx_dbg("[RPC] LISTEN_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
+        return;
+    }
+
+    handle_sys_generic_int_reply(link, hdr, payload);
+}
 
 // === DATA PLANE: SENDTO ===
 /*
@@ -5072,7 +5138,7 @@ struct mattx_epoll_ctl_ctx {
 
 
 static void mattx_epoll_ctl_fail(struct mattx_epoll_ctl_ctx *ctx, int err) {
-    struct mattx_sys_bind_reply reply;  // {orig_pid, error}, the layout the callback answers with
+    struct mattx_sys_int_reply reply;   // {orig_pid, error}, the layout the callback answers with
 
     memset(&reply, 0, sizeof(reply));
     reply.orig_pid = ctx->req.orig_pid;
@@ -5092,7 +5158,7 @@ static void mattx_epoll_ctl_cb(struct callback_head *cb) {
     struct pt_regs *task_regs = task_pt_regs(current); // We are the Deputy!
     struct pt_regs regs;
     int ret = -EFAULT;
-    struct mattx_sys_bind_reply reply;  // {orig_pid, error} for handle_sys_generic_int_reply (not the connect reply: it carries a req_id now)
+    struct mattx_sys_int_reply reply;   // {orig_pid, error} for handle_sys_generic_int_reply (not the connect reply: it carries a req_id now)
 
     // --- THE USER-SPACE SCRATCHPAD HACK ---
     // x86_64 has a 128-byte "red zone" below the stack pointer.
@@ -15942,9 +16008,9 @@ void mattx_fileio_init_handlers(void) {
     mattx_register_handler(MATTX_MSG_SYS_CONNECT_REQ, handle_sys_connect_req);
     mattx_register_handler(MATTX_MSG_SYS_CONNECT_REPLY, handle_sys_connect_reply);
     mattx_register_handler(MATTX_MSG_SYS_BIND_REQ, handle_sys_bind_req);
-    mattx_register_handler(MATTX_MSG_SYS_BIND_REPLY, handle_sys_generic_int_reply);
+    mattx_register_handler(MATTX_MSG_SYS_BIND_REPLY, handle_sys_bind_reply);
     mattx_register_handler(MATTX_MSG_SYS_LISTEN_REQ, handle_sys_listen_req);
-    mattx_register_handler(MATTX_MSG_SYS_LISTEN_REPLY, handle_sys_generic_int_reply);
+    mattx_register_handler(MATTX_MSG_SYS_LISTEN_REPLY, handle_sys_listen_reply);
     mattx_register_handler(MATTX_MSG_SYS_SEND_REQ, handle_sys_send_req);
     mattx_register_handler(MATTX_MSG_SYS_SEND_REPLY, handle_sys_send_reply);
     mattx_register_handler(MATTX_MSG_SYS_RECV_REQ, handle_sys_recv_req);

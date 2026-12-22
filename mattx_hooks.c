@@ -4752,10 +4752,11 @@ struct socket_kretprobe_data {
 static struct kretprobe socket_kprobe;
 
 static int entry_handler_socket(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
     struct socket_kretprobe_data *data = (struct socket_kretprobe_data *)ri->data;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io) return 0; 
+    // By TGID, like the registry lookup of the ret handler: a socket() from a non-leader thread of the Surrogate
+    // must be proxied too (it used to create a plain local socket on this node, outside of the single system image).
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io) return 0;
 
     data->domain = (int)regs->di;
     data->type = (int)regs->si;
@@ -4765,6 +4766,131 @@ static int entry_handler_socket(struct kretprobe_instance *ri, struct pt_regs *r
     return 0;
 }
 
+/*
+ * socket() whose socket must live on the home node: the thread that called it waits for the reply on its
+ * own ticket, in a task_work that runs when the (sabotaged) syscall returns to user mode. Same pattern as
+ * accept(), which also returns a new FD: only this thread sleeps, the reply is matched by req_id (the old
+ * path froze the whole process and answered through ONE slot per process: two threads creating a socket at
+ * the same time got each other's FD).
+ *
+ * The thread allocates the FD natively in its OWN fd table (get_unused_fd_flags + fd_install: the lowest free
+ * FD, fd table expansion, RLIMIT_NOFILE and O_CLOEXEC are handled by the kernel) and installs the proxy file
+ * the home node's socket is behind. If the thread gives up (a freeze or a signal) the wait still hands back
+ * the socket when the home node had already created it; the reply of a thread that is gone for good makes the
+ * reply handler close the orphaned socket at the home node.
+ */
+struct mattx_socket_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int domain;
+    int type;
+    int protocol;
+};
+
+// Tells the home node to close a socket it created for us but that we cannot hand to the application
+static void mattx_socket_tw_close_remote(struct mattx_socket_tw *tw, int remote_fd)
+{
+    struct mattx_sys_close_req close_req = { .orig_pid = tw->orig_pid, .remote_fd = remote_fd };
+    struct mattx_link *link = READ_ONCE(cluster_map[tw->home_node]);
+
+    if (link)
+        mattx_comm_send(link, MATTX_MSG_SYS_CLOSE_REQ, &close_req, sizeof(close_req));
+}
+
+static void mattx_socket_tw_fn(struct callback_head *cb) {
+    struct mattx_socket_tw *tw = container_of(cb, struct mattx_socket_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_socket_req req;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    // The reply carries no data: the new remote FD or the error is the result
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.orig_pid = tw->orig_pid;
+    req.domain = tw->domain;
+    req.type = tw->type;
+    req.protocol = tw->protocol;
+    req.req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: socket(domain=%d, type=0x%x) as req %u, sleeping on its own ticket...\n", current->pid, tw->domain, tw->type, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_SOCKET_REQ, &req, sizeof(req)) < 0) {
+        // Never sleep for a reply to a request that was never sent
+        mattx_dbg("[RPC] Thread %d: SOCKET_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    // Interrupted (signal, freeze of a migration or recall)? The wait cancels the request and still
+    // hands back the socket if the home node had already created it; otherwise we return -EINTR.
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
+        ret = t->retval;
+
+        if (ret >= 0) {
+            // The home node created the socket and injected it as FD 'remote_fd': build the proxy FD
+            int remote_fd = ret;
+            struct mattx_fake_fd_info *fd_info;
+            struct file *fake_file;
+            int local_fd;
+
+            fd_info = kmalloc(sizeof(*fd_info), GFP_KERNEL);
+            if (!fd_info) {
+                mattx_socket_tw_close_remote(tw, remote_fd);
+                ret = -ENOMEM;
+                goto done;
+            }
+            fd_info->home_node = tw->home_node;
+            fd_info->orig_pid = tw->orig_pid;
+            fd_info->remote_fd = remote_fd;
+
+            // The same ghost file the old path installed (O_RDWR, positional flags, ghost inode_operations)
+            fake_file = anon_inode_getfile("mattx_vfs_proxy", &mattx_fops, fd_info, O_RDWR);
+            mattx_proxy_allow_positional(fake_file);
+            if (IS_ERR(fake_file)) {
+                ret = PTR_ERR(fake_file);
+                kfree(fd_info);
+                mattx_socket_tw_close_remote(tw, remote_fd);
+                goto done;
+            }
+            mattx_ghost_install_iops(fake_file);
+
+            local_fd = get_unused_fd_flags((tw->type & SOCK_CLOEXEC) ? O_CLOEXEC : 0);
+            if (local_fd < 0) {
+                fput(fake_file);                // its release closes the remote FD at the home node
+                ret = local_fd;
+                goto done;
+            }
+
+            fd_install(local_fd, fake_file);
+            ret = local_fd;
+            mattx_dbg("[RPC] Illusion Complete! Mapped New Remote FD %d to Local FD %d (socket, thread %d)\n", remote_fd, local_fd, current->pid);
+        }
+    }
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);       // nothing created and interrupted: restart
+    kfree(tw);
+}
+
 static int ret_handler_socket(struct kretprobe_instance *ri, struct pt_regs *regs) {
     pid_t my_pid = current->pid;
     struct socket_kretprobe_data *data = (struct socket_kretprobe_data *)ri->data;
@@ -4772,14 +4898,14 @@ static int ret_handler_socket(struct kretprobe_instance *ri, struct pt_regs *reg
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io) return 0;
+    // By TGID, like the entry hook and the registry lookup below
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node;
             orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; 
             break;
         }
     }
@@ -4795,8 +4921,43 @@ static int ret_handler_socket(struct kretprobe_instance *ri, struct pt_regs *reg
             return 0;
         }
 
+        if (real_task_work_add) {
+            struct mattx_socket_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+            if (tw) {
+                init_task_work(&tw->cb, mattx_socket_tw_fn);
+                tw->orig_pid = orig_pid;
+                tw->home_node = home_node;
+                tw->domain = data->domain;
+                tw->type = data->type;
+                tw->protocol = data->protocol;
+
+                mattx_dbg("[HOOK] Intercepted socket(domain=%d). Thread %d waits on its own ticket...\n", data->domain, my_pid);
+                // The sabotaged call returns an error; the task_work overwrites it with the real result.
+                regs->ax = -EINTR;
+
+                if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+                    kfree(tw);
+                    regs->ax = -EAGAIN;     // not the sabotaged error / the -EINTR placeholder: the application may retry
+                }
+            } else {
+                regs->ax = -ENOMEM;         // not the sabotaged error
+            }
+            return 0;
+        }
+
+        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the rpc
+        // worker polls the per-guest slot). The home node answers with req_id 0 then.
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
         if (rpc) {
+            spin_lock(&guest_lock);
+            for (i = 0; i < guest_count; i++) {
+                if (guest_registry[i].local_pid == current->tgid) {
+                    guest_registry[i].rpc_done = false;
+                    break;
+                }
+            }
+            spin_unlock(&guest_lock);
+
             INIT_WORK(&rpc->work, mattx_rpc_worker);
             rpc->local_pid = my_pid;
             rpc->orig_pid = orig_pid;
@@ -4810,7 +4971,7 @@ static int ret_handler_socket(struct kretprobe_instance *ri, struct pt_regs *reg
             // Fake an O_RDWR open so mattx_vfs_proxy is fully featured
             rpc->flags = O_RDWR;
 
-            mattx_dbg("[HOOK] Intercepted socket(domain=%d). Freezing Surrogate %d and escaping to Workqueue...\n", data->domain, my_pid);
+            mattx_dbg("[HOOK] Intercepted socket(domain=%d). Freezing Surrogate %d and escaping to Workqueue (fallback)...\n", data->domain, my_pid);
             
             send_sig(SIGSTOP, current, 0);
             schedule_work(&rpc->work);
@@ -4832,10 +4993,11 @@ struct connect_kretprobe_data {
 static struct kretprobe connect_kprobe;
 
 static int entry_handler_connect(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
     struct connect_kretprobe_data *data = (struct connect_kretprobe_data *)ri->data;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io) return 0; 
+    // By TGID, like the registry lookup below: a call from a non-leader thread of the Surrogate must be proxied too
+    // (a thread pool serves its connections from many threads; the ticket of this call belongs to this one thread).
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io) return 0;
 
     data->fd = (int)regs->di;
     data->addrlen = (int)regs->dx;
@@ -4933,7 +5095,9 @@ static int ret_handler_connect(struct kretprobe_instance *ri, struct pt_regs *re
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
+    // By TGID, like the registry lookup below: a call from a non-leader thread of the Surrogate must be proxied too
+    // (a thread pool serves its connections from many threads; the ticket of this call belongs to this one thread).
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -4969,8 +5133,12 @@ static int ret_handler_connect(struct kretprobe_instance *ri, struct pt_regs *re
                 // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
                 regs->ax = -EINTR;
 
-                if (real_task_work_add(current, &tw->cb, TWA_RESUME))
+                if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
                     kfree(tw);
+                    regs->ax = -EAGAIN;     // not the sabotaged -EBADF / the -EINTR placeholder: the application may retry
+                }
+            } else {
+                regs->ax = -ENOMEM;         // not the sabotaged -EBADF
             }
             return 0;
         }
@@ -5012,10 +5180,11 @@ static int ret_handler_connect(struct kretprobe_instance *ri, struct pt_regs *re
 static struct kretprobe bind_kprobe;
 
 static int entry_handler_bind(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
     struct connect_kretprobe_data *data = (struct connect_kretprobe_data *)ri->data;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io) return 0; 
+    // By TGID, like the registry lookup of the ret handler: a bind() from a non-leader thread of the Surrogate
+    // must be proxied too
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io) return 0;
 
     data->fd = (int)regs->di;
     data->addrlen = (int)regs->dx;
@@ -5032,6 +5201,77 @@ static int entry_handler_bind(struct kretprobe_instance *ri, struct pt_regs *reg
     return 0;
 }
 
+/*
+ * bind() on a socket that lives on the home node: the thread that called it waits for the reply on its own
+ * ticket, in a task_work that runs when the (sabotaged) syscall returns to user mode. Same pattern as
+ * connect(): only this thread sleeps, the reply is matched by req_id (the old path froze the whole process
+ * and answered through ONE slot per process).
+ *
+ * The home node binds in its kworker and answers at once. If the wait is interrupted (a freeze, a signal) the
+ * CANCEL still hands back the real result of a bind the home node had already done, so the restart of the
+ * call never binds twice (that would answer EINVAL for a bind that worked).
+ */
+struct mattx_bind_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;
+    int addrlen;
+    struct sockaddr_storage addr;
+};
+
+static void mattx_bind_tw_fn(struct callback_head *cb) {
+    struct mattx_bind_tw *tw = container_of(cb, struct mattx_bind_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_bind_req req;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    // The reply carries no data: only the result
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.orig_pid = tw->orig_pid;
+    req.fd = tw->remote_fd;
+    req.addrlen = min_t(int, tw->addrlen, sizeof(req.addr));
+    memcpy(&req.addr, &tw->addr, req.addrlen);
+    req.req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: bind(fd=%d) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_BIND_REQ, &req, sizeof(req)) < 0) {
+        // Never sleep for a reply to a request that was never sent
+        mattx_dbg("[RPC] Thread %d: BIND_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
+        ret = t->retval;
+
+    mattx_dbg("[RPC] Illusion Complete! bind() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);       // nothing was bound and the wait was interrupted: restart
+    kfree(tw);
+}
+
 static int ret_handler_bind(struct kretprobe_instance *ri, struct pt_regs *regs) {
     pid_t my_pid = current->pid;
     struct connect_kretprobe_data *data = (struct connect_kretprobe_data *)ri->data;
@@ -5039,14 +5279,14 @@ static int ret_handler_bind(struct kretprobe_instance *ri, struct pt_regs *regs)
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
+    // By TGID, like the entry hook and the registry lookup below
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node;
             orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; 
             break;
         }
     }
@@ -5062,8 +5302,43 @@ static int ret_handler_bind(struct kretprobe_instance *ri, struct pt_regs *regs)
             return 0;
         }
 
+        if (real_task_work_add) {
+            struct mattx_bind_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+            if (tw) {
+                init_task_work(&tw->cb, mattx_bind_tw_fn);
+                tw->orig_pid = orig_pid;
+                tw->home_node = home_node;
+                tw->remote_fd = data->remote_fd;
+                tw->addrlen = data->addrlen;
+                memcpy(&tw->addr, &data->addr, data->addrlen);
+
+                mattx_dbg("[HOOK] Intercepted bind(fd=%d). Thread %d waits on its own ticket...\n", data->fd, my_pid);
+                // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
+                regs->ax = -EINTR;
+
+                if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+                    kfree(tw);
+                    regs->ax = -EAGAIN;     // not the sabotaged -EBADF / the -EINTR placeholder: the application may retry
+                }
+            } else {
+                regs->ax = -ENOMEM;         // not the sabotaged -EBADF
+            }
+            return 0;
+        }
+
+        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the rpc
+        // worker polls the per-guest slot). The home node answers with req_id 0 then.
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
         if (rpc) {
+            spin_lock(&guest_lock);
+            for (i = 0; i < guest_count; i++) {
+                if (guest_registry[i].local_pid == current->tgid) {
+                    guest_registry[i].rpc_done = false;
+                    break;
+                }
+            }
+            spin_unlock(&guest_lock);
+
             INIT_WORK(&rpc->work, mattx_rpc_worker);
             rpc->local_pid = my_pid;
             rpc->orig_pid = orig_pid;
@@ -5074,7 +5349,7 @@ static int ret_handler_bind(struct kretprobe_instance *ri, struct pt_regs *regs)
             rpc->addrlen = data->addrlen;
             memcpy(&rpc->addr, &data->addr, data->addrlen);
 
-            mattx_dbg("[HOOK] Intercepted bind(fd=%d). Freezing Surrogate %d...\n", data->fd, my_pid);
+            mattx_dbg("[HOOK] Intercepted bind(fd=%d). Freezing Surrogate %d (fallback)...\n", data->fd, my_pid);
             send_sig(SIGSTOP, current, 0);
             schedule_work(&rpc->work);
         }
@@ -5094,10 +5369,11 @@ struct listen_kretprobe_data {
 static struct kretprobe listen_kprobe;
 
 static int entry_handler_listen(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
     struct listen_kretprobe_data *data = (struct listen_kretprobe_data *)ri->data;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io) return 0; 
+    // By TGID, like the registry lookup of the ret handler: a listen() from a non-leader thread of the Surrogate
+    // must be proxied too
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io) return 0;
 
     data->fd = (int)regs->di;
     data->backlog = (int)regs->si;
@@ -5108,6 +5384,73 @@ static int entry_handler_listen(struct kretprobe_instance *ri, struct pt_regs *r
     return 0;
 }
 
+/*
+ * listen() on a socket that lives on the home node: the thread that called it waits for the reply on its own
+ * ticket, in a task_work that runs when the (sabotaged) syscall returns to user mode. Same pattern as bind()
+ * and connect(): only this thread sleeps, the reply is matched by req_id.
+ *
+ * A repeated listen() is harmless (it only changes the backlog), and an interrupted wait still gets the real
+ * result of a listen the home node had already done from the CANCEL.
+ */
+struct mattx_listen_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;
+    int backlog;
+};
+
+static void mattx_listen_tw_fn(struct callback_head *cb) {
+    struct mattx_listen_tw *tw = container_of(cb, struct mattx_listen_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_listen_req req;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    // The reply carries no data: only the result
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.orig_pid = tw->orig_pid;
+    req.fd = tw->remote_fd;
+    req.backlog = tw->backlog;
+    req.req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: listen(fd=%d, backlog %d) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, tw->backlog, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_LISTEN_REQ, &req, sizeof(req)) < 0) {
+        // Never sleep for a reply to a request that was never sent
+        mattx_dbg("[RPC] Thread %d: LISTEN_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
+        ret = t->retval;
+
+    mattx_dbg("[RPC] Illusion Complete! listen() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);       // nothing was done and the wait was interrupted: restart
+    kfree(tw);
+}
+
 static int ret_handler_listen(struct kretprobe_instance *ri, struct pt_regs *regs) {
     pid_t my_pid = current->pid;
     struct listen_kretprobe_data *data = (struct listen_kretprobe_data *)ri->data;
@@ -5115,14 +5458,14 @@ static int ret_handler_listen(struct kretprobe_instance *ri, struct pt_regs *reg
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
+    // By TGID, like the entry hook and the registry lookup below
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node;
             orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; 
             break;
         }
     }
@@ -5138,8 +5481,42 @@ static int ret_handler_listen(struct kretprobe_instance *ri, struct pt_regs *reg
             return 0;
         }
 
+        if (real_task_work_add) {
+            struct mattx_listen_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+            if (tw) {
+                init_task_work(&tw->cb, mattx_listen_tw_fn);
+                tw->orig_pid = orig_pid;
+                tw->home_node = home_node;
+                tw->remote_fd = data->remote_fd;
+                tw->backlog = data->backlog;
+
+                mattx_dbg("[HOOK] Intercepted listen(fd=%d). Thread %d waits on its own ticket...\n", data->fd, my_pid);
+                // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
+                regs->ax = -EINTR;
+
+                if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+                    kfree(tw);
+                    regs->ax = -EAGAIN;     // not the sabotaged -EBADF / the -EINTR placeholder: the application may retry
+                }
+            } else {
+                regs->ax = -ENOMEM;         // not the sabotaged -EBADF
+            }
+            return 0;
+        }
+
+        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the rpc
+        // worker polls the per-guest slot). The home node answers with req_id 0 then.
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
         if (rpc) {
+            spin_lock(&guest_lock);
+            for (i = 0; i < guest_count; i++) {
+                if (guest_registry[i].local_pid == current->tgid) {
+                    guest_registry[i].rpc_done = false;
+                    break;
+                }
+            }
+            spin_unlock(&guest_lock);
+
             INIT_WORK(&rpc->work, mattx_rpc_worker);
             rpc->local_pid = my_pid;
             rpc->orig_pid = orig_pid;
@@ -5149,7 +5526,7 @@ static int ret_handler_listen(struct kretprobe_instance *ri, struct pt_regs *reg
             rpc->remote_fd = data->remote_fd;
             rpc->backlog = data->backlog;
 
-            mattx_dbg("[HOOK] Intercepted listen(fd=%d). Freezing Surrogate %d...\n", data->fd, my_pid);
+            mattx_dbg("[HOOK] Intercepted listen(fd=%d). Freezing Surrogate %d (fallback)...\n", data->fd, my_pid);
             send_sig(SIGSTOP, current, 0);
             schedule_work(&rpc->work);
         }
@@ -5173,10 +5550,11 @@ struct sendto_kretprobe_data {
 static struct kretprobe sendto_kprobe;
 
 static int entry_handler_sendto(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
     struct sendto_kretprobe_data *data = (struct sendto_kretprobe_data *)ri->data;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io) return 0; 
+    // By TGID, like the registry lookup below: a call from a non-leader thread of the Surrogate must be proxied too
+    // (a thread pool serves its connections from many threads; the ticket of this call belongs to this one thread).
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io) return 0;
 
     data->fd = (int)regs->di;
     data->buff = (void __user *)regs->si;
@@ -5335,7 +5713,9 @@ static int ret_handler_sendto(struct kretprobe_instance *ri, struct pt_regs *reg
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
+    // By TGID, like the registry lookup below: a call from a non-leader thread of the Surrogate must be proxied too
+    // (a thread pool serves its connections from many threads; the ticket of this call belongs to this one thread).
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -5374,8 +5754,12 @@ static int ret_handler_sendto(struct kretprobe_instance *ri, struct pt_regs *reg
                 // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
                 regs->ax = -EINTR;
 
-                if (real_task_work_add(current, &tw->cb, TWA_RESUME))
+                if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
                     kfree(tw);
+                    regs->ax = -EAGAIN;     // not the sabotaged -EBADF / the -EINTR placeholder: the application may retry
+                }
+            } else {
+                regs->ax = -ENOMEM;         // not the sabotaged -EBADF
             }
             return 0;
         }
@@ -5428,10 +5812,11 @@ struct recvfrom_kretprobe_data {
 static struct kretprobe recvfrom_kprobe;
 
 static int entry_handler_recvfrom(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
     struct recvfrom_kretprobe_data *data = (struct recvfrom_kretprobe_data *)ri->data;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io) return 0; 
+    // By TGID, like the registry lookup below: a call from a non-leader thread of the Surrogate must be proxied too
+    // (a thread pool serves its connections from many threads; the ticket of this call belongs to this one thread).
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io) return 0;
 
     data->fd = (int)regs->di;
     data->ubuf = (void __user *)regs->si;
@@ -5611,7 +5996,9 @@ static int ret_handler_recvfrom(struct kretprobe_instance *ri, struct pt_regs *r
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
+    // By TGID, like the registry lookup below: a call from a non-leader thread of the Surrogate must be proxied too
+    // (a thread pool serves its connections from many threads; the ticket of this call belongs to this one thread).
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -5650,8 +6037,12 @@ static int ret_handler_recvfrom(struct kretprobe_instance *ri, struct pt_regs *r
                 // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
                 regs->ax = -EINTR;
 
-                if (real_task_work_add(current, &tw->cb, TWA_RESUME))
+                if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
                     kfree(tw);
+                    regs->ax = -EAGAIN;     // not the sabotaged -EBADF / the -EINTR placeholder: the application may retry
+                }
+            } else {
+                regs->ax = -ENOMEM;         // not the sabotaged -EBADF
             }
             return 0;
         }
@@ -5704,10 +6095,11 @@ struct accept_kretprobe_data {
 static struct kretprobe accept_kprobe;
 
 static int entry_handler_accept(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
     struct accept_kretprobe_data *data = (struct accept_kretprobe_data *)ri->data;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io) return 0; 
+    // By TGID, like the registry lookup below: a call from a non-leader thread of the Surrogate must be proxied too
+    // (a thread pool serves its connections from many threads; the ticket of this call belongs to this one thread).
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io) return 0;
 
     data->fd = (int)regs->di;
     data->upeer_sockaddr = (struct sockaddr __user *)regs->si;
@@ -5871,7 +6263,9 @@ static int ret_handler_accept(struct kretprobe_instance *ri, struct pt_regs *reg
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(my_pid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
+    // By TGID, like the registry lookup below: a call from a non-leader thread of the Surrogate must be proxied too
+    // (a thread pool serves its connections from many threads; the ticket of this call belongs to this one thread).
+    if (!is_guest_process(current->tgid) || !config_migrate_network_io || !data->is_wormhole_fd) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -5908,8 +6302,12 @@ static int ret_handler_accept(struct kretprobe_instance *ri, struct pt_regs *reg
                 // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
                 regs->ax = -EINTR;
 
-                if (real_task_work_add(current, &tw->cb, TWA_RESUME))
+                if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
                     kfree(tw);
+                    regs->ax = -EAGAIN;     // not the sabotaged -EBADF / the -EINTR placeholder: the application may retry
+                }
+            } else {
+                regs->ax = -ENOMEM;         // not the sabotaged -EBADF
             }
             return 0;
         }

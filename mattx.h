@@ -1073,12 +1073,14 @@ struct mattx_sys_socket_req {
     int domain;
     int type;
     int protocol;
+    u32 req_id; // ticket id: matches the reply to the one thread that waits for it (0 = legacy SIGSTOP path)
 };
 
 struct mattx_sys_socket_reply {
     u32 orig_pid;
     int remote_fd;
     int error;
+    u32 req_id; // echo of the request's ticket id (0 = legacy reply)
 };
 
 struct mattx_sys_connect_req {
@@ -1100,9 +1102,17 @@ struct mattx_sys_bind_req {
     u32 fd;
     struct sockaddr_storage addr;
     int addrlen;
+    u32 req_id; // ticket id: matches the reply to the one thread that waits for it (0 = legacy SIGSTOP path)
 };
 
 struct mattx_sys_bind_reply {
+    u32 orig_pid;
+    int error;
+    u32 req_id; // echo of the request's ticket id (0 = legacy reply)
+};
+
+// A reply that is only {orig_pid, error}: the layout handle_sys_generic_int_reply reads (epoll_ctl answers with it)
+struct mattx_sys_int_reply {
     u32 orig_pid;
     int error;
 };
@@ -1111,11 +1121,13 @@ struct mattx_sys_listen_req {
     u32 orig_pid;
     u32 fd;
     int backlog;
+    u32 req_id; // ticket id: matches the reply to the one thread that waits for it (0 = legacy SIGSTOP path)
 };
 
 struct mattx_sys_listen_reply {
     u32 orig_pid;
     int error;
+    u32 req_id; // echo of the request's ticket id (0 = legacy reply)
 };
 
 // Send/Recv Payloads ---
