@@ -27,6 +27,9 @@
  * current interest list travels home behind the return blueprint and the home node builds a FRESH instance from it
  * (a moved instance has no other user at home, so nothing points at the old one). Closed there: closed here. Items
  * of files that exist only on the target are dropped. If anything fails, the original stays as it was.
+ *
+ * BORN HERE (0085, step 5a): an instance the application created on the target goes home the same way. There is no
+ * original, so it is only built and put at its fd numbers. If that fails, the instance is lost.
  */
 
 #include "mattx.h"
@@ -394,7 +397,7 @@ void mattx_ep_restore(struct task_struct *stub, const struct mattx_migration_req
 
 /* ------------------------------------------------ RECALL (0084) ------------------------------------------------ */
 
-// One remembered instance of the frozen Surrogate @task, appended to @dst + *used
+// One instance of the frozen Surrogate (remembered, or born here), appended to @dst + *used
 static void mattx_epr_pack_one(struct files_struct *files, struct file *ep, u32 origin, u32 orig_pid, char *buf,
                                u32 *seen, u8 *dst, size_t *used, u32 *total_items, u32 *count)
 {
@@ -403,8 +406,8 @@ static void mattx_epr_pack_one(struct files_struct *files, struct file *ep, u32 
     struct mattx_ep_item it;
     size_t pos;
     struct fdtable *fdt;
-    u32 i, nseen = 0, dropped = 0;
-    bool too_many = false;
+    u32 i, nseen = 0, dropped = 0, label = origin;
+    bool too_many = false, born = origin == MATTX_EPR_BORN;
     char *p = buf;
     int got;
 
@@ -422,11 +425,16 @@ static void mattx_epr_pack_one(struct files_struct *files, struct file *ep, u32 
         inst.nfds++;
     }
     spin_unlock(&files->file_lock);
+    if (born) {
+        if (!inst.nfds)
+            return;
+        label = fds[0].fd;
+    }
     if (too_many)
         goto keep;
-    // our two references (the record and the caller) come on top of the fds
-    if (inst.nfds && file_count(ep) > inst.nfds + 2)
-        printk(KERN_WARNING "MattX:[RETURN] epoll fd %u is shared with another process here (forked after the migration?): only this process's view goes home\n", origin);
+    // our references (the caller's, and the record's if there is one) come on top of the fds
+    if (inst.nfds && file_count(ep) > inst.nfds + (born ? 1 : 2))
+        printk(KERN_WARNING "MattX:[RETURN] epoll fd %u is shared with another process here (forked after the migration?): only this process's view goes home\n", label);
 
     pos = *used + sizeof(inst) + (size_t)inst.nfds * sizeof(fds[0]);
     if (inst.nfds) {
@@ -459,7 +467,7 @@ static void mattx_epr_pack_one(struct files_struct *files, struct file *ep, u32 
 
             if (!at_home) {
                 mattx_dbg("[RETURN] 0084: epoll fd %u: item fd %u is dropped (a file of this node, or its number was reused)\n",
-                          origin, it.tfd);
+                          label, it.tfd);
                 dropped++;
                 continue;
             }
@@ -475,10 +483,44 @@ static void mattx_epr_pack_one(struct files_struct *files, struct file *ep, u32 
     *used = pos;
     *total_items += inst.nitems;
     (*count)++;
-    mattx_dbg("[RETURN] 0084: epoll fd %u goes home: %u fd(s), %u item(s), %u dropped\n", origin, inst.nfds, inst.nitems, dropped);
+    mattx_dbg("[RETURN] 0084: epoll fd %u goes home: %u fd(s), %u item(s), %u dropped%s\n", label, inst.nfds, inst.nitems, dropped,
+              born ? " (0085: born here)" : "");
     return;
 keep:
-    printk(KERN_WARNING "MattX:[RETURN] epoll fd %u cannot be written back: home keeps it as it was at the migration\n", origin);
+    if (born)
+        printk(KERN_WARNING "MattX:[RETURN] epoll fd %u was created here and cannot be sent home: it is lost\n", label);
+    else
+        printk(KERN_WARNING "MattX:[RETURN] epoll fd %u cannot be written back: home keeps it as it was at the migration\n", origin);
+}
+
+// 0085: the next instance in @files at or after *fd that is not one of @known and was not met at a lower fd. Held.
+static struct file *mattx_epr_next_born(struct files_struct *files, u32 *fd, struct file **known, u32 nknown)
+{
+    struct file *ep = NULL;
+    struct fdtable *fdt;
+    u32 i, k;
+
+    spin_lock(&files->file_lock);
+    fdt = files_fdtable(files);
+    for (i = *fd; i < fdt->max_fds && i < MAX_CARRY_FDS; i++) {
+        struct file *f = rcu_dereference_raw(fdt->fd[i]);
+
+        if (!f || !mattx_is_eventpoll(f))
+            continue;
+        for (k = 0; k < nknown && known[k] != f; k++)
+            ;
+        if (k < nknown)
+            continue;
+        for (k = 0; k < i && rcu_dereference_raw(fdt->fd[k]) != f; k++)
+            ;
+        if (k < i)                              // a dup: it went with the lower number
+            continue;
+        ep = get_file(f);
+        break;
+    }
+    spin_unlock(&files->file_lock);
+    *fd = i + 1;
+    return ep;
 }
 
 // Surrogate side of a recall, @task frozen. Always writes a header; returns the bytes used (<= MATTX_EPR_EXT_MAX).
@@ -501,15 +543,29 @@ size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_nod
     }
     spin_unlock(&mattx_ep_moved_lock);
 
-    if (n && task->files && real_get_epoll_tfile) {
+    if (task->files && real_get_epoll_tfile) {
         buf = kvmalloc(MATTX_EP_SHOW_BUF, GFP_KERNEL);
         seen = kvmalloc_array(MATTX_EP_MAX_ITEMS, sizeof(*seen), GFP_KERNEL);
     }
     for (i = 0; i < n; i++) {
         if (buf && seen)
             mattx_epr_pack_one(task->files, eps[i], origin[i], orig_pid, buf, seen, dst, &used, &total_items, &hdr.count);
-        fput(eps[i]);
     }
+    // 0085: what is left in the table was created here (@eps stays held until this is done)
+    if (buf && seen) {
+        u32 fd = 0;
+        struct file *ep;
+
+        while ((ep = mattx_epr_next_born(task->files, &fd, eps, n)) != NULL) {
+            if (hdr.count < MATTX_EP_MAX_INST)
+                mattx_epr_pack_one(task->files, ep, MATTX_EPR_BORN, orig_pid, buf, seen, dst, &used, &total_items, &hdr.count);
+            else
+                printk(KERN_WARNING "MattX:[RETURN] more than %d epoll instances: the one at fd %u is lost\n", MATTX_EP_MAX_INST, fd - 1);
+            fput(ep);
+        }
+    }
+    for (i = 0; i < n; i++)
+        fput(eps[i]);
     kvfree(buf);
     kvfree(seen);
     memcpy(dst, &hdr, sizeof(hdr));
@@ -614,6 +670,32 @@ static void mattx_ep_drop_original(u32 origin, struct file *orig)
         filp_close(f, files);
 }
 
+// 0085: the Deputy's table may be smaller than the Surrogate's: dup2() grows it. current->files is the Deputy's table.
+static int mattx_ep_grow_table(int fd, u32 top)
+{
+    struct files_struct *files = current->files;
+    struct pt_regs regs;
+    u32 max_fds;
+    long ret;
+
+    spin_lock(&files->file_lock);
+    max_fds = files_fdtable(files)->max_fds;
+    spin_unlock(&files->file_lock);
+    if (top < max_fds)
+        return 0;
+    if (top >= MAX_CARRY_FDS || !real_sys_dup2)
+        return -EMFILE;
+    memset(&regs, 0, sizeof(regs));
+    regs.di = fd;
+    regs.si = top;                              // beyond the table, so nothing is there
+    ret = real_sys_dup2(&regs);
+    if (ret < 0)
+        return ret;
+    close_fd(top);
+    return 0;
+}
+
+// @orig: the file to replace, NULL for an instance born on the target (0085)
 static int mattx_ep_sync_one(const struct mattx_epr_inst *inst, const u8 *fds, const u8 *items, struct file *orig)
 {
     struct files_struct *files = current->files;
@@ -621,26 +703,31 @@ static int mattx_ep_sync_one(const struct mattx_epr_inst *inst, const u8 *fds, c
     struct fdtable *fdt;
     struct file *ep;
     struct pt_regs regs;
-    u32 k, max_fds;
+    u32 k, top = 0, label = inst->origin;
     long tmp;
+    int ret;
 
     if (!inst->nfds) {                          // the application closed it
-        mattx_ep_drop_original(inst->origin, orig);
+        if (orig)
+            mattx_ep_drop_original(inst->origin, orig);
         return 0;
     }
-    spin_lock(&files->file_lock);
-    max_fds = files_fdtable(files)->max_fds;
-    spin_unlock(&files->file_lock);
     for (k = 0; k < inst->nfds; k++) {
         memcpy(&fd, fds + (size_t)k * sizeof(fd), sizeof(fd));
-        if (fd.fd >= max_fds || fd.fd >= MAX_CARRY_FDS)
-            return -EMFILE;
+        if (!k && !orig)
+            label = fd.fd;
+        top = max(top, fd.fd);
     }
 
     memset(&regs, 0, sizeof(regs));
     tmp = real_sys_epoll_create1(&regs);
     if (tmp < 0)
         return tmp;
+    ret = mattx_ep_grow_table(tmp, top);
+    if (ret) {
+        close_fd(tmp);
+        return ret;
+    }
 
     for (k = 0; k < inst->nitems; k++) {
         struct mattx_ep_item it;
@@ -662,7 +749,7 @@ static int mattx_ep_sync_one(const struct mattx_epr_inst *inst, const u8 *fds, c
         err = usable ? real_do_epoll_ctl(tmp, EPOLL_CTL_ADD, it.tfd, &ev, false) : -EBADF;
         if (err)
             printk(KERN_WARNING "MattX:[RECALL] epoll fd %u: fd %u could not be added (%d), the item is lost\n",
-                   inst->origin, it.tfd, err);
+                   label, it.tfd, err);
     }
 
     ep = fget(tmp);
@@ -670,7 +757,8 @@ static int mattx_ep_sync_one(const struct mattx_epr_inst *inst, const u8 *fds, c
     if (!ep)
         return -EBADF;
 
-    mattx_ep_drop_original(inst->origin, orig);
+    if (orig)
+        mattx_ep_drop_original(inst->origin, orig);
     for (k = 0; k < inst->nfds; k++) {
         struct file *old;
 
@@ -708,7 +796,7 @@ void mattx_ep_sync_apply(struct mattx_ep_sync *s, struct task_struct *deputy, co
     task_unlock(deputy);
 
     if (!p || !files || !fds_ok || !real_sys_epoll_create1 || !real_do_epoll_ctl || !real_put_files_struct) {
-        printk(KERN_WARNING "MattX:[RECALL] the epoll instances are NOT written back: they are as they were at the migration\n");
+        printk(KERN_WARNING "MattX:[RECALL] the epoll instances are NOT written back: they are as they were at the migration, those created on the target are lost\n");
     } else {
         task_lock(current);
         saved = current->files;
@@ -717,15 +805,24 @@ void mattx_ep_sync_apply(struct mattx_ep_sync *s, struct task_struct *deputy, co
 
         for (i = 0; i < hdr.count; i++) {
             struct mattx_epr_inst inst;
+            struct mattx_epr_fd first = { 0 };
+            bool born;
             int err;
 
             if (!mattx_epr_take(&p, end, &inst, &fds, &items))
                 break;
-            if (!s->orig[i])
+            born = inst.origin == MATTX_EPR_BORN;
+            if (!born && !s->orig[i])
                 continue;
+            if (born && inst.nfds)
+                memcpy(&first, fds, sizeof(first));
             err = mattx_ep_sync_one(&inst, fds, items, s->orig[i]);
-            if (err)
+            if (err && born)
+                printk(KERN_WARNING "MattX:[RECALL] epoll fd %u, created on the target, cannot be built here (%d): it is lost\n", first.fd, err);
+            else if (err)
                 printk(KERN_WARNING "MattX:[RECALL] epoll fd %u not written back (%d): it is as it was at the migration\n", inst.origin, err);
+            else if (born)
+                mattx_dbg("[RECALL] 0085: epoll fd %u, created on the target, is here: %u fd(s), %u item(s)\n", first.fd, inst.nfds, inst.nitems);
             else
                 mattx_dbg("[RECALL] 0084: epoll fd %u written back: %u fd(s), %u item(s)\n", inst.origin, inst.nfds, inst.nitems);
         }

@@ -2607,8 +2607,9 @@ size_t mattx_ep_pack_place(struct task_struct *task, void *dst, const char *tag)
  */
 #define MATTX_EPR_EXT_MAGIC 0x3052454dU     // "MER0"
 #define MATTX_EPR_MAX_FDS 8                 // of one instance (dup)
+#define MATTX_EPR_BORN 0xffffffffU          // 0085: created on the target, there is no original at home
 struct mattx_epr_inst {
-    u32 origin;         // the fd of the original at home
+    u32 origin;         // the fd of the original at home, or MATTX_EPR_BORN
     u32 nfds;           // 0: the application closed it
     u32 nitems;
 } __attribute__((packed));

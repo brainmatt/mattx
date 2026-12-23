@@ -8,6 +8,7 @@
  *
  *     ./epollmove -r [countdown]                        migrate, then recall when it says so (0084, step 4b)
  * It changes the moved instances while away and checks them at home. A forked child keeps one instance shared.
+ * It also creates an instance while away, which must come home too (0085, step 5a; steps 12-18).
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -107,6 +108,7 @@ static int recall_test(int countdown)
     socklen_t alen = sizeof(a);
     int hold[2], ls, cli, conn, cli2, conn2, cli3, conn3, efd, efd_c, efd_d, efd_e, late;
     int a_ep, c_ep, d_ep, d_dup, e_ep, i, eintr = 0, odd = 0;
+    int cli4, conn4, n_ep, n_dup, n_high = 200;
     struct epoll_event ev;
     pid_t child;
     char c;
@@ -165,6 +167,15 @@ static int recall_test(int countdown)
     late = eventfd(0, 0);                                /* born there: will be dropped */
     watch(a_ep, EPOLL_CTL_ADD, late, EPOLLIN);
     d_dup = dup(d_ep);
+    connect_pair(ls, &a, &cli4, &conn4);                 /* sockets made away live at home */
+    n_ep = epoll_create1(EPOLL_CLOEXEC);                 /* born there: must come home */
+    if (n_ep < 0)
+        die("born epoll");
+    watch(n_ep, EPOLL_CTL_ADD, conn4, EPOLLIN | EPOLLET);
+    watch(n_ep, EPOLL_CTL_ADD, cli, EPOLLIN);
+    n_dup = dup(n_ep);
+    if (n_dup < 0 || dup2(n_ep, n_high) != n_high)       /* a number the table at home may not have yet */
+        die("dup born epoll");
     close(c_ep);                                         /* last: nothing reuses the number */
     put8(efd_e);
     expect(e_ep, 0, efd_e, 3000, "1 away: the shared instance works");
@@ -207,6 +218,23 @@ static int recall_test(int countdown)
     conn3 = accept(ls, NULL, NULL);
     if (conn3 < 0)
         die("accept");
+
+    verdict("12 the instance born away is here, still close-on-exec", fcntl(n_ep, F_GETFD) == FD_CLOEXEC);
+    put1(cli4);
+    expect(n_ep, 1, conn4, 3000, "13 and watches a socket made away");
+    expect(n_ep, 1, -1, 1000, "14 edge-triggered");
+    take(conn4);
+    put1(conn);
+    expect(n_dup, 0, cli, 3000, "15 and an old socket, seen through its dup");
+    take(cli);
+    verdict("16 the dup at fd 200 is here", fcntl(n_high, F_GETFD) == 0);
+    watch(n_high, EPOLL_CTL_DEL, cli, 0);
+    put1(conn);
+    expect(n_ep, 0, -1, 1000, "17 and all numbers are one instance");
+    take(cli);
+    put1(cli4);
+    expect(n_high, 0, conn4, 3000, "18 which still works");
+    take(conn4);
 
     printf("epollmove -r: %d FAIL(s)\n", fails);
     return fails != 0;
