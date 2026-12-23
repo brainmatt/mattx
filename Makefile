@@ -46,7 +46,7 @@ ccflags-y += -DMATTX_HAVE_PTE_UFFD
 endif
 endif
 obj-m += mattx.o
-mattx-objs := mattx_main.o mattx_comm.o mattx_sched.o mattx_migr.o mattx_proc.o mattx_hooks.o mattx_import.o mattx_guest.o mattx_fileio.o
+mattx-objs := mattx_main.o mattx_comm.o mattx_sched.o mattx_migr.o mattx_proc.o mattx_hooks.o mattx_import.o mattx_guest.o mattx_fileio.o mattx_gpoll.o
 
 KDIR := /lib/modules/$(shell uname -r)/build
 KVER := $(shell uname -r)
@@ -56,7 +56,7 @@ PWD := $(shell pwd)
 CFLAGS_USER := -fPIE -pie -Wall -O2 $(shell pkg-config --cflags libnl-3.0 libnl-genl-3.0)
 LDFLAGS_USER := $(shell pkg-config --libs libnl-3.0 libnl-genl-3.0)
 
-all: module daemon stub migtest migtest2 migtest3 migtest4 servertestpoll servertestselect dfsatest epolltest threadtest threadtest2 threadtest_nofork dsmtest dsmstresstest dsmstresstest-debug dsmimagetest dsmimagetest-v1 dsmreadwritetest pipestorm mmaptest preadtest rebindtest recvflagstest thrsocktest
+all: module daemon stub migtest migtest2 migtest3 migtest4 servertestpoll servertestselect dfsatest epolltest threadtest threadtest2 threadtest_nofork dsmtest dsmstresstest dsmstresstest-debug dsmimagetest dsmimagetest-v1 dsmreadwritetest pipestorm mmaptest preadtest rebindtest recvflagstest thrsocktest pollwormhole
 
 module:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
@@ -89,6 +89,9 @@ servertestselect: bin/servertestselect.c
 
 dfsatest: bin/dfsatest.c
 	gcc -o bin/dfsatest bin/dfsatest.c
+
+pollwormhole: bin/pollwormhole.c
+	gcc -O2 -Wall -Wextra -o bin/pollwormhole bin/pollwormhole.c
 
 epolltest: bin/epolltest.c
 	gcc -o bin/epolltest bin/epolltest.c
@@ -141,7 +144,7 @@ thrsocktest: bin/thrsocktest.c
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
-	rm -f bin/migtest bin/migtest2 bin/migtest3 bin/migtest4 bin/servertestpoll bin/servertestselect bin/mattx-stub sbin/mattx-discd bin/dfsatest bin/epolltest bin/threadtest bin/threadtest2 bin/threadtest_nofork bin/dsmtest bin/dsmstresstest bin/dsmstresstest-debug bin/dsmimagetest bin/dsmreadwritetest bin/dsmimagetest-v1 bin/pipestorm bin/mmaptest bin/preadtest bin/rebindtest bin/recvflagstest bin/thrsocktest
+	rm -f bin/migtest bin/migtest2 bin/migtest3 bin/migtest4 bin/servertestpoll bin/servertestselect bin/mattx-stub sbin/mattx-discd bin/dfsatest bin/epolltest bin/threadtest bin/threadtest2 bin/threadtest_nofork bin/dsmtest bin/dsmstresstest bin/dsmstresstest-debug bin/dsmimagetest bin/dsmreadwritetest bin/dsmimagetest-v1 bin/pipestorm bin/mmaptest bin/preadtest bin/rebindtest bin/recvflagstest bin/thrsocktest bin/pollwormhole
 	rm -f mattxfs/Module.symvers
 
 install:

@@ -6454,6 +6454,7 @@ static void mattx_accept_tw_fn(struct callback_head *cb) {
     }
 
 done:
+    mattx_gpoll_consume(tw->orig_pid, tw->remote_fd, MATTX_POLL_IN_BITS);    // 0078
     mattx_ticket_del(t);
 out:
     regs->ax = mattx_ticket_errno(ret);       // 0037a: nothing accepted and interrupted: restart
@@ -7816,7 +7817,8 @@ static int entry_handler_epoll_create(struct kretprobe_instance *ri, struct pt_r
     struct epoll_create_kretprobe_data *data = (struct epoll_create_kretprobe_data *)ri->data;
     struct pt_regs *sys_regs = SYSCALL_REGS(regs);
     
-    data->is_guest = is_guest_process(current->tgid);
+    // 0078: with truthful ghost poll the Surrogate's own epoll can watch proxy FDs, so it is created natively
+    data->is_guest = is_guest_process(current->tgid) && !mattx_gpoll_enabled();
 
     if (data->is_guest) {
         // For epoll_create1, flags are in DI. For epoll_create, size is in DI.

@@ -338,6 +338,9 @@ enum mattx_msg_type {
     MATTX_MSG_SYS_GETCWD_REPLY,
     MATTX_MSG_VFS_STATFS_REQ,  // issue #67 (P3, Track M): statfs() / df of /mattxfs: the numbers of the home filesystem, ticket based
     MATTX_MSG_VFS_STATFS_REPLY,
+    MATTX_MSG_POLL_ARM,       // 0078: Surrogate -> home: watch a proxied file for bits not yet known
+    MATTX_MSG_POLL_EVENT,     // 0078: home -> Surrogate: the watched file shows these bits
+    MATTX_MSG_POLL_DISARM,    // 0078: Surrogate -> home: the proxy FD is gone
 };
 
 struct mattx_header {
@@ -1698,6 +1701,33 @@ struct mattx_fake_fd_info {
     u32 orig_pid;
     u32 remote_fd;
 };
+
+// 0078: truthful ghost poll (mattx_gpoll.c)
+struct mattx_poll_arm {
+    u32 orig_pid;
+    u32 remote_fd;
+    u32 watch_id;
+    u32 seq;
+    u32 have;           // poll bits the Surrogate already knows
+};
+struct mattx_poll_event {
+    u32 watch_id;
+    u32 seq;
+    u32 mask;
+};
+struct mattx_poll_disarm {
+    u32 watch_id;
+};
+#define MATTX_POLL_IN_BITS  (EPOLLIN | EPOLLRDNORM | EPOLLRDBAND | EPOLLPRI | EPOLLERR)
+#define MATTX_POLL_OUT_BITS (EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND | EPOLLERR)
+bool mattx_gpoll_enabled(void);
+__poll_t mattx_gpoll_poll(struct file *file, struct poll_table_struct *wait);
+void mattx_gpoll_consume(u32 orig_pid, u32 remote_fd, __poll_t bits);
+void mattx_gpoll_release(struct file *file);
+void mattx_gpoll_node_gone(int node);
+void mattx_gpoll_init(void);
+void mattx_gpoll_exit(void);
+struct file *mattx_get_deputy_file(u32 orig_pid, int remote_fd);
 
 /*
  * An anon_inode file never gets FMODE_PREAD / FMODE_PWRITE (only do_dentry_open() sets them), so pread64() / pwrite64()

@@ -1758,9 +1758,19 @@ static bool mattx_iter_is_positional(struct kiocb *iocb, bool write)
     return iocb->ki_pos != iocb->ki_filp->f_pos;
 }
 
+static void mattx_fake_consume(struct file *file, __poll_t bits)
+{
+    struct mattx_fake_fd_info *fd_info = file->private_data;
+
+    if (fd_info)
+        mattx_gpoll_consume(fd_info->orig_pid, fd_info->remote_fd, bits);
+}
+
 static ssize_t mattx_fake_read(struct file *file, char __user *buf, size_t count, loff_t *pos) {
     bool positional = mattx_scalar_is_positional(file, pos, false);
     ssize_t ret = mattx_fake_read_one(file->private_data, count, positional, positional ? *pos : 0, buf, NULL);
+
+    mattx_fake_consume(file, MATTX_POLL_IN_BITS);
 
     if (ret > 0 && pos)
         *pos += ret; // Advance the file position!
@@ -1778,6 +1788,7 @@ static ssize_t mattx_fake_read_iter(struct kiocb *iocb, struct iov_iter *to)
     if (!iov_iter_count(to))
         return 0;
     ret = mattx_fake_read_one(file->private_data, iov_iter_count(to), positional, iocb->ki_pos, NULL, to);
+    mattx_fake_consume(file, MATTX_POLL_IN_BITS);
     if (ret > 0)
         iocb->ki_pos += ret;
     return ret;
@@ -1915,6 +1926,7 @@ static ssize_t mattx_fake_write(struct file *file, const char __user *buf, size_
 
     ret = mattx_wormhole_write(fd_info->orig_pid, fd_info->home_node, fd_info->remote_fd, buf, count,
                                positional, positional ? *pos : 0);
+    mattx_fake_consume(file, MATTX_POLL_OUT_BITS);
     if (ret > 0 && pos)
         *pos += ret;
     return ret;
@@ -1933,6 +1945,7 @@ static ssize_t mattx_fake_write_iter(struct kiocb *iocb, struct iov_iter *from)
         return -EIO;
     ret = mattx_wormhole_write_iter(fd_info->orig_pid, fd_info->home_node, fd_info->remote_fd, from,
                                     positional, positional ? iocb->ki_pos : 0);
+    mattx_fake_consume(file, MATTX_POLL_OUT_BITS);
     if (ret > 0)
         iocb->ki_pos += ret;
     return ret;
@@ -1941,6 +1954,8 @@ static ssize_t mattx_fake_write_iter(struct kiocb *iocb, struct iov_iter *from)
 static int mattx_fake_release(struct inode *inode, struct file *file) {
     struct mattx_fake_fd_info *fd_info = file->private_data;
     struct mattx_sys_close_req req;
+
+    mattx_gpoll_release(file);      // 0078: DISARM goes out before the CLOSE
 
     if (fd_info) {
         bool is_migrating = false;
@@ -1983,6 +1998,12 @@ static int mattx_fake_release(struct inode *inode, struct file *file) {
 // When the app actually tries to read/write, our Kprobes will intercept it
 // and do the real blocking over the TCP Wormhole!
 static __poll_t mattx_fake_poll(struct file *file, struct poll_table_struct *wait) {
+    struct mattx_fake_fd_info *fd_info = file->private_data;
+
+    // 0078 (prototype): tell the truth. MattXFS export slots are regular files, they stay "always ready".
+    if (mattx_gpoll_enabled() && fd_info && fd_info->remote_fd < MATTX_MFS_FD_BASE)
+        return mattx_gpoll_poll(file, wait);
+
     return EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP;
 }
 
@@ -2077,12 +2098,17 @@ static void mattx_queue_wait_work(struct work_struct *work) {
 }
 
 // Called first thing in mattx_exit(): tell the waiters to leave.
+struct file *mattx_get_deputy_file(u32 orig_pid, int remote_fd) {
+    return mattx_get_remote_file(orig_pid, remote_fd);
+}
+
 void mattx_fileio_waiters_stop(void) {
     WRITE_ONCE(mattx_unloading, true);
 }
 
 // Called once nothing can queue a waiter any more (the receiver threads are gone).
 void mattx_fileio_waiters_destroy(void) {
+    mattx_gpoll_exit();                     // 0078: drops the watches and the files they hold
     if (mattx_dsm_wq) {
         destroy_workqueue(mattx_dsm_wq);    // drains the Data Bombs that are still queued
         mattx_dsm_wq = NULL;
@@ -16035,6 +16061,7 @@ static void handle_vfs_fallocate_reply(struct mattx_link *link, struct mattx_hea
  */
 void mattx_vfs_node_gone(int node_id)
 {
+    mattx_gpoll_node_gone(node_id);    // 0078
     int i, n = 0;
 
     if (node_id < 0 || node_id >= MAX_NODES || node_id == my_node_id)

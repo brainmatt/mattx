@@ -329,12 +329,14 @@ static int __init mattx_init(void) {
     mattx_migr_init_handlers();
     mattx_guest_init_handlers();
     mattx_fileio_init_handlers();
+    mattx_gpoll_init();
 
     balancer_thread = kthread_run(mattx_balancer_loop, NULL, "mattx_balancer");
     listener_thread = kthread_run(mattx_listener_loop, NULL, "mattx_listener");
     dsm_sweeper_thread = kthread_run(mattx_dsm_sweeper_loop, NULL, "mattx_sweeper");
     if (IS_ERR(balancer_thread) || IS_ERR(listener_thread) || IS_ERR(dsm_sweeper_thread)) {
         mattx_hooks_exit(); 
+        mattx_gpoll_exit();
         genl_unregister_family(&mattx_genl_family);
         return -ENOMEM;
     }
