@@ -50,6 +50,8 @@ mattx_sys_recvmsg_fn real_sys_recvmsg = NULL;
 mattx_sys_epoll_create1_fn real_sys_epoll_create1 = NULL;
 mattx_sys_epoll_ctl_fn real_sys_epoll_ctl = NULL;
 mattx_sys_epoll_wait_fn real_sys_epoll_wait = NULL;
+mattx_do_epoll_ctl_fn real_do_epoll_ctl = NULL;           // 0082
+mattx_get_epoll_tfile_fn real_get_epoll_tfile = NULL;     // 0082: needs CONFIG_KCMP
 
 // file-io resolvers
 mattx_sys_dup_fn real_sys_dup = NULL;
@@ -107,6 +109,20 @@ static void mattx_resolve_hidden_symbols(void) {
         real_task_work_add = (mattx_task_work_add_fn)kp.addr;
         unregister_kprobe(&kp);
         // mattx_dbg("[MIGR] Hacker Magic: Resolved task_work_add at %p\n", real_task_work_add);
+    }
+
+    // 0082: epoll move
+    memset(&kp, 0, sizeof(kp));
+    kp.symbol_name = "do_epoll_ctl";
+    if (register_kprobe(&kp) == 0) {
+        real_do_epoll_ctl = (mattx_do_epoll_ctl_fn)kp.addr;
+        unregister_kprobe(&kp);
+    }
+    memset(&kp, 0, sizeof(kp));
+    kp.symbol_name = "get_epoll_tfile_raw_ptr";
+    if (register_kprobe(&kp) == 0) {
+        real_get_epoll_tfile = (mattx_get_epoll_tfile_fn)kp.addr;
+        unregister_kprobe(&kp);
     }
 
     // 2. epoll_create1
@@ -1562,7 +1578,8 @@ size_t mattx_fd_pack_place(struct task_struct *task, u32 orig_pid, void *dst, co
 
 // Finds the fd extension: it follows the FPU extension, and the signal extension if there is one (every length is
 // checked against the message). On success *hdr is its header and *body points at the entries.
-static bool mattx_fd_ext_find(const struct mattx_migration_req *req, size_t req_len, struct mattx_fd_ext_hdr *hdr, const u8 **body)
+// What follows the signal extension (the fd extension of a return, the epoll extension of a migration), or NULL
+const u8 *mattx_ext_after_sig(const struct mattx_migration_req *req, size_t req_len)
 {
     const u8 *base = (const u8 *)req, *p, *end = base + req_len;
     struct mattx_fpu_ext_hdr fh;
@@ -1575,36 +1592,44 @@ static bool mattx_fd_ext_find(const struct mattx_migration_req *req, size_t req_
           + (size_t)req->file_count * sizeof(struct mattx_vma_file)
           + (size_t)req->fdfile_count * sizeof(struct mattx_fd_file);
     if (off > req_len || req_len - off < sizeof(fh))
-        return false;
+        return NULL;
     memcpy(&fh, base + off, sizeof(fh));
     if (fh.magic != MATTX_FPU_EXT_MAGIC || fh.count > MAX_GANG_THREADS)
-        return false;
+        return NULL;
 
     p = base + off + sizeof(fh);
     for (i = 0; i < fh.count; i++) {            // skip the FPU images
         if ((size_t)(end - p) < sizeof(ent))
-            return false;
+            return NULL;
         memcpy(&ent, p, sizeof(ent));
         p += sizeof(ent);
         if (ent.size > (size_t)(end - p))
-            return false;
+            return NULL;
         p += ent.size;
     }
 
     if ((size_t)(end - p) < sizeof(sh))
-        return false;
+        return NULL;
     memcpy(&sh, p, sizeof(sh));
     if (sh.magic == MATTX_SIG_EXT_MAGIC) {      // skip the signal extension (it is missing if the sigaction table was unreadable)
         size_t sig_len;
 
         if (sh.nthreads > MAX_GANG_THREADS)
-            return false;
+            return NULL;
         sig_len = sizeof(sh) + MATTX_SIG_COUNT * sizeof(struct mattx_sig_ext_act) + (size_t)sh.nthreads * sizeof(struct mattx_sig_ext_thr);
         if ((size_t)(end - p) < sig_len)
-            return false;
+            return NULL;
         p += sig_len;
     }
+    return p;
+}
 
+static bool mattx_fd_ext_find(const struct mattx_migration_req *req, size_t req_len, struct mattx_fd_ext_hdr *hdr, const u8 **body)
+{
+    const u8 *end = (const u8 *)req + req_len, *p = mattx_ext_after_sig(req, req_len);
+
+    if (!p)
+        return false;
     if ((size_t)(end - p) < sizeof(*hdr))
         return false;
     memcpy(hdr, p, sizeof(*hdr));
@@ -1755,6 +1780,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
                        + (MAX_FILE_VMAS * sizeof(struct mattx_vma_file))       // 0032: file table behind vmas[]
                        + (MAX_CARRY_FDS * sizeof(struct mattx_fd_file))              // 0035: fd table behind the file table
                        + MATTX_SIG_EXT_MAX                                     // 0044: the signal extension behind the FPU extension
+                       + MATTX_EP_EXT_MAX                                      // 0082: the epoll extension behind the signal extension
                        + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
     
     // FIX: Use kvzalloc to prevent fragmentation failures!
@@ -2021,6 +2047,9 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
 
     // 0044: the signal dispositions and blocked masks go right behind the FPU images (the stub is never sent them)
     actual_payload_size += mattx_sig_pack_place(&sigpack, task, (char *)req + actual_payload_size, "EXTRACT");
+
+    // 0082: the epoll instances that move to the target (the stub is never sent them either)
+    actual_payload_size += mattx_ep_pack_place(task, (char *)req + actual_payload_size, "EXTRACT");
 
     // FIX: Use kvfree and kvmalloc!
     if (local_migration_req) kvfree(local_migration_req);

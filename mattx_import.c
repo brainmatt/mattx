@@ -625,6 +625,9 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                 mattx_dbg("[IMPORT] Successfully injected %u Fake FDs (%d of them opened natively, the rest proxies)!\n",
                           pending_migration->fd_count, rb_done);
             }
+            // 0082: swap the Ghosts of the movable epoll instances for native ones (the stub is still stopped)
+            mattx_ep_restore(hijacked_stub_task, pending_migration, pending_migration_len);
+
             for (j = 0; rb && j < rb_n; j++) {
                 if (rb[j])
                     fput(rb[j]);                        // an entry whose fd is not in open_fds[]: never installed

@@ -574,6 +574,31 @@ struct mattx_fd_ext_ent {
 } __attribute__((packed));
 #define MATTX_FD_EXT_MAX (sizeof(struct mattx_fd_ext_hdr) + MAX_CARRY_FDS * sizeof(struct mattx_fd_ext_ent))
 
+/*
+ * 0082: THE EPOLL EXTENSION of the FORWARD blueprint (mattx_epmove.c): the epoll instances that move to the target.
+ *
+ *   [ ... | FPU extension | signal extension | struct mattx_ep_ext_hdr | count x (struct mattx_ep_inst | items) ]
+ */
+#define MATTX_EP_EXT_MAGIC 0x3050454dU      // "MEP0"
+#define MATTX_EP_MAX_INST 32
+#define MATTX_EP_MAX_ITEMS 2048             // of all instances together
+struct mattx_ep_ext_hdr {
+    u32 magic;
+    u32 count;
+} __attribute__((packed));
+struct mattx_ep_inst {
+    u32 fd;
+    u32 cloexec;
+    u32 nitems;
+} __attribute__((packed));
+struct mattx_ep_item {
+    u32 tfd;
+    u32 events;
+    u64 data;
+} __attribute__((packed));
+#define MATTX_EP_EXT_MAX (sizeof(struct mattx_ep_ext_hdr) + MATTX_EP_MAX_INST * sizeof(struct mattx_ep_inst) + \
+                          MATTX_EP_MAX_ITEMS * sizeof(struct mattx_ep_item))
+
 
 
 struct mattx_page_header {
@@ -2566,6 +2591,15 @@ extern mattx_sys_fcntl_fn real_sys_fcntl;
 // the Deputy for the whole (possibly long) lock wait with it; without it F_SETLKW stays on the legacy path.
 typedef void (*mattx_put_files_struct_fn)(struct files_struct *files);
 extern mattx_put_files_struct_fn real_put_files_struct;
+
+// 0082: epoll move (mattx_epmove.c)
+typedef int (*mattx_do_epoll_ctl_fn)(int epfd, int op, int fd, struct epoll_event *epds, bool nonblock);
+typedef struct file *(*mattx_get_epoll_tfile_fn)(struct file *file, int tfd, unsigned long toff);
+extern mattx_do_epoll_ctl_fn real_do_epoll_ctl;
+extern mattx_get_epoll_tfile_fn real_get_epoll_tfile;
+const u8 *mattx_ext_after_sig(const struct mattx_migration_req *req, size_t req_len);
+size_t mattx_ep_pack_place(struct task_struct *task, void *dst, const char *tag);
+void mattx_ep_restore(struct task_struct *stub, const struct mattx_migration_req *req, size_t req_len);
 
 typedef long (*mattx_sys_ioctl_fn)(const struct pt_regs *regs);
 extern mattx_sys_ioctl_fn real_sys_ioctl;
