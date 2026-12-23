@@ -1643,12 +1643,59 @@ static bool mattx_fd_ext_find(const struct mattx_migration_req *req, size_t req_
 }
 
 /*
+ * 0086: makes slot @top exist in @files, the fd table of a Deputy (the caller holds a reference). The kernel's own
+ * expand_files() is not exported, so the table is borrowed and dup2() grows it. Numbers from MATTX_MFS_FD_BASE on
+ * mean MattXFS files and are refused. May sleep.
+ */
+int mattx_files_grow(struct files_struct *files, u32 top)
+{
+    struct files_struct *saved;
+    struct pt_regs regs;
+    long tmp, ret = 0;
+    u32 max_fds;
+
+    spin_lock(&files->file_lock);
+    max_fds = files_fdtable(files)->max_fds;
+    spin_unlock(&files->file_lock);
+    if (top < max_fds)
+        return 0;
+    if (top >= MATTX_MFS_FD_BASE || !real_sys_dup2 || !real_sys_epoll_create1)
+        return -EMFILE;
+
+    task_lock(current);
+    saved = current->files;
+    current->files = files;
+    task_unlock(current);
+
+    memset(&regs, 0, sizeof(regs));
+    tmp = real_sys_epoll_create1(&regs);       // any file will do as the source of the dup2()
+    if (tmp < 0) {
+        ret = tmp;
+    } else {
+        if (tmp != top) {
+            regs.di = tmp;
+            regs.si = top;                     // beyond the table, so nothing is there
+            ret = real_sys_dup2(&regs);
+            if (ret >= 0)
+                close_fd(top);
+        }
+        close_fd(tmp);
+    }
+
+    task_lock(current);
+    current->files = saved;
+    task_unlock(current);
+    return ret < 0 ? ret : 0;
+}
+
+/*
  * Home node, the Deputy is stopped: moves the Deputy's files to the numbers the application uses. Entry k says "the file
  * the Deputy has at remote_fd is the application's fd local_fd". All the files are taken out of their old slots first,
  * then put into the new ones, so any permutation works (swaps, cycles). A file that is not there any more (its slot is
  * empty) is skipped. What sits in a target slot and is not one of the moved files is a number the application does
- * not know (it would have been closed by the application): it is closed, like dup2() does. All or nothing: if one
- * target is beyond the Deputy's table (it cannot be grown from here) nothing is moved and a warning says so.
+ * not know (it would have been closed by the application): it is closed, like dup2() does. A target beyond the
+ * Deputy's table grows it first (0086). All or nothing: if one target still does not fit, nothing is moved and a
+ * warning says so.
  * The Surrogate is gone and its ghost files are shielded, so nobody uses the old numbers any more.
  */
 bool mattx_fd_restore_table(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len, const char *tag)
@@ -1660,6 +1707,8 @@ bool mattx_fd_restore_table(struct task_struct *deputy, const struct mattx_migra
     const u8 *body;
     u32 k, moved = 0, missing = 0, closed = 0;
     bool ok = true;
+    struct files_struct *files;
+    u32 top = 0;
 
     if (!mattx_fd_ext_find(req, req_len, &hdr, &body)) {
         printk_ratelimited(KERN_WARNING "MattX:[%s] WARNING: the blueprint carries no fd table: the Deputy's fd numbers are NOT reconciled with the Surrogate's\n", tag);
@@ -1671,6 +1720,25 @@ bool mattx_fd_restore_table(struct task_struct *deputy, const struct mattx_migra
     }
     if (!deputy->files)
         return false;
+
+    // 0086: the Surrogate may use higher numbers than the Deputy's table has room for
+    for (k = 0; k < hdr.count; k++) {
+        memcpy(&e, body + (size_t)k * sizeof(e), sizeof(e));
+        if (e.local_fd < MATTX_MFS_FD_BASE)
+            top = max(top, e.local_fd);
+    }
+    task_lock(deputy);
+    files = deputy->files;
+    if (files)
+        atomic_inc(&files->count);
+    task_unlock(deputy);
+    if (files && real_put_files_struct) {
+        int err = mattx_files_grow(files, top);
+
+        if (err)
+            printk(KERN_WARNING "MattX:[%s] the Deputy's fd table could not be grown to fd %u (%d)\n", tag, top, err);
+        real_put_files_struct(files);
+    }
 
     mv = kcalloc(hdr.count, sizeof(*mv), GFP_KERNEL);
     displaced = kcalloc(hdr.count, sizeof(*displaced), GFP_KERNEL);

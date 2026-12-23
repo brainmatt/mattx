@@ -3306,34 +3306,58 @@ static void mattx_dup_kworker(struct work_struct *work) {
         struct task_struct *deputy = NULL;
         rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
         
-        if (deputy && deputy->files) {
-            spin_lock(&deputy->files->file_lock);
-            struct fdtable *fdt = files_fdtable(deputy->files);
-            int target_fd = ctx->req.new_local_fd;
-            
-            if (target_fd < 0) { // Dynamic dup()
-                // 0061: F_DUPFD(_CLOEXEC) wants the lowest free slot >= its argument, exactly like the Surrogate's own pick
-                int min_fd = (ctx->req.min_fd > 3 && ctx->req.min_fd < (u32)INT_MAX) ? (int)ctx->req.min_fd : 3;
+        struct files_struct *files = NULL;
 
-                for (int j = min_fd; j < fdt->max_fds; j++) {
-                    if (!rcu_dereference_raw(fdt->fd[j])) { target_fd = j; break; }
+        if (deputy) {
+            task_lock(deputy);
+            files = deputy->files;
+            if (files)
+                atomic_inc(&files->count);
+            task_unlock(deputy);
+        }
+        if (files && real_put_files_struct) {
+            int target_fd = ctx->req.new_local_fd;
+            // 0061: F_DUPFD(_CLOEXEC) wants the lowest free slot >= its argument, exactly like the Surrogate's own pick
+            int min_fd = (ctx->req.min_fd > 3 && ctx->req.min_fd < (u32)INT_MAX) ? (int)ctx->req.min_fd : 3;
+            struct fdtable *fdt;
+            u32 want;
+
+            // 0086: a dup2() target, or a free slot for dup(), may lie beyond the Deputy's table: grow it first
+            spin_lock(&files->file_lock);
+            fdt = files_fdtable(files);
+            if (target_fd >= 0) {
+                want = target_fd;
+            } else {
+                for (want = min_fd; want < fdt->max_fds && rcu_dereference_raw(fdt->fd[want]); want++)
+                    ;
+            }
+            spin_unlock(&files->file_lock);
+
+            if (!mattx_files_grow(files, want)) {
+                spin_lock(&files->file_lock);
+                fdt = files_fdtable(files);
+                if (target_fd < 0) { // Dynamic dup()
+                    for (int j = min_fd; j < fdt->max_fds && j < MATTX_MFS_FD_BASE; j++) {
+                        if (!rcu_dereference_raw(fdt->fd[j])) { target_fd = j; break; }
+                    }
                 }
+
+                if (target_fd >= 0 && target_fd < fdt->max_fds) {
+                    file_to_close = rcu_dereference_raw(fdt->fd[target_fd]); // In case dup2 overwrites an existing FD!
+                    rcu_assign_pointer(fdt->fd[target_fd], file);
+                    __set_bit(target_fd, fdt->open_fds);
+                    // 0055b: dup()/dup2() clear the close_on_exec bit of the slot, F_DUPFD_CLOEXEC sets it
+                    if (ctx->req.cloexec) __set_bit(target_fd, fdt->close_on_exec);
+                    else __clear_bit(target_fd, fdt->close_on_exec);
+                    get_file(file); // Increment refcount for the new FD slot!
+                    new_fd = target_fd;
+                }
+                spin_unlock(&files->file_lock);
+
+                // Safely close the overwritten file OUTSIDE the spinlock!
+                if (file_to_close) fput(file_to_close);
             }
-            
-            if (target_fd >= 0 && target_fd < fdt->max_fds) {
-                file_to_close = rcu_dereference_raw(fdt->fd[target_fd]); // In case dup2 overwrites an existing FD!
-                rcu_assign_pointer(fdt->fd[target_fd], file);
-                __set_bit(target_fd, fdt->open_fds);
-                // 0055b: dup()/dup2() clear the close_on_exec bit of the slot, F_DUPFD_CLOEXEC sets it
-                if (ctx->req.cloexec) __set_bit(target_fd, fdt->close_on_exec);
-                else __clear_bit(target_fd, fdt->close_on_exec);
-                get_file(file); // Increment refcount for the new FD slot!
-                new_fd = target_fd;
-            }
-            spin_unlock(&deputy->files->file_lock);
-            
-            // Safely close the overwritten file OUTSIDE the spinlock!
-            if (file_to_close) fput(file_to_close); 
+            real_put_files_struct(files);
         }
         if (deputy) put_task_struct(deputy);
         fput(file); // Release the reference we got from mattx_get_remote_file

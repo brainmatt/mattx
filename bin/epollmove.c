@@ -9,6 +9,7 @@
  *     ./epollmove -r [countdown]                        migrate, then recall when it says so (0084, step 4b)
  * It changes the moved instances while away and checks them at home. A forked child keeps one instance shared.
  * It also creates an instance while away, which must come home too (0085, step 5a; steps 12-18).
+ * Steps 19-20: sockets whose fd numbers are higher than the fd table at home had (0086).
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -21,6 +22,7 @@
 #include <sys/syscall.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -79,6 +81,15 @@ static void put1(int fd)
         die("write");
 }
 
+/* one byte written to @w must arrive at @r; never blocks for long */
+static int passes(int w, int r)
+{
+    struct pollfd p = { .fd = r, .events = POLLIN };
+    char c;
+
+    return write(w, "x", 1) == 1 && poll(&p, 1, 3000) == 1 && read(r, &c, 1) == 1;
+}
+
 static void verdict(const char *step, int ok)
 {
     printf("%s  %s\n", ok ? "PASS" : "FAIL", step);
@@ -109,6 +120,7 @@ static int recall_test(int countdown)
     int hold[2], ls, cli, conn, cli2, conn2, cli3, conn3, efd, efd_c, efd_d, efd_e, late;
     int a_ep, c_ep, d_ep, d_dup, e_ep, i, eintr = 0, odd = 0;
     int cli4, conn4, n_ep, n_dup, n_high = 200;
+    int cli5, conn5, s_high;
     struct epoll_event ev;
     pid_t child;
     char c;
@@ -176,6 +188,11 @@ static int recall_test(int countdown)
     n_dup = dup(n_ep);
     if (n_dup < 0 || dup2(n_ep, n_high) != n_high)       /* a number the table at home may not have yet */
         die("dup born epoll");
+    for (i = 0; i < 100; i++)                            /* files of that node: they push the numbers up */
+        if (eventfd(0, 0) < 0)
+            die("filler eventfd");
+    connect_pair(ls, &a, &cli5, &conn5);                 /* high numbers there, low ones at home */
+    s_high = dup2(cli5, 300);
     close(c_ep);                                         /* last: nothing reuses the number */
     put8(efd_e);
     expect(e_ep, 0, efd_e, 3000, "1 away: the shared instance works");
@@ -235,6 +252,8 @@ static int recall_test(int countdown)
     put1(cli4);
     expect(n_high, 0, conn4, 3000, "18 which still works");
     take(conn4);
+    verdict("19 sockets made away with high fd numbers are here", passes(cli5, conn5));
+    verdict("20 the socket dup2()ed to fd 300 away is here", s_high == 300 && passes(300, conn5));
 
     printf("epollmove -r: %d FAIL(s)\n", fails);
     return fails != 0;

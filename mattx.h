@@ -2788,6 +2788,7 @@ bool mattx_sig_restore_actions(struct task_struct *task, const struct mattx_migr
 bool mattx_sig_restore_thread(struct task_struct *t, const struct mattx_migration_req *req, size_t req_len, int t_idx, const char *tag); // 0044: blocked mask of thread t_idx into t
 size_t mattx_fd_pack_place(struct task_struct *task, u32 orig_pid, void *dst, const char *tag);   // 0062: ghost fds whose number differs at home, extension to dst, returns the bytes
 bool mattx_fd_restore_table(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len, const char *tag); // 0062: moves the Deputy's files to the Surrogate's numbers
+int mattx_files_grow(struct files_struct *files, u32 top);    // 0086: makes slot @top exist in another task's fd table
 void mattx_homecomer_register(pid_t tgid); // 0041b: a process that was recalled home: its death is recorded (Black Box)
 void mattx_watcher_kick(void); // The Funeral Bell: a guest is about to die, the Guest Watcher looks at once
 void mattx_capture_and_send_state(struct task_struct *task, int target_node);

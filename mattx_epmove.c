@@ -670,31 +670,6 @@ static void mattx_ep_drop_original(u32 origin, struct file *orig)
         filp_close(f, files);
 }
 
-// 0085: the Deputy's table may be smaller than the Surrogate's: dup2() grows it. current->files is the Deputy's table.
-static int mattx_ep_grow_table(int fd, u32 top)
-{
-    struct files_struct *files = current->files;
-    struct pt_regs regs;
-    u32 max_fds;
-    long ret;
-
-    spin_lock(&files->file_lock);
-    max_fds = files_fdtable(files)->max_fds;
-    spin_unlock(&files->file_lock);
-    if (top < max_fds)
-        return 0;
-    if (top >= MAX_CARRY_FDS || !real_sys_dup2)
-        return -EMFILE;
-    memset(&regs, 0, sizeof(regs));
-    regs.di = fd;
-    regs.si = top;                              // beyond the table, so nothing is there
-    ret = real_sys_dup2(&regs);
-    if (ret < 0)
-        return ret;
-    close_fd(top);
-    return 0;
-}
-
 // @orig: the file to replace, NULL for an instance born on the target (0085)
 static int mattx_ep_sync_one(const struct mattx_epr_inst *inst, const u8 *fds, const u8 *items, struct file *orig)
 {
@@ -723,7 +698,7 @@ static int mattx_ep_sync_one(const struct mattx_epr_inst *inst, const u8 *fds, c
     tmp = real_sys_epoll_create1(&regs);
     if (tmp < 0)
         return tmp;
-    ret = mattx_ep_grow_table(tmp, top);
+    ret = mattx_files_grow(files, top);         // 0085/0086: the Deputy's table may be smaller
     if (ret) {
         close_fd(tmp);
         return ret;
