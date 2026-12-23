@@ -1478,6 +1478,17 @@ bool mattx_sig_restore_thread(struct task_struct *t, const struct mattx_migratio
 // Surrogate side: lists the ghost files of the Deputy orig_pid whose number HERE (the application's number) differs
 // from their number in the Deputy's table. The extension is always written (count 0 = "nothing to move"), so the home
 // node can tell an old sender from a clean table. Returns the length of the extension.
+// True if @f is a proxy FD of the Deputy @orig_pid that stands for the Deputy's own fd @remote_fd
+static bool mattx_fd_is_ghost_of(struct file *f, u32 orig_pid, u32 remote_fd)
+{
+    struct mattx_fake_fd_info *fi;
+
+    if (!f || f->f_op != &mattx_fops)
+        return false;
+    fi = f->private_data;
+    return fi && fi->orig_pid == orig_pid && fi->remote_fd == remote_fd;
+}
+
 size_t mattx_fd_pack_place(struct task_struct *task, u32 orig_pid, void *dst, const char *tag)
 {
     struct mattx_fd_ext_hdr hdr = { .magic = MATTX_FD_EXT_MAGIC, .count = 0 };
@@ -1497,6 +1508,8 @@ size_t mattx_fd_pack_place(struct task_struct *task, u32 orig_pid, void *dst, co
             struct file *f = rcu_dereference_raw(fdt->fd[i]);
             struct mattx_fake_fd_info *fi;
             struct mattx_fd_ext_ent e;
+            bool keep_home = false;
+            u32 k;
 
             if (!f || f->f_op != &mattx_fops)
                 continue;
@@ -1505,9 +1518,30 @@ size_t mattx_fd_pack_place(struct task_struct *task, u32 orig_pid, void *dst, co
             // is a MattXFS export slot, not a slot of the Deputy's table
             if (!fi || fi->orig_pid != orig_pid || fi->remote_fd >= MATTX_MFS_FD_BASE || fi->remote_fd == i)
                 continue;
-            if (n >= MAX_CARRY_FDS) {
+            // 0077: a native dup()/dup2() here: this number and the number the Deputy has it at are BOTH in use.
+            // Home takes every listed file out of its old slot, so the original must be listed too or it is lost.
+            if (fi->remote_fd < fdt->max_fds &&
+                mattx_fd_is_ghost_of(rcu_dereference_raw(fdt->fd[fi->remote_fd]), orig_pid, fi->remote_fd)) {
+                keep_home = true;
+                for (k = 0; k < n; k++) {           // already listed for an earlier duplicate?
+                    memcpy(&e, base + sizeof(hdr) + (size_t)k * sizeof(e), sizeof(e));
+                    if (e.local_fd == fi->remote_fd && e.remote_fd == fi->remote_fd) {
+                        keep_home = false;
+                        break;
+                    }
+                }
+            }
+            // room for both or for neither: a duplicate listed alone would cost the original
+            if (n + (keep_home ? 2 : 1) > MAX_CARRY_FDS) {
                 capped = true;
                 break;
+            }
+            if (keep_home) {
+                e.local_fd = fi->remote_fd;
+                e.remote_fd = fi->remote_fd;
+                memcpy(base + sizeof(hdr) + (size_t)n * sizeof(e), &e, sizeof(e));
+                mattx_dbg("[%s] 0077: fd %u stays in the Deputy's table next to its duplicate(s)\n", tag, e.local_fd);
+                n++;
             }
             e.local_fd = i;
             e.remote_fd = fi->remote_fd;
@@ -1522,7 +1556,7 @@ size_t mattx_fd_pack_place(struct task_struct *task, u32 orig_pid, void *dst, co
 
     hdr.count = n;
     memcpy(base, &hdr, sizeof(hdr));
-    mattx_dbg("[%s] 0062: %u ghost fd(s) travel home with a number that differs from the Deputy's\n", tag, n);
+    mattx_dbg("[%s] 0062: %u entries of the ghost fd table travel home\n", tag, n);
     return sizeof(hdr) + (size_t)n * sizeof(struct mattx_fd_ext_ent);
 }
 
