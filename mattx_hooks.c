@@ -21,6 +21,7 @@
  * Commercial licensing options are available upon request.
  */
 
+#include <asm/ioctls.h>          // 0087: FIOCLEX, FIONCLEX
 #include "mattx.h"
 #include "mattx_inotify.h"
 #include <linux/wait.h> 
@@ -66,19 +67,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
         struct mattx_sys_statx_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->remote_fd, .mask = rpc->mask, .flags = rpc->flags };
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_STATX_REQ, &req, sizeof(req));
         
-    } else if (rpc->is_dup) {
-        struct mattx_sys_dup_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.old_remote_fd = rpc->remote_fd;
-        req.new_local_fd = rpc->new_local_fd;
-        req.cloexec = (rpc->flags & O_CLOEXEC) ? 1 : 0;     // 0055b: only F_DUPFD_CLOEXEC sets it (see ret_handler_dup)
-        req.min_fd = (rpc->dup_minfd > 3) ? (u32)rpc->dup_minfd : 0;   // 0061: the Deputy's slot honours the F_DUPFD minimum too
-
-        mattx_dbg("[RPC] Worker started for PID %d. Sending DUP_REQ to Node %d...\n", rpc->local_pid, rpc->home_node);
-        if (cluster_map[rpc->home_node]) {
-            mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_DUP_REQ, &req, sizeof(req));
-        }
     } else if (rpc->is_unlink) {
         struct mattx_sys_unlink_req req;
         memset(&req, 0, sizeof(req));
@@ -1086,6 +1074,8 @@ static void mattx_rpc_worker(struct work_struct *work) {
                                     if (!IS_ERR(fake_file)) {
                                         rcu_assign_pointer(fdt->fd[j], fake_file);
                                         __set_bit(j, fdt->open_fds);
+                                        if (rpc->pipe2_flags & O_CLOEXEC) __set_bit(j, fdt->close_on_exec);
+                                        else __clear_bit(j, fdt->close_on_exec);
                                         local_fds[injected] = j;
                                         injected++;
                                     } else { kfree(fd_info); }
@@ -1282,7 +1272,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 
 
 
-            // --- FD-Creating Syscalls (open, socket, dup) fall through here! ---
+            // --- FD-Creating Syscalls (open, socket) fall through here! ---
             } else if (remote_fd >= 0) {
                 struct pt_regs *regs = task_pt_regs(surrogate);
                 int local_fd = regs ? regs->ax : -1; 
@@ -1296,8 +1286,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
                         spin_lock(&surrogate->files->file_lock);
                         struct fdtable *fdt = files_fdtable(surrogate->files);
                         int fd;
-                        // 0055b: F_DUPFD(_CLOEXEC) asks for a slot >= its argument
-                        for (fd = (rpc->is_dup && rpc->dup_minfd > 3) ? rpc->dup_minfd : 3; fd < fdt->max_fds; fd++) {
+                        for (fd = 3; fd < fdt->max_fds; fd++) {
                             if (!rcu_dereference_raw(fdt->fd[fd])) {
                                 local_fd = fd;
                                 __set_bit(fd, fdt->open_fds);
@@ -1732,319 +1721,10 @@ static int ret_handler_openat(struct kretprobe_instance *ri, struct pt_regs *reg
 
 // --- DUP HOOK ---
 /*
- * dup() of a Ghost FD (dup, dup2, fcntl F_DUPFD / F_DUPFD_CLOEXEC): the Deputy needs a second slot for the same
- * file and the Surrogate a second proxy. The calling thread waits for the home node on a ticket of its own, in a
- * task_work that runs when the (sabotaged) syscall returns to user mode, and then allocates the local FD in its own
- * table. Same pattern as socket(); the old path froze the whole process and answered through ONE slot per process.
+ * 0087: dup(), dup2(), dup3() and fcntl(F_DUPFD*) of a Ghost FD are NOT hooked. The proxy is an ordinary file: this
+ * kernel duplicates it, the home node hears CLOSE when the last number is closed, and the recall puts every number
+ * in place (0062). Nothing at home is touched while the process is away.
  */
-struct mattx_dup_tw {
-    struct callback_head cb;
-    u32 orig_pid;
-    int home_node;
-    int remote_fd;      // the home node's FD behind the source proxy
-    int newfd;          // dup2: the FD the application wants, -1 otherwise
-    unsigned int minfd; // F_DUPFD: lowest FD the application accepts, 0 otherwise
-    int flags;          // access mode of the source file, plus O_CLOEXEC if the new FD gets it
-};
-
-/*
- * The lowest free FD >= @from in the caller's own table. get_unused_fd_flags() has no minimum, so the free FDs below
- * @from are reserved for a moment and handed back (only exported fd helpers are used).
- */
-static int mattx_get_unused_fd_from(unsigned int from, unsigned int flags)
-{
-    unsigned long *held;
-    unsigned int i;
-    int fd;
-
-    if (!from)
-        return get_unused_fd_flags(flags);
-    if (from >= rlimit(RLIMIT_NOFILE))
-        return -EINVAL;                 // like f_dupfd()
-
-    held = bitmap_zalloc(from, GFP_KERNEL);
-    if (!held)
-        return -ENOMEM;
-    while ((fd = get_unused_fd_flags(flags)) >= 0 && fd < from)
-        __set_bit(fd, held);
-    for_each_set_bit(i, held, from)
-        put_unused_fd(i);
-    bitmap_free(held);
-    return fd;
-}
-
-static void mattx_dup_tw_close_remote(struct mattx_dup_tw *tw, int remote_fd)
-{
-    struct mattx_sys_close_req close_req = { .orig_pid = tw->orig_pid, .remote_fd = remote_fd };
-    struct mattx_link *link = READ_ONCE(cluster_map[tw->home_node]);
-
-    if (link)
-        mattx_comm_send(link, MATTX_MSG_SYS_CLOSE_REQ, &close_req, sizeof(close_req));
-}
-
-// Installs the proxy for the home node's new FD. Returns the local FD or -errno (the remote FD is closed then).
-static long mattx_dup_tw_install(struct mattx_dup_tw *tw, int remote_fd)
-{
-    struct mattx_fake_fd_info *fd_info;
-    struct file *fake_file;
-    int local_fd = -1, tries;
-
-    fd_info = kmalloc(sizeof(*fd_info), GFP_KERNEL);
-    if (!fd_info) {
-        mattx_dup_tw_close_remote(tw, remote_fd);
-        return -ENOMEM;
-    }
-    fd_info->home_node = tw->home_node;
-    fd_info->orig_pid = tw->orig_pid;
-    fd_info->remote_fd = remote_fd;
-
-    fake_file = anon_inode_getfile("mattx_vfs_proxy", &mattx_fops, fd_info, tw->flags & O_ACCMODE);
-    mattx_proxy_allow_positional(fake_file);
-    if (IS_ERR(fake_file)) {
-        kfree(fd_info);
-        mattx_dup_tw_close_remote(tw, remote_fd);
-        return PTR_ERR(fake_file);
-    }
-    mattx_ghost_install_iops(fake_file);
-
-    if (tw->newfd < 0) {
-        local_fd = mattx_get_unused_fd_from(tw->minfd, tw->flags & O_CLOEXEC);
-    } else if (tw->newfd >= rlimit(RLIMIT_NOFILE)) {
-        local_fd = -EBADF;
-    } else {
-        // dup2: the application names the FD. Free it, then take exactly that one (-EBUSY if another thread wins)
-        for (tries = 0; tries < 3; tries++) {
-            close_fd(tw->newfd);
-            local_fd = mattx_get_unused_fd_from(tw->newfd, tw->flags & O_CLOEXEC);
-            if (local_fd < 0 || local_fd == tw->newfd)
-                break;
-            put_unused_fd(local_fd);
-            local_fd = -EBUSY;
-        }
-    }
-    if (local_fd < 0) {
-        fput(fake_file);                // its release closes the remote FD at the home node
-        return local_fd;
-    }
-
-    fd_install(local_fd, fake_file);
-    mattx_dbg("[RPC] Illusion Complete! Mapped Remote FD %d to Local FD %d (dup, thread %d)\n", remote_fd, local_fd, current->pid);
-    return local_fd;
-}
-
-static void mattx_dup_tw_fn(struct callback_head *cb) {
-    struct mattx_dup_tw *tw = container_of(cb, struct mattx_dup_tw, cb);
-    struct pt_regs *regs = task_pt_regs(current);
-    struct mattx_sys_dup_req req;
-    struct mattx_ticket *t;
-    struct mattx_link *link;
-    long ret = -EINTR;
-
-    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
-        goto out;
-
-    link = READ_ONCE(cluster_map[tw->home_node]);
-    if (!link) {
-        ret = -EIO;
-        goto out;
-    }
-
-    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
-    if (!t) {
-        ret = -ENOMEM;
-        goto out;
-    }
-
-    memset(&req, 0, sizeof(req));
-    req.orig_pid = tw->orig_pid;
-    req.old_remote_fd = tw->remote_fd;
-    req.new_local_fd = tw->newfd;
-    req.cloexec = (tw->flags & O_CLOEXEC) ? 1 : 0;
-    req.min_fd = (tw->minfd > 3) ? tw->minfd : 0;
-    req.req_id = t->req_id;
-
-    mattx_dbg("[RPC] Thread %d: dup(remote fd %d) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, t->req_id);
-
-    if (mattx_comm_send(link, MATTX_MSG_SYS_DUP_REQ, &req, sizeof(req)) < 0) {
-        mattx_dbg("[RPC] Thread %d: DUP_REQ send failed\n", current->pid);
-        ret = -EIO;
-        goto done;
-    }
-
-    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
-        ret = t->retval;
-        if (ret >= 0)
-            ret = mattx_dup_tw_install(tw, ret);
-    }
-
-done:
-    mattx_ticket_del(t);
-out:
-    regs->ax = mattx_ticket_errno(ret);
-    kfree(tw);
-}
-
-// Called from a ret handler (atomic): queues the ticket path. Sets regs->ax in every case.
-static void mattx_dup_queue(struct pt_regs *regs, u32 orig_pid, int home_node, int old_fd, int remote_fd,
-                            int newfd, unsigned int minfd, bool cloexec)
-{
-    struct mattx_dup_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
-    struct file *f;
-
-    if (!tw) {
-        regs->ax = -ENOMEM;             // not the sabotaged -EBADF
-        return;
-    }
-    init_task_work(&tw->cb, mattx_dup_tw_fn);
-    tw->orig_pid = orig_pid;
-    tw->home_node = home_node;
-    tw->remote_fd = remote_fd;
-    tw->newfd = newfd;
-    tw->minfd = minfd;
-    f = fget(old_fd);
-    tw->flags = (f ? f->f_flags : O_RDWR) & ~O_CLOEXEC;     // 0055b: dup() never carries the close_on_exec bit over
-    if (f) fput(f);
-    if (cloexec)
-        tw->flags |= O_CLOEXEC;
-
-    mattx_dbg("[HOOK] Intercepted dup(fd=%d). Thread %d waits on its own ticket...\n", old_fd, current->pid);
-    regs->ax = -EINTR;
-    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
-        kfree(tw);
-        regs->ax = -EAGAIN;
-    }
-}
-
-
-struct dup_kretprobe_data {
-    int oldfd;
-    int newfd;
-    bool is_wormhole_fd;
-    int old_remote_fd;
-};
-
-static struct kretprobe dup_kprobe;
-static struct kretprobe dup2_kprobe;
-
-static int entry_handler_dup(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    struct dup_kretprobe_data *data = (struct dup_kretprobe_data *)ri->data;
-    struct pt_regs *sys_regs = SYSCALL_REGS(regs); // Unwrap!
-
-    // By TGID: a dup() from a non-leader thread of the Surrogate must be proxied too
-    if (!is_guest_process(current->tgid)) return 0;
-    if (config_mattxfs_enabled) return 0; 
-
-    data->oldfd = (int)sys_regs->di;
-    
-    if (get_kretprobe(ri) == &dup2_kprobe) {
-        data->newfd = (int)sys_regs->si;
-    } else {
-        data->newfd = -1;
-    }
-    
-    data->is_wormhole_fd = false;
-    data->old_remote_fd = -1;
-
-    if (data->oldfd >= 0) {
-        struct file *f = fget(data->oldfd);
-        if (f) {
-            if (f->f_op == &mattx_fops) {
-                struct mattx_fake_fd_info *fd_info = f->private_data;
-                if (fd_info) {
-                    data->is_wormhole_fd = true;
-                    data->old_remote_fd = fd_info->remote_fd;
-                }
-            }
-            fput(f);
-        }
-    }
-
-    // dup2(fd, fd) changes nothing and returns fd: the kernel does that correctly by itself
-    if (data->is_wormhole_fd && data->newfd == data->oldfd) data->is_wormhole_fd = false;
-
-    if (data->is_wormhole_fd) {
-        sys_regs->di = -1; // Sabotage inner FD!
-    }
-    return 0;
-}
-
-static int ret_handler_dup(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
-    struct dup_kretprobe_data *data = (struct dup_kretprobe_data *)ri->data;
-    int home_node = -1;
-    u32 orig_pid = 0;
-    int i;
-
-    if (!is_guest_process(current->tgid) || !data->is_wormhole_fd) return 0;
-
-    spin_lock(&guest_lock);
-    for (i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) {
-            home_node = guest_registry[i].home_node;
-            orig_pid = guest_registry[i].orig_pid;
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
-
-    if (home_node != -1) {
-        // --- THE ATOMIC SHIELD ---
-        // If the process is dying (SIGKILL) or exiting, DO NOT freeze it!
-        // Freezing a dying process inside a Kretprobe causes a "scheduling while atomic" BUG!
-        if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) {
-            mattx_dbg("[HOOK] Surrogate %s is dying. Aborting RPC.\n", current->comm);
-            return 0;
-        }
-
-        if (real_task_work_add) {
-            // Put the sabotaged argument back first: a restarted call must run with the application's FD
-            task_pt_regs(current)->di = data->oldfd;
-            mattx_dup_queue(regs, orig_pid, home_node, data->oldfd, data->old_remote_fd, data->newfd, 0, false);
-            return 0;
-        }
-
-        // Fallback if the task_work resolver is missing: the old SIGSTOP + rpc worker way
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            // Fallback path only: reset the per-guest slot the rpc worker waits on
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid;
-            rpc->orig_pid = orig_pid;
-            rpc->home_node = home_node;
-            
-            rpc->is_dup = true;
-            rpc->remote_fd = data->old_remote_fd;
-            rpc->new_local_fd = data->newfd;
-            
-            // We need to pass valid flags/mode to open a new fake file proxy later in mattx_rpc_worker
-            struct file *f = fget(data->oldfd);
-            if (f) {
-                rpc->flags = f->f_flags & ~O_CLOEXEC;   // 0055b: dup() never carries the close_on_exec bit over
-                fput(f);
-            } else {
-                rpc->flags = O_RDWR;
-            }
-            rpc->mode = 0666;
-
-            mattx_dbg("[HOOK] Intercepted dup(fd=%d). Freezing Surrogate %d and escaping to Workqueue...\n", data->oldfd, my_pid);
-            
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
-        }
-    }
-
-    return 0;
-}
-
 // --- UNLINK HOOKS: unlink / unlinkat / rmdir (kprobe fallback, issue #67, P3, Track K) ---
 /*
  * The three system calls are ONE operation in the kernel: unlink(p) is unlinkat(AT_FDCWD, p, 0) and rmdir(p) is
@@ -8471,6 +8151,14 @@ static int entry_handler_fcntl(struct kretprobe_instance *ri, struct pt_regs *re
         struct pt_regs *sys_regs = SYSCALL_REGS(regs);
         data->fd = (int)sys_regs->di; data->cmd = (int)sys_regs->si; data->arg = sys_regs->dx;
         data->is_ghost = is_wormhole_fd(data->fd, &data->remote_fd);
+        // 0087: what belongs to the fd NUMBER (duplicates, close-on-exec) is this kernel's business
+        if (data->is_ghost && strstr(get_kretprobe(ri)->kp.symbol_name, "ioctl")) {
+            if ((unsigned int)data->cmd == FIOCLEX || (unsigned int)data->cmd == FIONCLEX)
+                data->is_ghost = false;
+        } else if (data->is_ghost && (data->cmd == F_DUPFD || data->cmd == F_DUPFD_CLOEXEC ||
+                                      data->cmd == F_GETFD || data->cmd == F_SETFD)) {
+            data->is_ghost = false;
+        }
         if (data->is_ghost) sys_regs->di = -1; // Sabotage!
     }
     return 0;
@@ -8596,60 +8284,19 @@ static int ret_handler_fcntl(struct kretprobe_instance *ri, struct pt_regs *regs
     for (int i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            // the ticket path of F_DUPFD must not touch the slot another thread may be waiting on
-            if (!(real_task_work_add && !strstr(get_kretprobe(ri)->kp.symbol_name, "ioctl") &&
-                  (data->cmd == F_DUPFD || data->cmd == F_DUPFD_CLOEXEC)))
-                guest_registry[i].rpc_done = false;
+            guest_registry[i].rpc_done = false;
             break;
         }
     }
     spin_unlock(&guest_lock);
 
     if (home_node != -1) {
-        // F_DUPFD / F_DUPFD_CLOEXEC is a dup(): the ticket path of dup(), unless the task_work resolver is missing
-        if (real_task_work_add && !strstr(get_kretprobe(ri)->kp.symbol_name, "ioctl") &&
-            (data->cmd == F_DUPFD || data->cmd == F_DUPFD_CLOEXEC)) {
-            task_pt_regs(current)->di = data->fd;   // put the sabotaged argument back first
-            if ((int)data->arg < 0)
-                regs->ax = -EINVAL;                 // like the kernel: a negative minimum
-            else
-                mattx_dup_queue(regs, orig_pid, home_node, data->fd, data->remote_fd, -1, (unsigned int)data->arg,
-                                data->cmd == F_DUPFD_CLOEXEC);
-            return 0;
-        }
-
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
         if (rpc) {
             INIT_WORK(&rpc->work, mattx_rpc_worker);
             rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node; rpc->remote_fd = data->remote_fd;
             
             bool is_ioctl = strstr(get_kretprobe(ri)->kp.symbol_name, "ioctl") != NULL;
-
-            // 0055b: F_DUPFD / F_DUPFD_CLOEXEC on a ghost fd is a dup(): the Deputy gets a second slot for the same
-            // file AND the Surrogate gets a proxy in a local slot >= arg. Forwarding it as a plain fcntl handed the
-            // Deputy's new fd NUMBER to the application (no proxy behind it, a collision with a live local fd).
-            if (!is_ioctl && (data->cmd == F_DUPFD || data->cmd == F_DUPFD_CLOEXEC)) {
-                struct file *f;
-
-                if ((int)data->arg < 0) {
-                    kfree(rpc);
-                    regs->ax = -EINVAL;     // like the kernel: a negative minimum
-                    return 0;
-                }
-                rpc->is_dup = true;
-                rpc->new_local_fd = -1;
-                rpc->dup_minfd = (int)data->arg;
-                rpc->mode = 0666;
-                f = fget(data->fd);
-                rpc->flags = (f ? f->f_flags : O_RDWR) & ~O_CLOEXEC;
-                if (f) fput(f);
-                if (data->cmd == F_DUPFD_CLOEXEC) rpc->flags |= O_CLOEXEC;
-
-                mattx_dbg("[HOOK] Intercepted fcntl(%s, fd=%d, min=%d). Freezing Surrogate %d and escaping to Workqueue...\n",
-                          data->cmd == F_DUPFD_CLOEXEC ? "F_DUPFD_CLOEXEC" : "F_DUPFD", data->fd, rpc->dup_minfd, current->pid);
-                send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-                return 0;
-            }
 
             if (is_ioctl) { rpc->is_ioctl = true; rpc->ioctl_cmd = data->cmd; } 
             else { rpc->is_fcntl = true; rpc->fcntl_cmd = data->cmd; }
@@ -10869,30 +10516,6 @@ int mattx_hooks_init(void) {
     if (ret < 0) {
         printk(KERN_ERR "MattX: register_kretprobe failed, returned %d\n", ret);
         return ret;
-    }
-
-    memset(&dup_kprobe, 0, sizeof(dup_kprobe));
-    dup_kprobe.kp.symbol_name = "__x64_sys_dup";
-    dup_kprobe.entry_handler = entry_handler_dup;
-    dup_kprobe.handler = ret_handler_dup;
-    dup_kprobe.data_size = sizeof(struct dup_kretprobe_data);
-    dup_kprobe.maxactive = 64;
-
-    ret = mattx_register_kretprobe(&dup_kprobe);
-    if (ret < 0) {
-        printk(KERN_ERR "MattX: register_kretprobe failed for dup, returned %d\n", ret);
-    }
-
-    memset(&dup2_kprobe, 0, sizeof(dup2_kprobe));
-    dup2_kprobe.kp.symbol_name = "__x64_sys_dup2";
-    dup2_kprobe.entry_handler = entry_handler_dup;
-    dup2_kprobe.handler = ret_handler_dup;
-    dup2_kprobe.data_size = sizeof(struct dup_kretprobe_data);
-    dup2_kprobe.maxactive = 64;
-
-    ret = mattx_register_kretprobe(&dup2_kprobe);
-    if (ret < 0) {
-        printk(KERN_ERR "MattX: register_kretprobe failed for dup2, returned %d\n", ret);
     }
 
     memset(&unlinkat_kprobe, 0, sizeof(unlinkat_kprobe));

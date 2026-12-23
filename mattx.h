@@ -140,6 +140,8 @@
  */
 #define MATTX_MFS_FD_BASE 1000
 #define MAX_CARRY_FDS MATTX_MFS_FD_BASE
+// 0087: close-on-exec of an fd number, carried in open_fds[] and in mattx_fd_ext_ent.local_fd (numbers are < 1000)
+#define MATTX_FD_CLOEXEC 0x80000000U
 #define MAX_EXPORT_FILES 256
 // The byte offset of vmas[] in struct mattx_migration_req. The stub keeps a mirror of the struct (bin/mattx_stub.c); both
 // sides assert this number at compile time, so a drifting mirror is a build error and not a blueprint that parses as garbage.
@@ -569,7 +571,7 @@ struct mattx_fd_ext_hdr {
     u32 count;
 } __attribute__((packed));
 struct mattx_fd_ext_ent {
-    u32 local_fd;       // the number in the Surrogate's table (the application's number)
+    u32 local_fd;       // the number in the Surrogate's table (the application's number), plus MATTX_FD_CLOEXEC
     u32 remote_fd;      // the number in the Deputy's table (struct mattx_fake_fd_info.remote_fd)
 } __attribute__((packed));
 #define MATTX_FD_EXT_MAX (sizeof(struct mattx_fd_ext_hdr) + MAX_CARRY_FDS * sizeof(struct mattx_fd_ext_ent))
@@ -1783,9 +1785,7 @@ struct mattx_rpc_work {
     struct statx __user *statx_buffer;
 
     // For DUP
-    bool is_dup;
     int new_local_fd; // -1 if just dup()
-    int dup_minfd;    // 0055b: F_DUPFD / F_DUPFD_CLOEXEC: the new local slot must be >= this fd
     
     // For UNLINK
     bool is_unlink; // For the Kprobe worker

@@ -568,7 +568,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
             }
 
             for (i = 0; i < pending_migration->fd_count; i++) {
-                u32 fd_num = pending_migration->open_fds[i];
+                u32 fd_num = pending_migration->open_fds[i] & ~MATTX_FD_CLOEXEC;
                 struct mattx_fake_fd_info *fd_info;
 
                 for (j = 0; rb && j < rb_n; j++) {
@@ -608,12 +608,15 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                 u32 fd_slots = fdt->max_fds;    // (the table is looked at again after the unlock only for the message)
                 
                 for (i = 0; i < pending_migration->fd_count; i++) {
-                    u32 fd_num = pending_migration->open_fds[i];
+                    u32 fd_num = pending_migration->open_fds[i] & ~MATTX_FD_CLOEXEC;
+                    bool cloexec = pending_migration->open_fds[i] & MATTX_FD_CLOEXEC;   // 0087
                     if (fd_num < fdt->max_fds && fake_files[i] && !IS_ERR(fake_files[i])) {
                         rcu_assign_pointer(fdt->fd[fd_num], fake_files[i]);
                         __set_bit(fd_num, fdt->open_fds);                        
-                        if (rb_cx && rb_cx[i])
+                        if (cloexec || (rb_cx && rb_cx[i]))
                             __set_bit(fd_num, fdt->close_on_exec);
+                        else
+                            __clear_bit(fd_num, fdt->close_on_exec);
                     } else if (fake_files[i] && !IS_ERR(fake_files[i])) {
                         fd_skipped++;           // (the file is not put: a proxy would close the fd at home when it dies)
                     }
