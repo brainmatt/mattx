@@ -7,6 +7,7 @@
  * Steps 13-19 are the socket calls (0079), on sockets created AFTER the migration.
  * Steps 26-31 are poll(), select() and pselect() on a proxy fd and a local fd in one set (0080).
  * Steps 32-35 are read() and write() on a socketpair() and a pipe(2) made AFTER the migration (0081).
+ * Steps 36-49 are the other hooked calls on such local fds: they must not go to the home node (0083).
  * A stock kernel passes every step. With truthful_poll=0 a migrated run is expected to FAIL.
  */
 #define _GNU_SOURCE
@@ -23,6 +24,7 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -237,6 +239,53 @@ static void local_fds(void)
     local_pair("34 pipe: write", "35 pipe: read", p[0], p[1]);
 }
 
+static void native(const char *step, int ok)
+{
+    char why[96];
+
+    snprintf(why, sizeof(why), "(%s)", ok ? "" : strerror(errno));
+    check(step, ok, why);
+}
+
+/* Everything non-blocking: a call wrongly sent home must fail, not hang */
+static void local_calls(void)
+{
+    char buf[8] = "";
+    struct iovec iov = { .iov_base = buf, .iov_len = 4 };
+    struct mmsghdr mm = { .msg_hdr = { .msg_iov = &iov, .msg_iovlen = 1 } };
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+    struct sockaddr_storage ss;
+    struct statx stx;
+    socklen_t len;
+    int sv[2], p[2], val = 65536, type = 0;
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0 || syscall(SYS_pipe, p) < 0)
+        die("socketpair/pipe");
+
+    memcpy(buf, "node", 4);
+    native("36 send()", send(sv[0], buf, 4, MSG_DONTWAIT) == 4);
+    native("37 recv()", recv(sv[1], buf, 4, MSG_DONTWAIT) == 4);
+    native("38 sendmsg()", sendmsg(sv[0], &msg, MSG_DONTWAIT) == 4);
+    native("39 recvmsg()", recvmsg(sv[1], &msg, MSG_DONTWAIT) == 4);
+    native("40 sendmmsg()", sendmmsg(sv[0], &mm, 1, MSG_DONTWAIT) == 1);
+    native("41 recvmmsg()", recvmmsg(sv[1], &mm, 1, MSG_DONTWAIT, NULL) == 1);
+    native("42 setsockopt()", setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &val, sizeof(val)) == 0);
+    len = sizeof(type);
+    native("43 getsockopt()", getsockopt(sv[0], SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_STREAM);
+    len = sizeof(ss);
+    native("44 getsockname()", getsockname(sv[0], (struct sockaddr *)&ss, &len) == 0 && ss.ss_family == AF_UNIX);
+    len = sizeof(ss);
+    native("45 getpeername()", getpeername(sv[0], (struct sockaddr *)&ss, &len) == 0 && ss.ss_family == AF_UNIX);
+    native("46 fcntl()", fcntl(sv[0], F_SETFL, O_NONBLOCK) == 0 && (fcntl(sv[0], F_GETFL) & O_NONBLOCK));
+    native("47 statx()", statx(sv[0], "", AT_EMPTY_PATH, STATX_TYPE, &stx) == 0 && S_ISSOCK(stx.stx_mode));
+    native("48 lseek() on a pipe: ESPIPE", lseek(p[0], 0, SEEK_CUR) == -1 && errno == ESPIPE);
+    native("49 fsync() on a pipe: EINVAL", fsync(p[1]) == -1 && errno == EINVAL);
+    close(sv[0]);
+    close(sv[1]);
+    close(p[0]);
+    close(p[1]);
+}
+
 int main(int argc, char **argv)
 {
     int countdown = argc > 1 ? atoi(argv[1]) : 30, one = 1, ls, cli, conn, ep, efd;
@@ -328,6 +377,7 @@ int main(int argc, char **argv)
     close(efd);
     close(ep);
     local_fds();
+    local_calls();
     printf("pollwormhole: %d FAIL(s)\n", fails);
     return fails != 0;
 }

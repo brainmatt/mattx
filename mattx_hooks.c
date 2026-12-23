@@ -1379,6 +1379,8 @@ static void mattx_rpc_worker(struct work_struct *work) {
 }
 
 // --- UNIVERSAL GHOST FD DETECTOR ---
+// Only a Ghost file stands for something at home. Every other fd (a socketpair(), a pipe(), a closed number, the
+// native epoll instance a migration brought along) belongs to this kernel: 0083.
 static bool is_wormhole_fd(int fd, int *remote_fd_out) {
     bool wormhole = false;
     if (fd >= 0) {
@@ -1388,17 +1390,8 @@ static bool is_wormhole_fd(int fd, int *remote_fd_out) {
                 struct mattx_fake_fd_info *fd_info = f->private_data;
                 if (fd_info && remote_fd_out) *remote_fd_out = fd_info->remote_fd;
                 wormhole = true;
-            } else {
-                struct inode *inode = file_inode(f);
-                if (S_ISFIFO(inode->i_mode) || S_ISSOCK(inode->i_mode)) {
-                    if (remote_fd_out) *remote_fd_out = fd; // 1:1 Mapping!
-                    wormhole = true;
-                }
             }
             fput(f);
-        } else {
-            if (remote_fd_out) *remote_fd_out = fd; // Ghost FD! 1:1 Mapping!
-            wormhole = true;
         }
     }
     return wormhole;
@@ -6243,12 +6236,8 @@ static int entry_handler_fileio(struct kretprobe_instance *ri, struct pt_regs *r
             if (f) {
                 // fsync on a Ghost file needs no sabotage: ->fsync IS mattx_fake_fsync (ticket, process context)
                 if (f->f_op == &mattx_fops && !config_mattxfs_enabled && get_kretprobe(ri) != &fsync_kprobe) data->is_wormhole = true;
-                else if (f->f_op != &mattx_fops) {
-                    struct inode *inode = file_inode(f);
-                    if (S_ISFIFO(inode->i_mode) || S_ISSOCK(inode->i_mode)) data->is_wormhole = true;
-                }
-                fput(f);
-            } else { data->is_wormhole = true; }
+                fput(f);        // 0083: local files and closed numbers are this kernel's business
+            }
         }
 
         if (data->is_wormhole) {
@@ -6381,12 +6370,12 @@ static int entry_handler_epoll_ctl(struct kretprobe_instance *ri, struct pt_regs
             data->fd = (int)sys_regs->dx;
             data->orig_di = sys_regs->di;
             // The home epoll watches the home FD: a ghost FD opened after the migration (a new connection, say)
-            // can have another number here than at home. Other FDs keep their number, as before.
+            // can have another number here than at home. Other FDs cannot be added (EBADF).
             {
                 int remote_fd;
 
-                if (is_wormhole_fd(data->fd, &remote_fd))
-                    data->fd = remote_fd;
+                // 0083: a local fd cannot be watched at home, and its number there is another file
+                data->fd = is_wormhole_fd(data->fd, &remote_fd) ? remote_fd : -1;
             }
             data->event_ptr = (struct epoll_event __user *)sys_regs->r10; // 4th arg is R10
             sys_regs->di = -1; // Sabotage!
