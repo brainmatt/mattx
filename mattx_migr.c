@@ -2127,6 +2127,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
                        + (MAX_CARRY_FDS * sizeof(struct mattx_fd_file))              // 0035: offsets of the files opened here, behind vmas[]
                        + MATTX_SIG_EXT_MAX                                     // 0044: the signal extension behind the FPU extension
                        + MATTX_FD_EXT_MAX                                      // 0062: the fd extension behind the signal extension
+                       + MATTX_EPR_EXT_MAX                                     // 0084: the epoll extension behind the fd extension
                        + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
     
     // FIX: Use kvzalloc!
@@ -2365,6 +2366,9 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
 
     // 0062: the ghost fds whose number differs from the Deputy's go right behind the signal extension
     actual_payload_size += mattx_fd_pack_place(task, orig_pid, (char *)req + actual_payload_size, "RETURN");
+
+    // 0084: the interest lists of the epoll instances that moved here, behind the fd extension
+    actual_payload_size += mattx_epr_pack_place(task, orig_pid, target_node, (char *)req + actual_payload_size);
 
     // FIX: Use kvfree and kvmalloc!
     if (local_migration_req) kvfree(local_migration_req);

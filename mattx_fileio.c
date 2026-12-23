@@ -2108,6 +2108,7 @@ void mattx_fileio_waiters_stop(void) {
 // Called once nothing can queue a waiter any more (the receiver threads are gone).
 void mattx_fileio_waiters_destroy(void) {
     mattx_gpoll_exit();                     // 0078: drops the watches and the files they hold
+    mattx_ep_forget(0, 0);                  // 0084: the epoll instances still remembered
     if (mattx_dsm_wq) {
         destroy_workqueue(mattx_dsm_wq);    // drains the Data Bombs that are still queued
         mattx_dsm_wq = NULL;

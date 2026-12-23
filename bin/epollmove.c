@@ -5,7 +5,9 @@
  *
  * Instance A is private: it moves to the target. Instance B has a dup()ed fd: it stays at home (the old hooks).
  * A stock kernel passes every step. A migrated run of an older module fails at the epoll_pwait steps.
- * Do NOT recall it: changes made to a moved instance are not yet written back (step 4b).
+ *
+ *     ./epollmove -r [countdown]                        migrate, then recall when it says so (0084, step 4b)
+ * It changes the moved instances while away and checks them at home. A forked child keeps one instance shared.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -76,12 +78,150 @@ static void put1(int fd)
         die("write");
 }
 
+static void verdict(const char *step, int ok)
+{
+    printf("%s  %s\n", ok ? "PASS" : "FAIL", step);
+    fflush(stdout);
+    fails += !ok;
+}
+
+static void countdown_sleep(int s)
+{
+    for (; s > 0; s--)
+        sleep(1);
+}
+
+static void connect_pair(int ls, const struct sockaddr_in *a, int *cli, int *conn)
+{
+    *cli = socket(AF_INET, SOCK_STREAM, 0);
+    if (*cli < 0 || connect(*cli, (const struct sockaddr *)a, sizeof(*a)) < 0)
+        die("connect");
+    *conn = accept(ls, NULL, NULL);
+    if (*conn < 0)
+        die("accept");
+}
+
+static int recall_test(int countdown)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    socklen_t alen = sizeof(a);
+    int hold[2], ls, cli, conn, cli2, conn2, cli3, conn3, efd, efd_c, efd_d, efd_e, late;
+    int a_ep, c_ep, d_ep, d_dup, e_ep, i, eintr = 0, odd = 0;
+    struct epoll_event ev;
+    pid_t child;
+    char c;
+
+    /* e_ep is shared with a forked child: it must stay at home. The child leaves when this process does. */
+    efd_e = eventfd(0, 0);
+    e_ep = epoll_create1(0);
+    if (efd_e < 0 || e_ep < 0 || pipe2(hold, 0) < 0)
+        die("setup e");
+    watch(e_ep, EPOLL_CTL_ADD, efd_e, EPOLLIN);
+    fflush(stdout);
+    child = fork();
+    if (child < 0)
+        die("fork");
+    if (child == 0) {
+        close(hold[1]);
+        while (read(hold[0], &c, 1) > 0)
+            ;
+        _exit(0);
+    }
+    close(hold[0]);
+
+    a.sin_addr.s_addr = inet_addr("127.0.0.1");
+    ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (ls < 0 || bind(ls, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(ls, 4) < 0 ||
+        getsockname(ls, (struct sockaddr *)&a, &alen) < 0)
+        die("listener");
+    connect_pair(ls, &a, &cli, &conn);
+    efd = eventfd(0, 0);
+    efd_c = eventfd(0, 0);
+    efd_d = eventfd(0, 0);
+    a_ep = epoll_create1(0);
+    c_ep = epoll_create1(0);
+    d_ep = epoll_create1(0);
+    if (efd < 0 || efd_c < 0 || efd_d < 0 || a_ep < 0 || c_ep < 0 || d_ep < 0)
+        die("setup");
+    watch(a_ep, EPOLL_CTL_ADD, ls, EPOLLIN);
+    watch(a_ep, EPOLL_CTL_ADD, conn, EPOLLIN | EPOLLET);
+    watch(a_ep, EPOLL_CTL_ADD, efd, EPOLLIN);
+    watch(c_ep, EPOLL_CTL_ADD, efd_c, EPOLLIN);
+    watch(d_ep, EPOLL_CTL_ADD, efd_d, EPOLLIN);
+
+    printf("epollmove -r: PID %d, epoll fds %d %d %d (move), %d (shared, stays) - MIGRATE ME NOW (%d s)\n",
+           getpid(), a_ep, c_ep, d_ep, e_ep, countdown);
+    fflush(stdout);
+    countdown_sleep(countdown);
+
+    /* away: change the instances */
+    connect_pair(ls, &a, &cli2, &conn2);
+    watch(a_ep, EPOLL_CTL_ADD, conn2, EPOLLIN);          /* ADD a new connection */
+    watch(a_ep, EPOLL_CTL_DEL, efd, 0);                  /* DEL */
+    ev.events = EPOLLIN;
+    ev.data.u64 = TAG | 999;
+    if (epoll_ctl(a_ep, EPOLL_CTL_MOD, ls, &ev) < 0)     /* MOD */
+        die("MOD");
+    late = eventfd(0, 0);                                /* born there: will be dropped */
+    watch(a_ep, EPOLL_CTL_ADD, late, EPOLLIN);
+    d_dup = dup(d_ep);
+    close(c_ep);                                         /* last: nothing reuses the number */
+    put8(efd_e);
+    expect(e_ep, 0, efd_e, 3000, "1 away: the shared instance works");
+    take(efd_e);
+
+    printf("epollmove -r: RECALL ME NOW (%d s)\n", countdown);
+    fflush(stdout);
+    for (i = 0; i < countdown; i++) {                    /* blocked in epoll_wait while the recall happens */
+        int n = (int)syscall(SYS_epoll_wait, a_ep, &ev, 1, 1000);
+
+        if (n < 0 && errno == EINTR)
+            eintr++;
+        else if (n != 0)
+            odd++;
+    }
+    verdict("2 idle instance stayed idle over the recall", !odd);
+    printf("note: epoll_wait returned EINTR %d time(s)\n", eintr);
+
+    put1(cli2);
+    expect(a_ep, 1, conn2, 3000, "3 the item added away is there");
+    take(conn2);
+    put8(efd);
+    expect(a_ep, 0, -1, 1000, "4 the item deleted away stays deleted");
+    take(efd);
+    put1(cli);
+    expect(a_ep, 1, conn, 3000, "5 the untouched edge-triggered item works");
+    expect(a_ep, 1, -1, 1000, "6 and is still edge-triggered");
+    take(conn);
+    verdict("7 the instance closed away is closed", fcntl(c_ep, F_GETFD) == -1 && errno == EBADF);
+    put8(efd_d);
+    expect(d_dup, 0, efd_d, 3000, "8 the dup made away works");
+    watch(d_ep, EPOLL_CTL_DEL, efd_d, 0);
+    expect(d_dup, 0, -1, 1000, "9 and is the same instance");
+    put8(efd_e);
+    expect(e_ep, 0, efd_e, 3000, "10 the shared instance still works");
+    cli3 = socket(AF_INET, SOCK_STREAM, 0);
+    if (cli3 < 0 || connect(cli3, (struct sockaddr *)&a, sizeof(a)) < 0)
+        die("connect");
+    expect(a_ep, 1, 999, 3000, "11 the modified data is there");
+    conn3 = accept(ls, NULL, NULL);
+    if (conn3 < 0)
+        die("accept");
+
+    printf("epollmove -r: %d FAIL(s)\n", fails);
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
-    int countdown = argc > 1 ? atoi(argv[1]) : 30;
+    int recall = argc > 1 && !strcmp(argv[1], "-r");
+    int countdown = argc > 1 + recall ? atoi(argv[1 + recall]) : 30;
     struct sockaddr_in a = { .sin_family = AF_INET };
     socklen_t alen = sizeof(a);
     int ls, cli, cli2, conn, conn2, efd, late, a_ep, b_ep, b_dup, p[2];
+
+    if (recall)
+        return recall_test(countdown);
 
     a.sin_addr.s_addr = inet_addr("127.0.0.1");
     ls = socket(AF_INET, SOCK_STREAM, 0);

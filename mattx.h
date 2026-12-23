@@ -2599,6 +2599,32 @@ extern mattx_do_epoll_ctl_fn real_do_epoll_ctl;
 extern mattx_get_epoll_tfile_fn real_get_epoll_tfile;
 const u8 *mattx_ext_after_sig(const struct mattx_migration_req *req, size_t req_len);
 size_t mattx_ep_pack_place(struct task_struct *task, void *dst, const char *tag);
+
+/*
+ * 0084: THE EPOLL EXTENSION of the RETURN blueprint, behind the fd extension:
+ *
+ *   [ ... | fd extension | struct mattx_ep_ext_hdr | count x (struct mattx_epr_inst | fds | items) ]
+ */
+#define MATTX_EPR_EXT_MAGIC 0x3052454dU     // "MER0"
+#define MATTX_EPR_MAX_FDS 8                 // of one instance (dup)
+struct mattx_epr_inst {
+    u32 origin;         // the fd of the original at home
+    u32 nfds;           // 0: the application closed it
+    u32 nitems;
+} __attribute__((packed));
+struct mattx_epr_fd {
+    u32 fd;
+    u32 cloexec;
+} __attribute__((packed));
+#define MATTX_EPR_EXT_MAX (sizeof(struct mattx_ep_ext_hdr) + \
+                           MATTX_EP_MAX_INST * (sizeof(struct mattx_epr_inst) + MATTX_EPR_MAX_FDS * sizeof(struct mattx_epr_fd)) + \
+                           MATTX_EP_MAX_ITEMS * sizeof(struct mattx_ep_item))
+size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_node, void *dst);
+void mattx_ep_forget(u32 orig_pid, int home_node);
+struct mattx_ep_sync;
+struct mattx_ep_sync *mattx_ep_sync_prepare(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len);
+void mattx_ep_sync_apply(struct mattx_ep_sync *s, struct task_struct *deputy, const struct mattx_migration_req *req,
+                         size_t req_len, bool fds_ok);
 void mattx_ep_restore(struct task_struct *stub, const struct mattx_migration_req *req, size_t req_len);
 
 typedef long (*mattx_sys_ioctl_fn)(const struct pt_regs *regs);

@@ -1150,7 +1150,13 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
     }
 
     // 0062: the Deputy's files go to the fd numbers the application uses (before anything looks at an fd number)
-    mattx_fd_restore_table(hijacked_stub_task, pending_migration, pending_migration_len, "RECALL");
+    // 0084: the epoll instances that moved away are rebuilt with the lists that came back, at the restored numbers
+    {
+        struct mattx_ep_sync *eps = mattx_ep_sync_prepare(hijacked_stub_task, pending_migration, pending_migration_len);
+        bool fds_ok = mattx_fd_restore_table(hijacked_stub_task, pending_migration, pending_migration_len, "RECALL");
+
+        mattx_ep_sync_apply(eps, hijacked_stub_task, pending_migration, pending_migration_len, fds_ok);
+    }
 
     // 0035: the file offsets of the files the Surrogate read natively
     mattx_apply_return_fd_offsets(hijacked_stub_task, pending_migration);

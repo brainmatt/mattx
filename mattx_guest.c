@@ -530,6 +530,7 @@ void remove_guest_process(int index) {
         mattx_dsm_map_put(&guest_registry[index].dsm_map[d]);
     kfree(guest_registry[index].dsm_map);
     kfree(guest_registry[index].own_ranges);        // 0046b
+    mattx_ep_forget(guest_registry[index].orig_pid, guest_registry[index].home_node);   // 0084
 
     guest_registry[index] = guest_registry[guest_count - 1];
     guest_count--;
