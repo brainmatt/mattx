@@ -6024,6 +6024,8 @@ static int ret_handler_fileio(struct kretprobe_instance *ri, struct pt_regs *reg
 
 static struct kretprobe epoll_ctl_kprobe;
 static struct kretprobe epoll_wait_kprobe;
+static struct kretprobe epoll_pwait_kprobe;
+static struct kretprobe epoll_pwait2_kprobe;
 
 
 // --- THE EPOLL HIJACKER: Ctl ---
@@ -6276,6 +6278,9 @@ struct mattx_epoll_wait_tw {
     int maxevents;
     int timeout;
     struct epoll_event __user *events_ptr;
+    // 0088: epoll_pwait / epoll_pwait2 (both NULL for epoll_wait)
+    const sigset_t __user *usigmask;
+    const struct __kernel_timespec __user *uts;     // epoll_pwait2: replaces @timeout
 };
 
 static void mattx_epoll_wait_tw_fn(struct callback_head *cb) {
@@ -6284,12 +6289,36 @@ static void mattx_epoll_wait_tw_fn(struct callback_head *cb) {
     struct mattx_epoll_pending *p;
     long rc = 0;
     int ret = -EINTR;
+    sigset_t mask, oldmask;
+    bool masked = false;
 
     // Same guard as the other Surrogate task_works (connect, read, poll, ...): a thread that is on its way out
     // must not start a proxied wait. The call returns EINTR, nothing is sent and nothing is left pending.
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) {
         mattx_dbg("[GUARD] Surrogate TID %d is exiting: the epoll_wait of PID %u is not sent\n", current->pid, tw->orig_pid);
         goto out;
+    }
+
+    // 0088: the kernel has already checked both arguments of the sabotaged call
+    if (tw->uts) {
+        struct timespec64 ts;
+
+        if (get_timespec64(&ts, tw->uts)) {
+            ret = -EFAULT;
+            goto out;
+        }
+        // the wire carries milliseconds: round up, never wait shorter than asked
+        tw->timeout = ts.tv_sec >= INT_MAX / MSEC_PER_SEC ? INT_MAX
+                      : (int)(ts.tv_sec * MSEC_PER_SEC + DIV_ROUND_UP(ts.tv_nsec, NSEC_PER_MSEC));
+    }
+    if (tw->usigmask) {
+        if (copy_from_user(&mask, tw->usigmask, sizeof(mask))) {
+            ret = -EFAULT;
+            goto out;
+        }
+        sigdelsetmask(&mask, sigmask(SIGKILL) | sigmask(SIGSTOP));
+        sigprocmask(SIG_SETMASK, &mask, &oldmask);
+        masked = true;
     }
 
     p = mattx_epoll_pending_add(tw->orig_pid, tw->home_node);
@@ -6355,6 +6384,15 @@ static void mattx_epoll_wait_tw_fn(struct callback_head *cb) {
 done:    
     mattx_epoll_pending_del(p);
 out:
+    if (masked) {
+        if (ret == -EINTR && signal_pending(current)) {
+            // like the kernel: the handler runs under the wait mask, the old one comes back afterwards
+            current->saved_sigmask = oldmask;
+            set_restore_sigmask();
+        } else {
+            sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        }
+    }
     regs->ax = mattx_ticket_errno_nohand(ret, tw->timeout);    // 0037d: epoll_wait() without a timeout restarts
     kfree(tw);
 }
@@ -6366,6 +6404,9 @@ static int ret_handler_epoll_wait(struct kretprobe_instance *ri, struct pt_regs 
     int i;
 
     if (!data->is_ghost) return 0;
+
+    // 0088: put the sabotaged argument back: a restarted call must run with the application's epfd
+    task_pt_regs(current)->di = data->epfd;
 
     // --- THE ATOMIC SHIELD ---
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) {
@@ -6403,6 +6444,159 @@ static int ret_handler_epoll_wait(struct kretprobe_instance *ri, struct pt_regs 
     return 0;
 }
 
+
+// --- THE EPOLL HIJACKER: epoll_pwait() (0088) ---
+struct epoll_pwait_kretprobe_data {
+    int epfd;
+    struct epoll_event __user *event_ptr;
+    int maxevents;
+    int timeout;
+    const sigset_t __user *usigmask;
+    bool is_ghost;
+};
+
+static int entry_handler_epoll_pwait(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct epoll_pwait_kretprobe_data *data = (struct epoll_pwait_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    data->is_ghost = false;
+
+    if (is_guest_process(current->tgid)) {
+        int epfd = (int)sys_regs->di;
+        if (is_wormhole_fd(epfd, NULL)) {
+            data->is_ghost = true;
+            data->epfd = epfd;
+            data->event_ptr = (struct epoll_event __user *)sys_regs->si;
+            data->maxevents = (int)sys_regs->dx;
+            data->timeout = (int)sys_regs->r10; // 4th arg is R10
+            data->usigmask = (const sigset_t __user *)sys_regs->r8;
+            sys_regs->di = -1; // Sabotage!
+        }
+    }
+    return 0;
+}
+
+static int ret_handler_epoll_pwait(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct epoll_pwait_kretprobe_data *data = (struct epoll_pwait_kretprobe_data *)ri->data;
+    int home_node = -1;
+    u32 orig_pid = 0;
+    int i;
+
+    if (!data->is_ghost) return 0;
+
+    task_pt_regs(current)->di = data->epfd;
+    // EBADF: every other argument passed the kernel's checks. Anything else is the caller's answer.
+    if ((long)regs_return_value(regs) != -EBADF) return 0;
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == current->tgid) {
+            home_node = guest_registry[i].home_node;
+            orig_pid = guest_registry[i].orig_pid;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+
+    if (home_node != -1 && real_task_work_add) {
+        struct mattx_epoll_wait_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+        if (tw) {
+            init_task_work(&tw->cb, mattx_epoll_wait_tw_fn);
+            tw->orig_pid = orig_pid;
+            tw->home_node = home_node;
+            tw->epfd = data->epfd;
+            tw->maxevents = data->maxevents;
+            tw->timeout = data->timeout;
+            tw->events_ptr = data->event_ptr;
+            tw->usigmask = data->usigmask;
+
+            mattx_dbg("[HOOK] Intercepted epoll_pwait(epfd=%d). Thread %d waits on its own ticket...\n", data->epfd, current->pid);
+            regs->ax = -EINTR;
+            if (real_task_work_add(current, &tw->cb, TWA_RESUME))
+                kfree(tw);
+        } else {
+            regs->ax = -ENOMEM;
+        }
+    }
+    return 0;
+}
+
+// --- THE EPOLL HIJACKER: epoll_pwait2() (0088) ---
+struct epoll_pwait2_kretprobe_data {
+    int epfd;
+    struct epoll_event __user *event_ptr;
+    int maxevents;
+    const struct __kernel_timespec __user *uts;
+    const sigset_t __user *usigmask;
+    bool is_ghost;
+};
+
+static int entry_handler_epoll_pwait2(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct epoll_pwait2_kretprobe_data *data = (struct epoll_pwait2_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    data->is_ghost = false;
+
+    if (is_guest_process(current->tgid)) {
+        int epfd = (int)sys_regs->di;
+        if (is_wormhole_fd(epfd, NULL)) {
+            data->is_ghost = true;
+            data->epfd = epfd;
+            data->event_ptr = (struct epoll_event __user *)sys_regs->si;
+            data->maxevents = (int)sys_regs->dx;
+            data->uts = (const struct __kernel_timespec __user *)sys_regs->r10;
+            data->usigmask = (const sigset_t __user *)sys_regs->r8;
+            sys_regs->di = -1; // Sabotage!
+        }
+    }
+    return 0;
+}
+
+static int ret_handler_epoll_pwait2(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct epoll_pwait2_kretprobe_data *data = (struct epoll_pwait2_kretprobe_data *)ri->data;
+    int home_node = -1;
+    u32 orig_pid = 0;
+    int i;
+
+    if (!data->is_ghost) return 0;
+
+    task_pt_regs(current)->di = data->epfd;
+    // EBADF: every other argument passed the kernel's checks. Anything else is the caller's answer.
+    if ((long)regs_return_value(regs) != -EBADF) return 0;
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == current->tgid) {
+            home_node = guest_registry[i].home_node;
+            orig_pid = guest_registry[i].orig_pid;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+
+    if (home_node != -1 && real_task_work_add) {
+        struct mattx_epoll_wait_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+        if (tw) {
+            init_task_work(&tw->cb, mattx_epoll_wait_tw_fn);
+            tw->orig_pid = orig_pid;
+            tw->home_node = home_node;
+            tw->epfd = data->epfd;
+            tw->maxevents = data->maxevents;
+            tw->uts = data->uts;
+            tw->timeout = -1;                  // NULL; else the task_work reads @uts
+            tw->events_ptr = data->event_ptr;
+            tw->usigmask = data->usigmask;
+
+            mattx_dbg("[HOOK] Intercepted epoll_pwait2(epfd=%d). Thread %d waits on its own ticket...\n", data->epfd, current->pid);
+            regs->ax = -EINTR;
+            if (real_task_work_add(current, &tw->cb, TWA_RESUME))
+                kfree(tw);
+        } else {
+            regs->ax = -ENOMEM;
+        }
+    }
+    return 0;
+}
 
 // --- THE NETWORK HIJACKERS: Sockopts & Names ---
 static struct kretprobe getsockname_kprobe;
@@ -10913,6 +11107,24 @@ int mattx_hooks_init(void) {
     epoll_wait_kprobe.maxactive = 64;
     ret = mattx_register_kretprobe(&epoll_wait_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for epoll_wait, returned %d\n", ret);
+
+    memset(&epoll_pwait_kprobe, 0, sizeof(epoll_pwait_kprobe));
+    epoll_pwait_kprobe.kp.symbol_name = "__x64_sys_epoll_pwait";
+    epoll_pwait_kprobe.entry_handler = entry_handler_epoll_pwait;
+    epoll_pwait_kprobe.handler = ret_handler_epoll_pwait;
+    epoll_pwait_kprobe.data_size = sizeof(struct epoll_pwait_kretprobe_data);
+    epoll_pwait_kprobe.maxactive = 64;
+    ret = mattx_register_kretprobe(&epoll_pwait_kprobe);
+    if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for epoll_pwait, returned %d\n", ret);
+
+    memset(&epoll_pwait2_kprobe, 0, sizeof(epoll_pwait2_kprobe));
+    epoll_pwait2_kprobe.kp.symbol_name = "__x64_sys_epoll_pwait2";
+    epoll_pwait2_kprobe.entry_handler = entry_handler_epoll_pwait2;
+    epoll_pwait2_kprobe.handler = ret_handler_epoll_pwait2;
+    epoll_pwait2_kprobe.data_size = sizeof(struct epoll_pwait2_kretprobe_data);
+    epoll_pwait2_kprobe.maxactive = 64;
+    ret = mattx_register_kretprobe(&epoll_pwait2_kprobe);
+    if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for epoll_pwait2, returned %d\n", ret);
 
     // --- SOCKNAME & PEERNAME ---
     memset(&getsockname_kprobe, 0, sizeof(getsockname_kprobe));

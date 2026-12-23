@@ -5,6 +5,7 @@
  *
  * Instance A is private: it moves to the target. Instance B has a dup()ed fd: it stays at home (the old hooks).
  * A stock kernel passes every step. A migrated run of an older module fails at the epoll_pwait steps.
+ * The plain run also uses epoll_pwait / epoll_pwait2 on the instance that stays at home (0088, steps 10-20).
  *
  *     ./epollmove -r [countdown]                        migrate, then recall when it says so (0084, step 4b)
  * It changes the moved instances while away and checks them at home. A forked child keeps one instance shared.
@@ -23,6 +24,8 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <poll.h>
+#include <signal.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -111,6 +114,119 @@ static void connect_pair(int ls, const struct sockaddr_in *a, int *cli, int *con
     *conn = accept(ls, NULL, NULL);
     if (*conn < 0)
         die("accept");
+}
+
+#ifndef SYS_epoll_pwait2
+#define SYS_epoll_pwait2 441
+#endif
+
+static volatile sig_atomic_t alarms;
+
+static void on_alarm(int sig) { (void)sig; alarms++; }
+
+static long now_ms(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* the system call itself; @ms < 0: no timeout */
+static int pwait2(int ep, struct epoll_event *ev, long ms, const sigset_t *mask, size_t size)
+{
+    struct { long long sec, nsec; } t = { ms / 1000, (ms % 1000) * 1000000 };
+
+    return syscall(SYS_epoll_pwait2, ep, ev, 4, ms < 0 ? NULL : &t, mask, size);
+}
+
+/* 1: the system call left the register of its first argument alone, as every Linux system call does */
+static int keeps_rdi(long nr, int ep, struct epoll_event *ev)
+{
+#ifdef __x86_64__
+    register long r10 __asm__("r10") = 0;
+    register long r8 __asm__("r8") = 0;
+    register long r9 __asm__("r9") = 8;
+    long rax = nr, rdi = ep;
+
+    __asm__ volatile("syscall" : "+a"(rax), "+D"(rdi)
+                     : "S"(ev), "d"(4L), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return rdi == ep && rax >= 0;
+#else
+    (void)nr; (void)ep; (void)ev;
+    return 1;
+#endif
+}
+
+/* @ep stays at home and watches @r; @w is the other end */
+static void pwait_test(int ep, int w, int r)
+{
+    struct sigaction sa = { .sa_handler = on_alarm };
+    sigset_t blocked, open_mask, shut_mask, cur;
+    struct epoll_event ev[4];
+    long t0, t;
+    int n, err;
+
+    sigaction(SIGALRM, &sa, NULL);
+    sigemptyset(&open_mask);
+    sigemptyset(&shut_mask);
+    sigaddset(&shut_mask, SIGALRM);
+    blocked = shut_mask;
+
+    t0 = now_ms();
+    n = epoll_pwait(ep, ev, 4, 1000, NULL);
+    t = now_ms() - t0;
+    verdict("10 epoll_pwait on the instance at home: times out", n == 0 && t >= 900);
+    put1(w);
+    expect(ep, 1, r, 3000, "11 epoll_pwait reports data");
+    take(r);
+
+    alarms = 0;
+    alarm(1);
+    t0 = now_ms();
+    n = epoll_pwait(ep, ev, 4, 2500, &shut_mask);
+    t = now_ms() - t0;
+    verdict("12 a signal the wait mask blocks does not end the wait", n == 0 && t >= 2300 && alarms == 1);
+
+    sigprocmask(SIG_BLOCK, &blocked, NULL);
+    alarms = 0;
+    alarm(1);
+    t0 = now_ms();
+    n = epoll_pwait(ep, ev, 4, 10000, &open_mask);
+    err = errno;
+    t = now_ms() - t0;
+    verdict("13 a signal the wait mask unblocks ends it, handler run", n == -1 && err == EINTR && alarms == 1 && t < 5000);
+    alarm(0);
+    sigprocmask(SIG_BLOCK, NULL, &cur);
+    verdict("14 and the old mask is back", sigismember(&cur, SIGALRM) == 1);
+    alarms = 0;
+    raise(SIGALRM);                             /* pending before the call */
+    n = epoll_pwait(ep, ev, 4, 10000, &open_mask);
+    err = errno;
+    verdict("15 a pending signal is delivered by the wait", n == -1 && err == EINTR && alarms == 1);
+
+    t0 = now_ms();
+    n = pwait2(ep, ev, 1500, NULL, 8);
+    t = now_ms() - t0;
+    verdict("16 epoll_pwait2: times out", n == 0 && t >= 1400);
+    put1(w);
+    n = pwait2(ep, ev, 3000, NULL, 8);
+    verdict("17 epoll_pwait2 reports data", n == 1 && ev[0].data.u64 == (TAG | r));
+    take(r);
+    alarms = 0;
+    alarm(1);
+    n = pwait2(ep, ev, -1, &open_mask, 8);
+    err = errno;
+    verdict("18 epoll_pwait2 without timeout, ended by an unblocked signal", n == -1 && err == EINTR && alarms == 1);
+    alarm(0);
+    n = pwait2(ep, ev, 0, &open_mask, 4);
+    err = errno;
+    verdict("19 a wrong mask size is still EINVAL", n == -1 && err == EINVAL);
+    sigprocmask(SIG_UNBLOCK, &blocked, NULL);
+    put1(w);                                    /* so that both calls return at once */
+    verdict("20 epoll_wait and epoll_pwait keep the argument register",
+            keeps_rdi(SYS_epoll_wait, ep, ev) && keeps_rdi(SYS_epoll_pwait, ep, ev));
+    take(r);
 }
 
 static int recall_test(int countdown)
@@ -328,6 +444,8 @@ int main(int argc, char **argv)
     put1(p[1]);
     expect(b_ep, 0, p[0], 3000, "9 the dup()ed instance stays at home and works");
     take(p[0]);
+
+    pwait_test(b_ep, p[1], p[0]);
 
     close(a_ep);
     close(b_dup);
