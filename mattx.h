@@ -1862,6 +1862,7 @@ struct mattx_rpc_work {
 
     // For UNAME
     bool is_uname;
+    struct mattx_ticket *uname_t;   // legacy uname: its own ticket (req_id on the wire), so threads of one Surrogate do not share the per-guest slot
 
     // For PRLIMIT64
     bool is_prlimit64;

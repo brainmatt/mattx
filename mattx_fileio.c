@@ -7550,19 +7550,47 @@ static void handle_sys_recvmsg_reply(struct mattx_link *link, struct mattx_heade
 
 
 
+/*
+ * uname() of a Surrogate answers with the HOME node's struct new_utsname, as the Deputy sees it. Served in a kworker, like
+ * pipe2: the receiver kthread's own UTS namespace is not the Deputy's (a Deputy in a container or after unshare(CLONE_NEWUTS)
+ * has its own hostname), so the kworker borrows the Deputy's nsproxy for the copy (the same trick as shmget and friends).
+ * No Deputy (already gone): the namespace of the kworker, as before.
+ */
+struct mattx_uname_kworker_ctx { struct work_struct work; struct mattx_sys_uname_req req; int target_node; };
+static void mattx_uname_kworker(struct work_struct *work) {
+    struct mattx_uname_kworker_ctx *ctx = container_of(work, struct mattx_uname_kworker_ctx, work);
+    struct mattx_sys_uname_reply reply;
+    struct task_struct *deputy = NULL;
+    struct nsproxy *old_ns = current->nsproxy;
+    struct mattx_link *link;
+
+    memset(&reply, 0, sizeof(reply));
+    reply.orig_pid = ctx->req.orig_pid;
+    reply.req_id = ctx->req.req_id;
+    reply.error = 0;
+
+    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
+    if (deputy) current->nsproxy = deputy->nsproxy;
+    memcpy(&reply.uts, utsname(), sizeof(struct new_utsname));   // uts_sem is not exported to modules (as before: no lock)
+    current->nsproxy = old_ns;
+    if (deputy) put_task_struct(deputy);
+
+    link = READ_ONCE(cluster_map[ctx->target_node]);
+    if (link) mattx_comm_send(link, MATTX_MSG_SYS_UNAME_REPLY, &reply, sizeof(reply));
+    kfree(ctx);
+}
+
 static void handle_sys_uname_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_uname_req *req = payload;
-    struct mattx_sys_uname_reply reply;
+    struct mattx_uname_kworker_ctx *ctx;
 
     if (!payload || hdr->length < sizeof(*req)) return;
-    memset(&reply, 0, sizeof(reply));
-    reply.orig_pid = req->orig_pid;
-    reply.req_id = req->req_id;
-    reply.error = 0;
-    
-    memcpy(&reply.uts, utsname(), sizeof(struct new_utsname));
-    
-    if (cluster_map[hdr->sender_id]) mattx_comm_send(cluster_map[hdr->sender_id], MATTX_MSG_SYS_UNAME_REPLY, &reply, sizeof(reply));
+    ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
+    if (!ctx) return;       // the Surrogate's wait ends with its own cancel / timeout, like a lost message
+    INIT_WORK(&ctx->work, mattx_uname_kworker);
+    memcpy(&ctx->req, req, sizeof(*req));
+    ctx->target_node = hdr->sender_id;
+    schedule_work(&ctx->work);
 }
 
 static void handle_sys_uname_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
