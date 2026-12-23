@@ -1209,6 +1209,9 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 }
                 spin_unlock(&guest_lock);
 
+                if (rpc->sock_level == SOL_SOCKET && rpc->sock_optname == SO_ERROR)
+                    mattx_gpoll_consume(rpc->orig_pid, rpc->remote_fd, EPOLLERR);    // 0079
+
                 if (error == 0) {
                     if (read_buf && optlen > 0) {
                         access_process_vm(surrogate, (unsigned long)rpc->buff, read_buf, optlen, FOLL_WRITE | FOLL_FORCE);
@@ -5286,6 +5289,7 @@ static void mattx_connect_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! connect() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 done:
+    mattx_gpoll_consume(tw->orig_pid, tw->remote_fd, MATTX_POLL_ALL_BITS);    // 0079
     mattx_ticket_del(t);
 out:
     regs->ax = mattx_ticket_errno(ret);       // 0037a: a cancelled connect restarts (the handshake keeps running)
@@ -5649,6 +5653,7 @@ static void mattx_listen_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! listen() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 done:
+    mattx_gpoll_consume(tw->orig_pid, tw->remote_fd, MATTX_POLL_ALL_BITS);    // 0079
     mattx_ticket_del(t);
 out:
     regs->ax = mattx_ticket_errno(ret);       // nothing was done and the wait was interrupted: restart
@@ -5906,6 +5911,7 @@ static void mattx_sendto_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! sendto on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 out:
+    mattx_gpoll_consume(tw->orig_pid, tw->remote_fd, MATTX_POLL_OUT_BITS);    // 0079
     regs->ax = mattx_ticket_errno(ret);       // 0037a: nothing sent and interrupted: restart
     kfree(tw);
 }
@@ -6188,6 +6194,7 @@ static void mattx_recvfrom_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! recvfrom on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
 
 out:
+    mattx_gpoll_consume(tw->orig_pid, tw->remote_fd, MATTX_POLL_IN_BITS);    // 0079
     kfree(meta);
     regs->ax = mattx_ticket_errno(ret);       // 0037a: nothing received and interrupted: restart
     kfree(tw);
@@ -8742,6 +8749,7 @@ static void mattx_sendmsg_tw_fn(struct callback_head *cb) {
     struct pt_regs *regs = task_pt_regs(current);
 
     regs->ax = mattx_ticket_errno(mattx_sendmsg_do(tw));    // 0037a
+    mattx_gpoll_consume(tw->orig_pid, tw->remote_fd, MATTX_POLL_OUT_BITS);    // 0079
     kfree(tw);
 }
 
@@ -8896,6 +8904,7 @@ static void mattx_sendmmsg_tw_fn(struct callback_head *cb) {
     regs->ax = done ? (long)done : mattx_ticket_errno(err);     // 0037a
     mattx_dbg("[RPC] Illusion Complete! sendmmsg on Ghost FD sent %u datagrams, returned %ld (thread %d)\n",
               done, (long)regs->ax, current->pid);
+    mattx_gpoll_consume(tw->orig_pid, tw->remote_fd, MATTX_POLL_OUT_BITS);    // 0079
     kfree(tw);
 }
 
@@ -9179,6 +9188,7 @@ static void mattx_recvmsg_tw_fn(struct callback_head *cb) {
     struct pt_regs *regs = task_pt_regs(current);
 
     regs->ax = mattx_ticket_errno(mattx_recvmsg_do(tw));    // 0037a
+    mattx_gpoll_consume(tw->orig_pid, tw->remote_fd, MATTX_POLL_IN_BITS);    // 0079
     kfree(tw);
 }
 
@@ -9369,6 +9379,7 @@ static void mattx_recvmmsg_tw_fn(struct callback_head *cb) {
     mattx_dbg("[RPC] Illusion Complete! recvmmsg on Ghost FD received %u datagrams, returned %ld (thread %d)\n",
               done, (long)regs->ax, current->pid);
 out:
+    mattx_gpoll_consume(tw->orig_pid, tw->remote_fd, MATTX_POLL_IN_BITS);    // 0079
     kfree(tw);
 }
 

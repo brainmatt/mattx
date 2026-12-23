@@ -1720,6 +1720,7 @@ struct mattx_poll_disarm {
 };
 #define MATTX_POLL_IN_BITS  (EPOLLIN | EPOLLRDNORM | EPOLLRDBAND | EPOLLPRI | EPOLLERR)
 #define MATTX_POLL_OUT_BITS (EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND | EPOLLERR)
+#define MATTX_POLL_ALL_BITS ((__force __poll_t)~0U)
 bool mattx_gpoll_enabled(void);
 __poll_t mattx_gpoll_poll(struct file *file, struct poll_table_struct *wait);
 void mattx_gpoll_consume(u32 orig_pid, u32 remote_fd, __poll_t bits);

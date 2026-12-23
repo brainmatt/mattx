@@ -4,6 +4,7 @@
  * The listener is created BEFORE the migration (a proxy on the Surrogate), the epoll instance and an eventfd
  * AFTER it (local to the Surrogate). Run it, migrate it during the countdown:
  *     ./pollwormhole [countdown seconds, default 30]
+ * Steps 13-19 are the socket calls (0079), on sockets created AFTER the migration.
  * A stock kernel passes every step. With truthful_poll=0 a migrated run is expected to FAIL.
  */
 #define _GNU_SOURCE
@@ -13,6 +14,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/uio.h>
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -49,6 +52,107 @@ static void watch(int ep, int op, int fd, uint32_t events)
 
     if (epoll_ctl(ep, op, fd, &ev) < 0)
         die("epoll_ctl");
+}
+
+/* wait for @fd; true if it was reported with all of @bits and none of @never */
+static int ready(int ep, int fd, uint32_t bits, uint32_t never)
+{
+    struct epoll_event ev[4];
+    int i, n = epoll_pwait(ep, ev, 4, 3000, NULL);
+
+    for (i = 0; i < n; i++)
+        if (ev[i].data.fd == fd)
+            return (ev[i].events & bits) == bits && !(ev[i].events & never);
+    return 0;
+}
+
+/* each call drains what it received: a level-triggered set must be quiet afterwards */
+static void socket_calls(const struct sockaddr_in *srv, int ls)
+{
+    struct sockaddr_in u = { .sin_family = AF_INET };
+    socklen_t ulen = sizeof(u), elen = sizeof(int);
+    int ep = epoll_create1(0), cli, conn, us, uc, err = -1, r;
+    char buf[16];
+    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+    struct mmsghdr mm = { .msg_hdr = { .msg_iov = &iov, .msg_iovlen = 1 } };
+
+    if (ep < 0)
+        die("epoll_create1");
+
+    /* registered BEFORE connect: an unconnected socket is OUT|HUP, a connected one must not stay HUP */
+    cli = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (cli < 0)
+        die("socket");
+    watch(ep, EPOLL_CTL_ADD, cli, EPOLLOUT);
+    check("13 unconnected socket reports OUT|HUP", ready(ep, cli, EPOLLOUT | EPOLLHUP, 0), "(not reported)");
+    r = connect(cli, (const struct sockaddr *)srv, sizeof(*srv));
+    if (r < 0 && errno != EINPROGRESS)
+        die("connect");
+    r = ready(ep, cli, EPOLLOUT, EPOLLHUP | EPOLLERR);
+    if (getsockopt(cli, SOL_SOCKET, SO_ERROR, &err, &elen) < 0)
+        die("SO_ERROR");
+    check("14 non-blocking connect: writable, no stale HUP", r && err == 0, "(stale or missing state)");
+    conn = accept(ls, NULL, NULL);
+    if (conn < 0)
+        die("accept");
+    watch(ep, EPOLL_CTL_DEL, cli, 0);
+    watch(ep, EPOLL_CTL_ADD, conn, EPOLLIN);
+    expect(ep, -1, 1000, "15 new connection is quiet");
+
+    if (send(cli, "a", 1, 0) != 1)
+        die("send");
+    expect(ep, conn, 3000, "16 send() wakes the peer");
+    if (recv(conn, buf, sizeof(buf), 0) != 1)
+        die("recv");
+    expect(ep, -1, 1000, "17 quiet after recv()");
+
+    iov.iov_len = 1;
+    if (sendmsg(cli, &msg, 0) != 1)
+        die("sendmsg");
+    expect(ep, conn, 3000, "18 sendmsg() wakes the peer");
+    iov.iov_len = sizeof(buf);
+    if (recvmsg(conn, &msg, 0) != 1)
+        die("recvmsg");
+    expect(ep, -1, 1000, "19 quiet after recvmsg()");
+
+    watch(ep, EPOLL_CTL_DEL, conn, 0);
+    watch(ep, EPOLL_CTL_ADD, cli, EPOLLOUT);
+    if (send(cli, "b", 1, 0) != 1)
+        die("send");
+    check("20 writable again after a send", ready(ep, cli, EPOLLOUT, 0), "(no EPOLLOUT)");
+    watch(ep, EPOLL_CTL_DEL, cli, 0);
+
+    u.sin_addr.s_addr = inet_addr("127.0.0.1");
+    us = socket(AF_INET, SOCK_DGRAM, 0);
+    uc = socket(AF_INET, SOCK_DGRAM, 0);
+    if (us < 0 || uc < 0 || bind(us, (struct sockaddr *)&u, sizeof(u)) < 0 ||
+        getsockname(us, (struct sockaddr *)&u, &ulen) < 0 || connect(uc, (struct sockaddr *)&u, sizeof(u)) < 0)
+        die("udp setup");
+    watch(ep, EPOLL_CTL_ADD, us, EPOLLIN);
+    expect(ep, -1, 1000, "21 idle UDP socket is quiet");
+
+    if (sendto(uc, "c", 1, 0, NULL, 0) != 1)
+        die("sendto");
+    expect(ep, us, 3000, "22 datagram wakes");
+    if (recvfrom(us, buf, sizeof(buf), 0, NULL, NULL) != 1)
+        die("recvfrom");
+    expect(ep, -1, 1000, "23 quiet after recvfrom()");
+
+    iov.iov_len = 1;
+    if (sendmmsg(uc, &mm, 1, 0) != 1)
+        die("sendmmsg");
+    expect(ep, us, 3000, "24 sendmmsg() wakes");
+    iov.iov_len = sizeof(buf);
+    if (recvmmsg(us, &mm, 1, 0, NULL) != 1)
+        die("recvmmsg");
+    expect(ep, -1, 1000, "25 quiet after recvmmsg()");
+
+    close(us);
+    close(uc);
+    close(conn);
+    close(cli);
+    close(ep);
 }
 
 int main(int argc, char **argv)
@@ -132,6 +236,8 @@ int main(int argc, char **argv)
         if (read(conn, buf, sizeof(buf)) != 1)
             die("read");
     }
+
+    socket_calls(&a, ls);
 
     close(conn);
     close(cli);

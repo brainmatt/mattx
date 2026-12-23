@@ -173,6 +173,7 @@ install:
 	sudo rm -f /usr/local/bin/rebindtest
 	sudo rm -f /usr/local/bin/recvflagstest
 	sudo rm -f /usr/local/bin/thrsocktest
+	sudo rm -f /usr/local/bin/pollwormhole
 	sudo rm -f /etc/mattx.conf
 	sudo rm -f /etc/systemd/system/mattx.service
 	sudo cp -f bin/migtest /usr/local/bin/migtest
@@ -193,6 +194,7 @@ install:
 	sudo cp -f bin/rebindtest /usr/local/bin/rebindtest
 	sudo cp -f bin/recvflagstest /usr/local/bin/recvflagstest
 	sudo cp -f bin/thrsocktest /usr/local/bin/thrsocktest
+	sudo cp -f bin/pollwormhole /usr/local/bin/pollwormhole
 	sudo cp -f bin/epolltest /usr/local/bin/epolltest
 	sudo cp -f bin/threadtest /usr/local/bin/threadtest
 	sudo cp -f bin/threadtest2 /usr/local/bin/threadtest2
@@ -247,6 +249,7 @@ uninstall:
 	sudo rm -f /usr/local/bin/rebindtest
 	sudo rm -f /usr/local/bin/recvflagstest
 	sudo rm -f /usr/local/bin/thrsocktest
+	sudo rm -f /usr/local/bin/pollwormhole
 	sudo rm -f /usr/local/bin/mattx-stub
 	sudo rm -f /usr/local/sbin/mattx-discd
 	sudo rm -f /usr/local/bin/mattx-admin
