@@ -6,6 +6,7 @@
  *     ./pollwormhole [countdown seconds, default 30]
  * Steps 13-19 are the socket calls (0079), on sockets created AFTER the migration.
  * Steps 26-31 are poll(), select() and pselect() on a proxy fd and a local fd in one set (0080).
+ * Steps 32-35 are read() and write() on a socketpair() and a pipe(2) made AFTER the migration (0081).
  * A stock kernel passes every step. With truthful_poll=0 a migrated run is expected to FAIL.
  */
 #define _GNU_SOURCE
@@ -203,6 +204,39 @@ static void mixed_sets(int proxy, int peer, int local)
     }
 }
 
+/*
+ * read()/write() by the leader thread on pipes and sockets that exist only on this node. socketpair() and pipe(2)
+ * are not hooked (glibc's pipe() may use either number, so the syscall is named). Non-blocking: nothing can hang.
+ */
+static void local_pair(const char *wstep, const char *rstep, int rfd, int wfd)
+{
+    char buf[8] = "", why[96];
+    ssize_t n;
+
+    fcntl(rfd, F_SETFL, O_NONBLOCK);
+    fcntl(wfd, F_SETFL, O_NONBLOCK);
+    n = write(wfd, "node", 4);
+    snprintf(why, sizeof(why), "(write = %zd %s)", n, n < 0 ? strerror(errno) : "");
+    check(wstep, n == 4, why);
+    n = read(rfd, buf, sizeof(buf));
+    snprintf(why, sizeof(why), "(read = %zd %s)", n, n < 0 ? strerror(errno) : "");
+    check(rstep, n == 4 && !memcmp(buf, "node", 4), why);
+    close(rfd);
+    close(wfd);
+}
+
+static void local_fds(void)
+{
+    int sv[2], p[2];
+
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+        die("socketpair");
+    local_pair("32 socketpair: write", "33 socketpair: read", sv[0], sv[1]);
+    if (syscall(SYS_pipe, p) < 0)
+        die("pipe");
+    local_pair("34 pipe: write", "35 pipe: read", p[0], p[1]);
+}
+
 int main(int argc, char **argv)
 {
     int countdown = argc > 1 ? atoi(argv[1]) : 30, one = 1, ls, cli, conn, ep, efd;
@@ -293,6 +327,7 @@ int main(int argc, char **argv)
     close(ls);
     close(efd);
     close(ep);
+    local_fds();
     printf("pollwormhole: %d FAIL(s)\n", fails);
     return fails != 0;
 }

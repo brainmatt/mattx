@@ -1800,9 +1800,8 @@ static ssize_t mattx_fake_read_iter(struct kiocb *iocb, struct iov_iter *to)
  * EPIPE / EAGAIN / EBADF never reached the application, a full pipe could not slow the writer down
  * (the home node queued without limit) and one blocked write held up every forwarded write of the node.
  *
- * Called in process context of the writing thread: from mattx_fake_write() below and from the task_work
- * of the write() kretprobe (mattx_write_tw_fn in mattx_hooks.c). A blocking write writes everything
- * (chunk by chunk); it stops early on an error, an interruption, or a short write (non-blocking file).
+ * Called in process context of the writing thread, from mattx_fake_write() below (the write() of a Ghost
+ * file). A blocking write writes everything (chunk by chunk); it stops early on an error, an interruption, or a short write (non-blocking file).
  */
 // One request of at most MATTX_WRITE_CHUNK bytes. Bytes written (0 .. chunk) or -errno; -EINTR: interrupted
 // before anything was written.

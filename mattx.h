@@ -1300,7 +1300,7 @@ struct mattx_sys_epoll_wait_cancel {
 };
 /*
  * THE TICKET: one proxied request that exactly ONE Surrogate thread waits for (the skeleton is in
- * mattx_fileio.c, the pattern in mattx_read_tw_fn() in mattx_hooks.c). The syscall-specific parts
+ * mattx_fileio.c, the task_works in mattx_hooks.c show the pattern). The syscall-specific parts
  * stay flat and per syscall; only this small skeleton is shared.
  */
 struct mattx_ticket {
@@ -1795,8 +1795,6 @@ struct mattx_rpc_work {
     // --- Send/Recv Workqueue Fields ---
     bool is_sendto;
     bool is_recvfrom;
-    bool is_read;   // For the IPC Wormhole
-    bool is_write;  // For the IPC Wormhole
     void __user *buff;
     size_t len;
     size_t size;    
