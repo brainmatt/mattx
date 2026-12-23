@@ -5653,6 +5653,12 @@ bool mattx_ticket_complete(int home_node, u32 orig_pid, u32 req_id, long retval,
  * consumed). -EINTR: no reply could be obtained at all (dying task, lost link, dead home node).
  * A timeout (MAX_SCHEDULE_TIMEOUT = none) that elapses is handled like an interruption.
  */
+/* Coverage counters (/sys/module/mattx/parameters/ticket_*): waits interrupted by a freeze/signal (CANCEL sent), and
+ * those that got a final answer to the CANCEL. A cancelled wait is the interrupted path every ticketed syscall has. */
+static unsigned long mattx_ticket_cancels, mattx_ticket_cancel_answered;
+module_param_named(ticket_cancels, mattx_ticket_cancels, ulong, 0444);
+module_param_named(ticket_cancel_answered, mattx_ticket_cancel_answered, ulong, 0444);
+
 int mattx_ticket_wait(struct mattx_ticket *t, long timeout)
 {
     struct mattx_sys_req_cancel cancel = { .orig_pid = t->orig_pid, .req_id = t->req_id };
@@ -5675,9 +5681,12 @@ int mattx_ticket_wait(struct mattx_ticket *t, long timeout)
         return -EINTR;
     }
 
+    __sync_fetch_and_add(&mattx_ticket_cancels, 1);
     rc = wait_for_completion_killable_timeout(&t->done, MATTX_TICKET_CANCEL_WAIT);
-    if (rc > 0)
+    if (rc > 0) {
+        __sync_fetch_and_add(&mattx_ticket_cancel_answered, 1);
         return 0;
+    }
     mattx_dbg("[RPC] PID %u req %u: no answer to the CANCEL, giving up\n", t->orig_pid, t->req_id);
     return -EINTR;
 }
