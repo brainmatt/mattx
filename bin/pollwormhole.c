@@ -5,6 +5,7 @@
  * AFTER it (local to the Surrogate). Run it, migrate it during the countdown:
  *     ./pollwormhole [countdown seconds, default 30]
  * Steps 13-19 are the socket calls (0079), on sockets created AFTER the migration.
+ * Steps 26-31 are poll(), select() and pselect() on a proxy fd and a local fd in one set (0080).
  * A stock kernel passes every step. With truthful_poll=0 a migrated run is expected to FAIL.
  */
 #define _GNU_SOURCE
@@ -16,6 +17,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/uio.h>
+#include <sys/select.h>
+#include <sys/syscall.h>
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -155,6 +158,51 @@ static void socket_calls(const struct sockaddr_in *srv, int ls)
     close(ep);
 }
 
+/* which of the two fds does this call report? bit 0: the proxy, bit 1: the local eventfd; -1: error */
+static int ask(int how, int proxy, int local)
+{
+    struct pollfd p[2] = { { .fd = proxy, .events = POLLIN }, { .fd = local, .events = POLLIN } };
+    struct timeval tv = { .tv_sec = 1 };
+    struct timespec ts = { .tv_sec = 1 };
+    fd_set in;
+    int n, max = proxy > local ? proxy : local;
+
+    FD_ZERO(&in);
+    FD_SET(proxy, &in);
+    FD_SET(local, &in);
+    if (how == 0) {
+        n = poll(p, 2, 1000);
+        return n < 0 ? -1 : (!!(p[0].revents & POLLIN)) | (!!(p[1].revents & POLLIN)) << 1;
+    }
+    n = how == 1 ? (int)syscall(SYS_select, max + 1, &in, NULL, NULL, &tv) : pselect(max + 1, &in, NULL, NULL, &ts, NULL);
+    return n < 0 ? -1 : (!!FD_ISSET(proxy, &in)) | (!!FD_ISSET(local, &in)) << 1;
+}
+
+static void mixed_sets(int proxy, int peer, int local)
+{
+    static const char *const name[] = { "poll", "select", "pselect" };
+    char step[64], buf[16];
+    uint64_t v = 1;
+    int how, step_no = 26;
+
+    for (how = 0; how < 3; how++) {
+        snprintf(step, sizeof(step), "%d %s: only the local fd is ready", step_no++, name[how]);
+        if (write(local, &v, sizeof(v)) != sizeof(v))
+            die("eventfd write");
+        check(step, ask(how, proxy, local) == 2, "(wrong set)");
+        if (read(local, &v, sizeof(v)) != sizeof(v))
+            die("eventfd read");
+
+        snprintf(step, sizeof(step), "%d %s: only the proxy fd is ready", step_no++, name[how]);
+        if (write(peer, "m", 1) != 1)
+            die("write");
+        check(step, ask(how, proxy, local) == 1, "(wrong set)");
+        if (read(proxy, buf, sizeof(buf)) != 1)
+            die("read");
+        v = 1;
+    }
+}
+
 int main(int argc, char **argv)
 {
     int countdown = argc > 1 ? atoi(argv[1]) : 30, one = 1, ls, cli, conn, ep, efd;
@@ -238,6 +286,7 @@ int main(int argc, char **argv)
     }
 
     socket_calls(&a, ls);
+    mixed_sets(conn, cli, efd);
 
     close(conn);
     close(cli);

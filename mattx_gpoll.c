@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * 0078 (PROTOTYPE): "truthful ghost poll".
+ * 0078: "truthful ghost poll".
  *
- * A proxy FD on the Surrogate used to claim "always ready". With truthful_poll=1 its ->poll reports what the
+ * A proxy FD on the Surrogate used to claim "always ready". Its ->poll reports what the
  * home node's file really says, so the Surrogate's OWN epoll / ppoll can wait for proxy and local FDs together.
  *
  * Surrogate: per polled proxy file a wait queue and a cached mask. POLL_ARM tells home which bits are already
@@ -16,17 +16,7 @@
 #include <linux/file.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
-#include <linux/moduleparam.h>
 #include "mattx.h"
-
-static bool truthful_poll;      // Surrogate side switch; the home side always serves POLL_ARM
-module_param(truthful_poll, bool, 0644);
-MODULE_PARM_DESC(truthful_poll, "PROTOTYPE: proxy FDs report real readiness and guests create epoll instances natively");
-
-bool mattx_gpoll_enabled(void)
-{
-    return READ_ONCE(truthful_poll);
-}
 
 /* ---------------------------------------------------------------- Surrogate side */
 
@@ -415,7 +405,7 @@ void mattx_gpoll_init(void)
     BUILD_BUG_ON(MATTX_MSG_POLL_DISARM >= 256);     // size of the handler table
     watch_wq = alloc_ordered_workqueue("mattx_gpoll", WQ_MEM_RECLAIM);
     if (!watch_wq)
-        pr_err("MattX:[GPOLL] no workqueue: truthful_poll will not work with this node as home\n");
+        pr_err("MattX:[GPOLL] no workqueue: proxy FDs homed here will never become ready\n");
     mattx_register_handler(MATTX_MSG_POLL_ARM, handle_poll_arm);
     mattx_register_handler(MATTX_MSG_POLL_EVENT, handle_poll_event);
     mattx_register_handler(MATTX_MSG_POLL_DISARM, handle_poll_disarm);

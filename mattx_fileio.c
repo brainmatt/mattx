@@ -2000,8 +2000,8 @@ static int mattx_fake_release(struct inode *inode, struct file *file) {
 static __poll_t mattx_fake_poll(struct file *file, struct poll_table_struct *wait) {
     struct mattx_fake_fd_info *fd_info = file->private_data;
 
-    // 0078 (prototype): tell the truth. MattXFS export slots are regular files, they stay "always ready".
-    if (mattx_gpoll_enabled() && fd_info && fd_info->remote_fd < MATTX_MFS_FD_BASE)
+    // 0078/0080: tell the truth. MattXFS export slots are regular files, they stay "always ready".
+    if (fd_info && fd_info->remote_fd < MATTX_MFS_FD_BASE)
         return mattx_gpoll_poll(file, wait);
 
     return EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP;

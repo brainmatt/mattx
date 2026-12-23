@@ -1721,7 +1721,6 @@ struct mattx_poll_disarm {
 #define MATTX_POLL_IN_BITS  (EPOLLIN | EPOLLRDNORM | EPOLLRDBAND | EPOLLPRI | EPOLLERR)
 #define MATTX_POLL_OUT_BITS (EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND | EPOLLERR)
 #define MATTX_POLL_ALL_BITS ((__force __poll_t)~0U)
-bool mattx_gpoll_enabled(void);
 __poll_t mattx_gpoll_poll(struct file *file, struct poll_table_struct *wait);
 void mattx_gpoll_consume(u32 orig_pid, u32 remote_fd, __poll_t bits);
 void mattx_gpoll_release(struct file *file);
@@ -1805,28 +1804,9 @@ struct mattx_rpc_work {
     // For ACCEPT
     bool is_accept;
 
-    // For POLL
-    bool is_poll;
     int nfds;
     int timeout;
-    struct mattx_pollfd poll_fds[16];
-    void __user *poll_ufds; // Pointer to the user-space array    
-
-    // For SELECT / PSELECT6 ---
-    bool is_select;
-    bool is_pselect6;
-    int select_nfds;
-    fd_set in_fds;
-    fd_set out_fds;
-    fd_set ex_fds;
-    int timeout_ms;
-    void __user *select_readfds_ptr;
-    void __user *select_writefds_ptr;
-    void __user *select_exceptfds_ptr;
-
-    // For EPOLL_CREATE ---
-    bool is_epoll_create;
-    int epoll_flags;
+    int timeout_ms;     // the home side epoll_wait waiter
 
     // For EPOLL_CTL ---
     bool is_epoll_ctl;
