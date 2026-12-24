@@ -2518,6 +2518,8 @@ extern mattx_task_work_add_fn real_task_work_add;
 
 typedef long (*mattx_sys_epoll_create1_fn)(const struct pt_regs *regs);
 extern mattx_sys_epoll_create1_fn real_sys_epoll_create1;
+typedef long (*mattx_sys_eventfd2_fn)(const struct pt_regs *regs);
+extern mattx_sys_eventfd2_fn real_sys_eventfd2;
 
 typedef long (*mattx_sys_epoll_ctl_fn)(const struct pt_regs *regs);
 extern mattx_sys_epoll_ctl_fn real_sys_epoll_ctl;
@@ -2620,7 +2622,35 @@ struct mattx_epr_fd {
 #define MATTX_EPR_EXT_MAX (sizeof(struct mattx_ep_ext_hdr) + \
                            MATTX_EP_MAX_INST * (sizeof(struct mattx_epr_inst) + MATTX_EPR_MAX_FDS * sizeof(struct mattx_epr_fd)) + \
                            MATTX_EP_MAX_ITEMS * sizeof(struct mattx_ep_item))
-size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_node, void *dst);
+size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_node, void *dst, const void *efd_ext);
+
+/*
+ * 0089: THE EVENTFD EXTENSION of the RETURN blueprint (mattx_efdmove.c), between the fd and the epoll extension:
+ *
+ *   [ ... | fd extension | struct mattx_efd_ext_hdr | count x struct mattx_efd_ent | epoll extension ]
+ *
+ * One entry per fd number. Entries with the same @group are one eventfd (dup).
+ */
+#define MATTX_EFD_EXT_MAGIC 0x30444645U     // "EFD0"
+#define MATTX_EFD_MAX 512
+#define MATTX_EFD_F_SEMAPHORE 1U
+#define MATTX_EFD_F_NONBLOCK  2U
+#define MATTX_EFD_F_CLOEXEC   4U            // of this fd number
+struct mattx_efd_ext_hdr {
+    u32 magic;
+    u32 count;
+} __attribute__((packed));
+struct mattx_efd_ent {
+    u32 fd;
+    u32 group;          // index of the first entry of the same eventfd
+    u32 flags;
+    u32 value;          // the counter; eventfd2() takes 32 bits
+} __attribute__((packed));
+#define MATTX_EFD_EXT_MAX (sizeof(struct mattx_efd_ext_hdr) + MATTX_EFD_MAX * sizeof(struct mattx_efd_ent))
+size_t mattx_efd_pack_place(struct task_struct *task, void *dst);
+bool mattx_efd_listed(const void *efd_ext, u32 fd);
+const u8 *mattx_ext_after_efd(const struct mattx_migration_req *req, size_t req_len);
+void mattx_efd_restore(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len, bool fds_ok);
 void mattx_ep_forget(u32 orig_pid, int home_node);
 struct mattx_ep_sync;
 struct mattx_ep_sync *mattx_ep_sync_prepare(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len);

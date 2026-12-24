@@ -48,6 +48,7 @@ mattx_sys_getsockopt_fn real_sys_getsockopt = NULL;
 mattx_sys_sendmsg_fn real_sys_sendmsg = NULL;
 mattx_sys_recvmsg_fn real_sys_recvmsg = NULL;
 mattx_sys_epoll_create1_fn real_sys_epoll_create1 = NULL;
+mattx_sys_eventfd2_fn real_sys_eventfd2 = NULL;      // 0089
 mattx_sys_epoll_ctl_fn real_sys_epoll_ctl = NULL;
 mattx_sys_epoll_wait_fn real_sys_epoll_wait = NULL;
 mattx_do_epoll_ctl_fn real_do_epoll_ctl = NULL;           // 0082
@@ -130,6 +131,13 @@ static void mattx_resolve_hidden_symbols(void) {
     kp.symbol_name = "__x64_sys_epoll_create1";
     if (register_kprobe(&kp) == 0) {
         real_sys_epoll_create1 = (mattx_sys_epoll_create1_fn)kp.addr;
+        unregister_kprobe(&kp);
+    }
+
+    memset(&kp, 0, sizeof(kp));
+    kp.symbol_name = "__x64_sys_eventfd2";
+    if (register_kprobe(&kp) == 0) {
+        real_sys_eventfd2 = (mattx_sys_eventfd2_fn)kp.addr;
         unregister_kprobe(&kp);
     }
 
@@ -2171,7 +2179,8 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
                        + (MAX_CARRY_FDS * sizeof(struct mattx_fd_file))              // 0035: offsets of the files opened here, behind vmas[]
                        + MATTX_SIG_EXT_MAX                                     // 0044: the signal extension behind the FPU extension
                        + MATTX_FD_EXT_MAX                                      // 0062: the fd extension behind the signal extension
-                       + MATTX_EPR_EXT_MAX                                     // 0084: the epoll extension behind the fd extension
+                       + MATTX_EFD_EXT_MAX                                     // 0089: the eventfd extension behind the fd extension
+                       + MATTX_EPR_EXT_MAX                                     // 0084: the epoll extension behind that
                        + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
     
     // FIX: Use kvzalloc!
@@ -2411,8 +2420,15 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     // 0062: the ghost fds whose number differs from the Deputy's go right behind the signal extension
     actual_payload_size += mattx_fd_pack_place(task, orig_pid, (char *)req + actual_payload_size, "RETURN");
 
-    // 0084: the interest lists of the epoll instances that moved here, behind the fd extension
-    actual_payload_size += mattx_epr_pack_place(task, orig_pid, target_node, (char *)req + actual_payload_size);
+    // 0089: the eventfds created here, behind the fd extension
+    {
+        const void *efd_ext = (char *)req + actual_payload_size;
+
+        actual_payload_size += mattx_efd_pack_place(task, (char *)req + actual_payload_size);
+
+        // 0084: the interest lists of the epoll instances, behind that
+        actual_payload_size += mattx_epr_pack_place(task, orig_pid, target_node, (char *)req + actual_payload_size, efd_ext);
+    }
 
     // FIX: Use kvfree and kvmalloc!
     if (local_migration_req) kvfree(local_migration_req);

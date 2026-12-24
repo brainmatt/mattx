@@ -399,7 +399,7 @@ void mattx_ep_restore(struct task_struct *stub, const struct mattx_migration_req
 
 // One instance of the frozen Surrogate (remembered, or born here), appended to @dst + *used
 static void mattx_epr_pack_one(struct files_struct *files, struct file *ep, u32 origin, u32 orig_pid, char *buf,
-                               u32 *seen, u8 *dst, size_t *used, u32 *total_items, u32 *count)
+                               u32 *seen, u8 *dst, size_t *used, u32 *total_items, u32 *count, const void *efd_ext)
 {
     struct mattx_epr_inst inst = { .origin = origin };
     struct mattx_epr_fd fds[MATTX_EPR_MAX_FDS];
@@ -462,6 +462,8 @@ static void mattx_epr_pack_one(struct files_struct *files, struct file *ep, u32 
                 struct mattx_fake_fd_info *fi = tf->private_data;
 
                 at_home = fi && fi->orig_pid == orig_pid && fi->remote_fd < MATTX_MFS_FD_BASE;
+            } else if (tf && tf == raw && mattx_efd_listed(efd_ext, it.tfd)) {
+                at_home = true;                     // 0089: an eventfd that travels with the process
             }
             spin_unlock(&files->file_lock);
 
@@ -524,7 +526,7 @@ static struct file *mattx_epr_next_born(struct files_struct *files, u32 *fd, str
 }
 
 // Surrogate side of a recall, @task frozen. Always writes a header; returns the bytes used (<= MATTX_EPR_EXT_MAX).
-size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_node, void *dst)
+size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_node, void *dst, const void *efd_ext)
 {
     struct mattx_ep_ext_hdr hdr = { .magic = MATTX_EPR_EXT_MAGIC, .count = 0 };
     struct file *eps[MATTX_EP_MAX_INST];
@@ -549,7 +551,7 @@ size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_nod
     }
     for (i = 0; i < n; i++) {
         if (buf && seen)
-            mattx_epr_pack_one(task->files, eps[i], origin[i], orig_pid, buf, seen, dst, &used, &total_items, &hdr.count);
+            mattx_epr_pack_one(task->files, eps[i], origin[i], orig_pid, buf, seen, dst, &used, &total_items, &hdr.count, efd_ext);
     }
     // 0085: what is left in the table was created here (@eps stays held until this is done)
     if (buf && seen) {
@@ -558,7 +560,7 @@ size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_nod
 
         while ((ep = mattx_epr_next_born(task->files, &fd, eps, n)) != NULL) {
             if (hdr.count < MATTX_EP_MAX_INST)
-                mattx_epr_pack_one(task->files, ep, MATTX_EPR_BORN, orig_pid, buf, seen, dst, &used, &total_items, &hdr.count);
+                mattx_epr_pack_one(task->files, ep, MATTX_EPR_BORN, orig_pid, buf, seen, dst, &used, &total_items, &hdr.count, efd_ext);
             else
                 printk(KERN_WARNING "MattX:[RETURN] more than %d epoll instances: the one at fd %u is lost\n", MATTX_EP_MAX_INST, fd - 1);
             fput(ep);
@@ -572,21 +574,12 @@ size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_nod
     return used;
 }
 
-// The extension behind the fd extension of a return blueprint
+// The epoll extension of a return blueprint, behind the eventfd extension
 static const u8 *mattx_epr_find(const struct mattx_migration_req *req, size_t req_len, struct mattx_ep_ext_hdr *hdr)
 {
-    const u8 *end = (const u8 *)req + req_len, *p = mattx_ext_after_sig(req, req_len);
-    struct mattx_fd_ext_hdr fh;
+    const u8 *end = (const u8 *)req + req_len, *p = mattx_ext_after_efd(req, req_len);
 
-    if (!p || (size_t)(end - p) < sizeof(fh))
-        return NULL;
-    memcpy(&fh, p, sizeof(fh));
-    p += sizeof(fh);
-    if (fh.magic != MATTX_FD_EXT_MAGIC || fh.count > MAX_CARRY_FDS ||
-        (size_t)(end - p) < (size_t)fh.count * sizeof(struct mattx_fd_ext_ent))
-        return NULL;
-    p += (size_t)fh.count * sizeof(struct mattx_fd_ext_ent);
-    if ((size_t)(end - p) < sizeof(*hdr))
+    if (!p || (size_t)(end - p) < sizeof(*hdr))
         return NULL;
     memcpy(hdr, p, sizeof(*hdr));
     if (hdr->magic != MATTX_EPR_EXT_MAGIC || !hdr->count || hdr->count > MATTX_EP_MAX_INST)
