@@ -8791,7 +8791,7 @@ static void mattx_shmctl_kworker(struct work_struct *work) {
     struct mattx_shmctl_kworker_ctx *ctx = container_of(work, struct mattx_shmctl_kworker_ctx, work);
     struct pt_regs regs; memset(&regs, 0, sizeof(regs));
     int ret = -ENOSYS; struct task_struct *deputy = NULL;
-    void *out_buf = kmalloc(128, GFP_KERNEL);
+    void *out_buf = kzalloc(MATTX_SHMCTL_DATA, GFP_KERNEL);
 
     rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
     if (deputy && real_sys_shmctl) {
@@ -8803,10 +8803,16 @@ static void mattx_shmctl_kworker(struct work_struct *work) {
         unsigned long scratchpad = task_pt_regs(deputy)->sp - 8192;
         regs.di = ctx->req.shmid; regs.si = ctx->req.cmd; regs.dx = scratchpad;
         
-        ret = real_sys_shmctl(&regs);
+        // 0092: the scratch area starts clean; IPC_SET gets the caller's struct, not what happens to lie there
+        if (clear_user((void __user *)scratchpad, MATTX_SHMCTL_DATA) ||
+            (ctx->req.cmd == IPC_SET && (ctx->req.data_len != sizeof(struct shmid64_ds) ||
+                                         copy_to_user((void __user *)scratchpad, ctx->req.data, sizeof(struct shmid64_ds)))))
+            ret = -EFAULT;
+        else
+            ret = real_sys_shmctl(&regs);
 
-        if (ret == 0 && out_buf) {
-            if (copy_from_user(out_buf, (void __user *)scratchpad, 128)) {
+        if (ret >= 0 && out_buf) {
+            if (copy_from_user(out_buf, (void __user *)scratchpad, MATTX_SHMCTL_DATA)) {
                 mattx_dbg("[KWORKER] Warning: Failed to read shmid_ds from scratchpad!\n");
                 ret = -EFAULT; // Sabotage the return code so VM2 knows it failed!
             }
@@ -8819,7 +8825,7 @@ static void mattx_shmctl_kworker(struct work_struct *work) {
     }
 
     struct mattx_sys_shmctl_reply reply = { .orig_pid = ctx->req.orig_pid, .error = ret };
-    if (ret == 0 && out_buf) memcpy(reply.data, out_buf, 128);
+    if (ret >= 0 && out_buf) memcpy(reply.data, out_buf, MATTX_SHMCTL_DATA);
     if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_SHMCTL_REPLY, &reply, sizeof(reply));
     if (out_buf) kfree(out_buf);
     kfree(ctx);
@@ -8888,9 +8894,9 @@ static void handle_sys_shmctl_reply(struct mattx_link *link, struct mattx_header
     for (int i = 0; i < guest_count; i++) {
         if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
             guest_registry[i].rpc_fsync_res = reply->error;
-            if (reply->error == 0) {
-                guest_registry[i].rpc_read_buf = kmalloc(128, GFP_ATOMIC);
-                if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, reply->data, 128);
+            if (reply->error >= 0) {       // 0092: IPC_INFO, SHM_INFO and SHM_STAT succeed with a positive number
+                guest_registry[i].rpc_read_buf = kmalloc(MATTX_SHMCTL_DATA, GFP_ATOMIC);
+                if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, reply->data, MATTX_SHMCTL_DATA);
             }
             guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
         }

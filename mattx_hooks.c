@@ -426,6 +426,22 @@ static void mattx_rpc_worker(struct work_struct *work) {
 
     } else if (rpc->is_shmctl) {
         struct mattx_sys_shmctl_req req = { .orig_pid = rpc->orig_pid, .shmid = rpc->shm_id, .cmd = rpc->shm_cmd };
+
+        // 0092: IPC_SET reads from the caller's memory, which only this node has
+        if (rpc->shm_cmd == IPC_SET) {
+            struct task_struct *t;
+
+            rcu_read_lock();
+            t = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID);
+            if (t)
+                get_task_struct(t);
+            rcu_read_unlock();
+            if (t) {
+                if (access_process_vm(t, (unsigned long)rpc->buff, req.data, sizeof(struct shmid64_ds), 0) == sizeof(struct shmid64_ds))
+                    req.data_len = sizeof(struct shmid64_ds);
+                put_task_struct(t);
+            }
+        }
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_SHMCTL_REQ, &req, sizeof(req));
 
     } else if (rpc->is_shmdt) {
@@ -1127,8 +1143,14 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 }
                 spin_unlock(&guest_lock);
                 
-                if (error == 0 && read_buf && rpc->buff) {
-                    access_process_vm(surrogate, (unsigned long)rpc->buff, read_buf, 128, FOLL_WRITE | FOLL_FORCE);
+                // 0092: as many bytes as the command writes, also for the commands that return a positive number
+                if (error >= 0 && mattx_shmctl_out_len(rpc->shm_cmd)) {
+                    size_t len = mattx_shmctl_out_len(rpc->shm_cmd);
+
+                    if (!read_buf)
+                        error = -ENOMEM;
+                    else if (access_process_vm(surrogate, (unsigned long)rpc->buff, read_buf, len, FOLL_WRITE | FOLL_FORCE) != len)
+                        error = -EFAULT;
                 }
                 if (read_buf) kfree(read_buf);
                 if (regs) regs->ax = error;

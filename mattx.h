@@ -52,6 +52,7 @@
 #include <linux/uaccess.h>       
 #include <linux/mman.h>
 #include <linux/shm.h>
+#include <uapi/linux/shm.h>  // 0092: IPC_INFO, SHM_STAT, struct shm_info, struct shmid64_ds
 #include <linux/mmu_context.h>   
 #include <linux/kprobes.h>       
 #include <linux/workqueue.h>     
@@ -2342,12 +2343,34 @@ struct mattx_sys_shmat_reply { u32 orig_pid; unsigned long ret_addr; size_t size
 struct mattx_sys_shmdt_req { u32 orig_pid; unsigned long shmaddr; };
 struct mattx_sys_shmdt_reply { u32 orig_pid; int error; };
 
-struct mattx_sys_shmctl_req { u32 orig_pid; int shmid; int cmd; };
+#define MATTX_SHMCTL_DATA 128               // the largest buffer of shmctl() fits (struct shmid64_ds)
+struct mattx_sys_shmctl_req {
+    u32 orig_pid; int shmid; int cmd;
+    u32 data_len;                           // 0092: IPC_SET: the caller's struct, 0 if it could not be read
+    char data[MATTX_SHMCTL_DATA];
+};
 struct mattx_sys_shmctl_reply { 
     u32 orig_pid; 
     int error; 
-    char data[128]; // Large enough to hold struct shmid_ds
+    char data[MATTX_SHMCTL_DATA];
 };
+
+// 0092: how many bytes a successful shmctl(@cmd) writes to the caller's buffer
+static inline size_t mattx_shmctl_out_len(int cmd)
+{
+    switch (cmd) {
+    case IPC_STAT:
+    case SHM_STAT:
+    case SHM_STAT_ANY:
+        return sizeof(struct shmid64_ds);
+    case IPC_INFO:
+        return sizeof(struct shminfo64);
+    case SHM_INFO:
+        return sizeof(struct shm_info);
+    default:
+        return 0;
+    }
+}
 
 // --- DSM Page Fault Payloads ---
 struct mattx_dsm_page_fault_req {
