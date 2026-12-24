@@ -1159,6 +1159,7 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
         bool fds_ok = mattx_fd_restore_table(hijacked_stub_task, pending_migration, pending_migration_len, "RECALL");
 
         mattx_efd_restore(hijacked_stub_task, pending_migration, pending_migration_len, fds_ok);   // 0089: before the epoll items
+        mattx_sk_restore(hijacked_stub_task, pending_migration, pending_migration_len, fds_ok);    // 0090: before the epoll items
         mattx_ep_sync_apply(eps, hijacked_stub_task, pending_migration, pending_migration_len, fds_ok);
     }
 

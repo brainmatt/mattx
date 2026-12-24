@@ -2622,7 +2622,7 @@ struct mattx_epr_fd {
 #define MATTX_EPR_EXT_MAX (sizeof(struct mattx_ep_ext_hdr) + \
                            MATTX_EP_MAX_INST * (sizeof(struct mattx_epr_inst) + MATTX_EPR_MAX_FDS * sizeof(struct mattx_epr_fd)) + \
                            MATTX_EP_MAX_ITEMS * sizeof(struct mattx_ep_item))
-size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_node, void *dst, const void *efd_ext);
+size_t mattx_epr_pack_place(struct task_struct *task, u32 orig_pid, int home_node, void *dst, const void *efd_ext, const void *sk_ext);
 
 /*
  * 0089: THE EVENTFD EXTENSION of the RETURN blueprint (mattx_efdmove.c), between the fd and the epoll extension:
@@ -2651,6 +2651,53 @@ size_t mattx_efd_pack_place(struct task_struct *task, void *dst);
 bool mattx_efd_listed(const void *efd_ext, u32 fd);
 const u8 *mattx_ext_after_efd(const struct mattx_migration_req *req, size_t req_len);
 void mattx_efd_restore(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len, bool fds_ok);
+
+/*
+ * 0090: THE SOCKETPAIR EXTENSION of the RETURN blueprint (mattx_sockmove.c), between the eventfd and the epoll extension:
+ *
+ *   [ ... | eventfd extension | struct mattx_sk_hdr | npairs x struct mattx_sk_pair | count x struct mattx_sk_ent |
+ *     data_len bytes: the queued data, pair by pair, end 0 then end 1 | epoll extension ]
+ *
+ * One entry per fd number. An end with present == 0 was closed by the application.
+ */
+#define MATTX_SK_EXT_MAGIC 0x30504b53U      // "SKP0"
+#define MATTX_SK_MAX_PAIRS 64
+#define MATTX_SK_MAX_FDS 256
+#define MATTX_SK_END_MAX (256 * 1024)       // queued for one end
+#define MATTX_SK_DATA_MAX (1024 * 1024)     // queued in all pairs together
+struct mattx_sk_hdr {
+    u32 magic;
+    u32 npairs;
+    u32 count;
+    u32 data_len;
+} __attribute__((packed));
+struct mattx_sk_end {
+    u32 present;
+    u32 flags;          // O_NONBLOCK
+    u32 shutdown;       // sk_shutdown bits
+    u32 sndbuf;
+    u32 rcvbuf;
+    u32 userlocks;      // which of the two the application set itself
+    u32 rcvtimeo_ms;    // 0: none
+    u32 sndtimeo_ms;
+    u32 data_len;       // queued for this end to read
+} __attribute__((packed));
+struct mattx_sk_pair {
+    u32 type;           // SOCK_STREAM, SOCK_DGRAM or SOCK_SEQPACKET
+    struct mattx_sk_end end[2];
+} __attribute__((packed));
+struct mattx_sk_ent {
+    u32 fd;
+    u32 pair;
+    u32 end;
+    u32 cloexec;
+} __attribute__((packed));
+#define MATTX_SK_EXT_MAX (sizeof(struct mattx_sk_hdr) + MATTX_SK_MAX_PAIRS * sizeof(struct mattx_sk_pair) + \
+                          MATTX_SK_MAX_FDS * sizeof(struct mattx_sk_ent) + MATTX_SK_DATA_MAX)
+size_t mattx_sk_pack_place(struct task_struct *task, void *dst);
+bool mattx_sk_listed(const void *sk_ext, u32 fd);
+const u8 *mattx_ext_after_sk(const struct mattx_migration_req *req, size_t req_len);
+void mattx_sk_restore(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len, bool fds_ok);
 void mattx_ep_forget(u32 orig_pid, int home_node);
 struct mattx_ep_sync;
 struct mattx_ep_sync *mattx_ep_sync_prepare(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len);

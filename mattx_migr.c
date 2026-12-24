@@ -2180,6 +2180,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
                        + MATTX_SIG_EXT_MAX                                     // 0044: the signal extension behind the FPU extension
                        + MATTX_FD_EXT_MAX                                      // 0062: the fd extension behind the signal extension
                        + MATTX_EFD_EXT_MAX                                     // 0089: the eventfd extension behind the fd extension
+                       + MATTX_SK_EXT_MAX                                      // 0090: the socketpair extension behind that
                        + MATTX_EPR_EXT_MAX                                     // 0084: the epoll extension behind that
                        + MATTX_FPU_EXT_MAX;                                    // 0041c: the FPU extension behind everything (its scratch area is the end of the buffer)
     
@@ -2423,11 +2424,16 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     // 0089: the eventfds created here, behind the fd extension
     {
         const void *efd_ext = (char *)req + actual_payload_size;
+        const void *sk_ext;
 
         actual_payload_size += mattx_efd_pack_place(task, (char *)req + actual_payload_size);
 
+        // 0090: the socketpairs created here, with their queued data, behind that
+        sk_ext = (char *)req + actual_payload_size;
+        actual_payload_size += mattx_sk_pack_place(task, (char *)req + actual_payload_size);
+
         // 0084: the interest lists of the epoll instances, behind that
-        actual_payload_size += mattx_epr_pack_place(task, orig_pid, target_node, (char *)req + actual_payload_size, efd_ext);
+        actual_payload_size += mattx_epr_pack_place(task, orig_pid, target_node, (char *)req + actual_payload_size, efd_ext, sk_ext);
     }
 
     // FIX: Use kvfree and kvmalloc!

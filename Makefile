@@ -46,7 +46,7 @@ ccflags-y += -DMATTX_HAVE_PTE_UFFD
 endif
 endif
 obj-m += mattx.o
-mattx-objs := mattx_main.o mattx_comm.o mattx_sched.o mattx_migr.o mattx_proc.o mattx_hooks.o mattx_import.o mattx_guest.o mattx_fileio.o mattx_gpoll.o mattx_epmove.o mattx_efdmove.o
+mattx-objs := mattx_main.o mattx_comm.o mattx_sched.o mattx_migr.o mattx_proc.o mattx_hooks.o mattx_import.o mattx_guest.o mattx_fileio.o mattx_gpoll.o mattx_epmove.o mattx_efdmove.o mattx_sockmove.o
 
 KDIR := /lib/modules/$(shell uname -r)/build
 KVER := $(shell uname -r)
@@ -56,7 +56,7 @@ PWD := $(shell pwd)
 CFLAGS_USER := -fPIE -pie -Wall -O2 $(shell pkg-config --cflags libnl-3.0 libnl-genl-3.0)
 LDFLAGS_USER := $(shell pkg-config --libs libnl-3.0 libnl-genl-3.0)
 
-all: module daemon stub migtest migtest2 migtest3 migtest4 servertestpoll servertestselect dfsatest epolltest threadtest threadtest2 threadtest_nofork dsmtest dsmstresstest dsmstresstest-debug dsmimagetest dsmimagetest-v1 dsmreadwritetest pipestorm mmaptest preadtest rebindtest recvflagstest thrsocktest pollwormhole epollmove dupmove efdmove
+all: module daemon stub migtest migtest2 migtest3 migtest4 servertestpoll servertestselect dfsatest epolltest threadtest threadtest2 threadtest_nofork dsmtest dsmstresstest dsmstresstest-debug dsmimagetest dsmimagetest-v1 dsmreadwritetest pipestorm mmaptest preadtest rebindtest recvflagstest thrsocktest pollwormhole epollmove dupmove efdmove sockmove
 
 module:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
@@ -95,6 +95,9 @@ epollmove: bin/epollmove.c
 
 dupmove: bin/dupmove.c
 	gcc -O2 -Wall -Wextra -o bin/dupmove bin/dupmove.c
+
+sockmove: bin/sockmove.c
+	gcc -O2 -Wall -Wextra -o bin/sockmove bin/sockmove.c -lpthread
 
 efdmove: bin/efdmove.c
 	gcc -O2 -Wall -Wextra -o bin/efdmove bin/efdmove.c -lpthread
@@ -153,7 +156,7 @@ thrsocktest: bin/thrsocktest.c
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
-	rm -f bin/migtest bin/migtest2 bin/migtest3 bin/migtest4 bin/servertestpoll bin/servertestselect bin/mattx-stub sbin/mattx-discd bin/dfsatest bin/epolltest bin/threadtest bin/threadtest2 bin/threadtest_nofork bin/dsmtest bin/dsmstresstest bin/dsmstresstest-debug bin/dsmimagetest bin/dsmreadwritetest bin/dsmimagetest-v1 bin/pipestorm bin/mmaptest bin/preadtest bin/rebindtest bin/recvflagstest bin/thrsocktest bin/pollwormhole bin/epollmove bin/dupmove bin/efdmove
+	rm -f bin/migtest bin/migtest2 bin/migtest3 bin/migtest4 bin/servertestpoll bin/servertestselect bin/mattx-stub sbin/mattx-discd bin/dfsatest bin/epolltest bin/threadtest bin/threadtest2 bin/threadtest_nofork bin/dsmtest bin/dsmstresstest bin/dsmstresstest-debug bin/dsmimagetest bin/dsmreadwritetest bin/dsmimagetest-v1 bin/pipestorm bin/mmaptest bin/preadtest bin/rebindtest bin/recvflagstest bin/thrsocktest bin/pollwormhole bin/epollmove bin/dupmove bin/efdmove bin/sockmove
 	rm -f mattxfs/Module.symvers
 
 install:
@@ -186,6 +189,7 @@ install:
 	sudo rm -f /usr/local/bin/epollmove
 	sudo rm -f /usr/local/bin/dupmove
 	sudo rm -f /usr/local/bin/efdmove
+	sudo rm -f /usr/local/bin/sockmove
 	sudo rm -f /etc/mattx.conf
 	sudo rm -f /etc/systemd/system/mattx.service
 	sudo cp -f bin/migtest /usr/local/bin/migtest
@@ -210,6 +214,7 @@ install:
 	sudo cp -f bin/epollmove /usr/local/bin/epollmove
 	sudo cp -f bin/dupmove /usr/local/bin/dupmove
 	sudo cp -f bin/efdmove /usr/local/bin/efdmove
+	sudo cp -f bin/sockmove /usr/local/bin/sockmove
 	sudo cp -f bin/epolltest /usr/local/bin/epolltest
 	sudo cp -f bin/threadtest /usr/local/bin/threadtest
 	sudo cp -f bin/threadtest2 /usr/local/bin/threadtest2
@@ -268,6 +273,7 @@ uninstall:
 	sudo rm -f /usr/local/bin/epollmove
 	sudo rm -f /usr/local/bin/dupmove
 	sudo rm -f /usr/local/bin/efdmove
+	sudo rm -f /usr/local/bin/sockmove
 	sudo rm -f /usr/local/bin/mattx-stub
 	sudo rm -f /usr/local/sbin/mattx-discd
 	sudo rm -f /usr/local/bin/mattx-admin
