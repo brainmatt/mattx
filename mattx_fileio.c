@@ -8835,22 +8835,30 @@ static void mattx_shmdt_kworker(struct work_struct *work) {
     struct mattx_shmdt_kworker_ctx *ctx = container_of(work, struct mattx_shmdt_kworker_ctx, work);
     struct pt_regs regs; memset(&regs, 0, sizeof(regs));
     int ret = -ENOSYS; struct task_struct *deputy = NULL;
+    struct mm_struct *mm = NULL;
 
     rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy && real_sys_shmdt) {
+    if (deputy)
+        mm = get_task_mm(deputy);
+    if (mm && real_sys_shmdt) {
         struct nsproxy *old_ns = current->nsproxy;
         current->nsproxy = deputy->nsproxy;
         const struct cred *old_cred = override_creds(deputy->cred);
-        kthread_use_mm(deputy->mm);
+        // 0091: an attach from before the migration carries the write-notify ops; shmdt() does not find it like that
+        mattx_shm_disarm_attach(mm, ctx->req.shmaddr, ctx->req.orig_pid);
+        kthread_use_mm(mm);
 
         regs.di = ctx->req.shmaddr;
         ret = real_sys_shmdt(&regs);
 
-        kthread_unuse_mm(deputy->mm);
+        kthread_unuse_mm(mm);
         revert_creds(old_cred);
         current->nsproxy = old_ns;
-        put_task_struct(deputy);
     }
+    if (mm)
+        mmput(mm);
+    if (deputy)
+        put_task_struct(deputy);
 
     struct mattx_sys_shmdt_reply reply = { .orig_pid = ctx->req.orig_pid, .error = ret };
     if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_SHMDT_REPLY, &reply, sizeof(reply));

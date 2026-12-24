@@ -1151,7 +1151,8 @@ static void mattx_rpc_worker(struct work_struct *work) {
                         if (guest_registry[i].rpc_done) {
                             error = guest_registry[i].rpc_fsync_res; 
                             // Find the Hollow VMA size and remove it from the map!
-                            for (int d = 0; d < guest_registry[i].dsm_count; d++) {
+                            // 0091: only if the home node detached. Else the Hollow VMA stays, and its pages with it.
+                            for (int d = 0; error == 0 && d < guest_registry[i].dsm_count; d++) {
                                 if (guest_registry[i].dsm_map[d].base_addr == rpc->shm_addr) {
                                     size_to_unmap = guest_registry[i].dsm_map[d].size;
 
@@ -10436,7 +10437,7 @@ struct mattx_shm_disarm_work {
 };
 
 // Called with mmap_write_lock held: true when the VMA was armed (by us) and has its original ops again
-static bool mattx_shm_disarm_vma(struct vm_area_struct *vma)
+static bool mattx_shm_disarm_vma(struct vm_area_struct *vma, pid_t pid)
 {
     if (!mattx_shm_orig_ops || vma->vm_ops != &mattx_shm_vm_ops)
         return false;
@@ -10445,35 +10446,43 @@ static bool mattx_shm_disarm_vma(struct vm_area_struct *vma)
     atomic_dec(&mattx_shm_armed);
     module_put(THIS_MODULE);
     mattx_dbg("[MESI_VM1] Write-notify disarmed: SHMID %lu at 0x%lx (PID %d, shmdt), %d armed VMA(s) left\n",
-              vma->vm_file->f_inode->i_ino, vma->vm_start, current->pid, atomic_read(&mattx_shm_armed));
+              vma->vm_file->f_inode->i_ino, vma->vm_start, pid, atomic_read(&mattx_shm_armed));
     return true;
+}
+
+// Disarms the attach at @addr in @mm (the address space of process @pid), so that shmdt() finds it. Returns the number
+// of VMAs disarmed. May sleep. 0091: also used for the shmdt() a migrated process forwards home.
+int mattx_shm_disarm_attach(struct mm_struct *mm, unsigned long addr, pid_t pid)
+{
+    struct vm_area_struct *vma;
+    loff_t size = 0;
+    int disarmed = 0;
+
+    if (mmap_write_lock_killable(mm))
+        return 0;
+    vma = find_vma(mm, addr);
+    // the same walk as ksys_shmdt(): the VMA that starts the attach, then its fragments
+    while (vma && !(size && (loff_t)(vma->vm_end - addr) > size)) {
+        if (vma->vm_ops == &mattx_shm_vm_ops && vma->vm_start >= addr &&
+            (vma->vm_start - addr) / PAGE_SIZE == vma->vm_pgoff) {
+            if (!size)
+                size = i_size_read(file_inode(vma->vm_file));
+            if (mattx_shm_disarm_vma(vma, pid))
+                disarmed++;
+        } else if (!size) {
+            break;              // the first VMA is not one of ours: nothing to restart for
+        }
+        vma = find_vma(mm, vma->vm_end);
+    }
+    mmap_write_unlock(mm);
+    return disarmed;
 }
 
 static void mattx_shm_disarm_twork(struct callback_head *cb)
 {
     struct mattx_shm_disarm_work *w = container_of(cb, struct mattx_shm_disarm_work, cb);
-    struct mm_struct *mm = current->mm;
-    int disarmed = 0;
+    int disarmed = current->mm ? mattx_shm_disarm_attach(current->mm, w->addr, current->pid) : 0;
 
-    if (mm && mmap_write_lock_killable(mm) == 0) {
-        struct vm_area_struct *vma = find_vma(mm, w->addr);
-        loff_t size = 0;
-
-        // the same walk as ksys_shmdt(): the VMA that starts the attach, then its fragments
-        while (vma && !(size && (loff_t)(vma->vm_end - w->addr) > size)) {
-            if (vma->vm_ops == &mattx_shm_vm_ops && vma->vm_start >= w->addr &&
-                (vma->vm_start - w->addr) / PAGE_SIZE == vma->vm_pgoff) {
-                if (!size)
-                    size = i_size_read(file_inode(vma->vm_file));
-                if (mattx_shm_disarm_vma(vma))
-                    disarmed++;
-            } else if (!size) {
-                break;              // the first VMA is not one of ours: nothing to restart for
-            }
-            vma = find_vma(mm, vma->vm_end);
-        }
-        mmap_write_unlock(mm);
-    }
     if (disarmed) {
         struct pt_regs *uregs = task_pt_regs(current);
 

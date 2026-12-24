@@ -2698,6 +2698,7 @@ size_t mattx_sk_pack_place(struct task_struct *task, void *dst);
 bool mattx_sk_listed(const void *sk_ext, u32 fd);
 const u8 *mattx_ext_after_sk(const struct mattx_migration_req *req, size_t req_len);
 void mattx_sk_restore(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len, bool fds_ok);
+int mattx_shm_disarm_attach(struct mm_struct *mm, unsigned long addr, pid_t pid);     // 0091 (mattx_hooks.c)
 void mattx_ep_forget(u32 orig_pid, int home_node);
 struct mattx_ep_sync;
 struct mattx_ep_sync *mattx_ep_sync_prepare(struct task_struct *deputy, const struct mattx_migration_req *req, size_t req_len);
