@@ -1499,18 +1499,22 @@ struct mattx_sys_getpeername_reply {
     u32 req_id;                 // 0099
 };
 
+#define MATTX_SOCKOPT_MAX 4096          // 0100: most bytes of an option value that travel
+
 struct mattx_sys_setsockopt_req { 
     u32 orig_pid; 
     int fd; 
     int level; 
     int optname; 
     int optlen; 
+    u32 req_id;                 // 0100: the ticket of the waiting thread
     char optval[]; 
 };
 
 struct mattx_sys_setsockopt_reply { 
     u32 orig_pid; 
     int error; 
+    u32 req_id;                 // 0100
 };
 
 struct mattx_sys_getsockopt_req { 
@@ -1518,13 +1522,16 @@ struct mattx_sys_getsockopt_req {
     int fd; 
     int level; 
     int optname; 
-    int optlen; 
+    int optlen;                 // 0101: at most MATTX_SOCKOPT_MAX
+    u32 req_id;                 // 0101
+    char optval[];              // 0101: what the caller's buffer holds, some options read it
 };
 
 struct mattx_sys_getsockopt_reply { 
     u32 orig_pid; 
     int error; 
-    int optlen; 
+    u32 req_id;                 // 0101
+    int optlen;                 // the length the kernel wrote back, may exceed the buffer; optval[] follows it
     char optval[]; 
 };
 
@@ -1860,12 +1867,6 @@ struct mattx_rpc_work {
     void __user *epoll_events_ptr;
     u32 epoll_req_id; // home-node side: echoed back in the reply
 
-    // For SOCKOPTS & NAMES ---
-    bool is_setsockopt;
-    bool is_getsockopt;
-    int sock_level;
-    int sock_optname;
-    int sock_optlen;
 
     // For SENDMSG & RECVMSG ---
     bool is_sendmsg;

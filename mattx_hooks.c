@@ -32,6 +32,7 @@
 #include <linux/pagemap.h> // Required for unlock_page and put_page
 #include <linux/task_work.h> // P2: arm the write-notify ops from process context
 #include <linux/module.h>
+#include <linux/if_packet.h>    // 0100: PACKET_FANOUT_DATA
 
 // Helper for modern x86_64 syscall wrappers (__x64_sys_*)
 // The first argument (regs->di) is a pointer to the real pt_regs!
@@ -227,34 +228,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
             mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_ACCEPT_REQ, &req, sizeof(req));
         }
 
-
-    // SETSOCKOPT WORKER ---
-    } else if (rpc->is_setsockopt) {
-        size_t req_size = sizeof(struct mattx_sys_setsockopt_req) + rpc->sock_optlen;
-        struct mattx_sys_setsockopt_req *req = kzalloc(req_size, GFP_KERNEL);
-        if (req) {
-            req->orig_pid = rpc->orig_pid; req->fd = rpc->remote_fd; req->level = rpc->sock_level;
-            req->optname = rpc->sock_optname; req->optlen = rpc->sock_optlen;
-            
-            // Safely read the optval from user-space!
-            struct task_struct *s = NULL; rcu_read_lock(); s = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID); if (s) get_task_struct(s); rcu_read_unlock();
-            if (s) { access_process_vm(s, (unsigned long)rpc->buff, req->optval, rpc->sock_optlen, FOLL_FORCE); put_task_struct(s); }
-            
-            if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_SETSOCKOPT_REQ, req, req_size);
-            kfree(req);
-        }
-
-    // GETSOCKOPT WORKER ---
-    } else if (rpc->is_getsockopt) {
-        struct mattx_sys_getsockopt_req req;
-        memset(&req, 0, sizeof(req));
-        // FIXED: Use dots instead of arrows!
-        req.orig_pid = rpc->orig_pid; req.fd = rpc->remote_fd; req.level = rpc->sock_level; req.optname = rpc->sock_optname;
-        
-        struct task_struct *s = NULL; rcu_read_lock(); s = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID); if (s) get_task_struct(s); rcu_read_unlock();
-        if (s) { access_process_vm(s, (unsigned long)rpc->size, &req.optlen, sizeof(int), FOLL_FORCE); put_task_struct(s); }
-        
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_GETSOCKOPT_REQ, &req, sizeof(req));
 
     // SENDMSG WORKER ---
     } else if (rpc->is_sendmsg) {
@@ -799,53 +772,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 
                 // Inject the result back into the Surrogate's Brain!
                 if (regs) regs->ax = retval;
-
-            // --- SETSOCKOPT AWAKENING ---
-            } else if (rpc->is_setsockopt) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) error = guest_registry[i].rpc_fsync_res; 
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                if (regs) regs->ax = error;
-
-            // --- GETSOCKOPT AWAKENING ---
-            } else if (rpc->is_getsockopt) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR;
-                int optlen = 0;
-                void *read_buf = NULL;
-
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) {
-                            error = guest_registry[i].rpc_fsync_res; 
-                            optlen = guest_registry[i].rpc_lseek_res; // We stored the length here!
-                            read_buf = guest_registry[i].rpc_read_buf; 
-                        }
-                        guest_registry[i].rpc_read_buf = NULL;
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                if (rpc->sock_level == SOL_SOCKET && rpc->sock_optname == SO_ERROR)
-                    mattx_gpoll_consume(rpc->orig_pid, rpc->remote_fd, EPOLLERR);    // 0079
-
-                if (error == 0) {
-                    if (read_buf && optlen > 0) {
-                        access_process_vm(surrogate, (unsigned long)rpc->buff, read_buf, optlen, FOLL_WRITE | FOLL_FORCE);
-                    }
-                    access_process_vm(surrogate, (unsigned long)rpc->size, &optlen, sizeof(int), FOLL_WRITE | FOLL_FORCE);
-                }
-                if (read_buf) kfree(read_buf);
-                if (regs) regs->ax = error;
 
             // --- SENDMSG AWAKENING ---
             } else if (rpc->is_sendmsg) {
@@ -7003,70 +6929,372 @@ static int ret_handler_getpeername(struct kretprobe_instance *ri, struct pt_regs
 }
 
 static struct kretprobe getpeername_kprobe;
-static struct kretprobe setsockopt_kprobe;
-static struct kretprobe getsockopt_kprobe;
 
-struct sockopt_kretprobe_data { int fd; int level; int optname; void __user *optval; void __user *optlen; bool is_ghost; int remote_fd; };
+/*
+ * setsockopt() of a ghost socket (0100): ticket + task_work. The length and the value are checked and read here, the
+ * call itself runs at home with the Deputy's identity and its real result comes back.
+ *
+ * Some options hold pointers into the caller's memory, or a file descriptor of the caller. Carried as they are they
+ * would mean the Deputy's stale memory or another file there, so they are refused.
+ */
+static bool mattx_setsockopt_refused(int level, int optname)
+{
+    if (level == SOL_SOCKET)
+        return optname == SO_ATTACH_FILTER || optname == SO_ATTACH_BPF ||
+               optname == SO_ATTACH_REUSEPORT_CBPF || optname == SO_ATTACH_REUSEPORT_EBPF;
+    if (level == SOL_PACKET)
+        return optname == PACKET_FANOUT_DATA;
+    if (level == SOL_IP || level == SOL_IPV6)
+        return optname == 64;                               // IPT_SO_SET_REPLACE, IP6T_SO_SET_REPLACE
+    return false;
+}
 
-static int entry_handler_sockopt(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    struct sockopt_kretprobe_data *data = (struct sockopt_kretprobe_data *)ri->data;
-    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-    data->is_ghost = false;
-    if (is_guest_process(current->tgid)) {
-        data->fd = (int)sys_regs->di;
-        if (is_wormhole_fd(data->fd, &data->remote_fd)) {
-            data->is_ghost = true;
-            data->level = (int)sys_regs->si;
-            data->optname = (int)sys_regs->dx;
-            data->optval = (void __user *)sys_regs->r10;
-            data->optlen = (void __user *)sys_regs->r8;
-            sys_regs->di = -1; // Sabotage!
-        }
+struct setsockopt_kretprobe_data { unsigned long di; void __user *optval; int level; int optname; int optlen; int remote_fd; bool sabotaged; };
+
+struct mattx_setsockopt_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;
+    int level;
+    int optname;
+    int optlen;
+    void __user *optval;
+};
+
+static void mattx_setsockopt_tw_fn(struct callback_head *cb)
+{
+    struct mattx_setsockopt_tw *tw = container_of(cb, struct mattx_setsockopt_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_setsockopt_req *req = NULL;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+    size_t size;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+    if (mattx_setsockopt_refused(tw->level, tw->optname)) {
+        mattx_dbg("[RPC] setsockopt(level %d, option %d) is not supported for a migrated process (pointer or fd inside)\n", tw->level, tw->optname);
+        ret = -EOPNOTSUPP;
+        goto out;
     }
+    if (tw->optlen < 0) {
+        ret = -EINVAL;
+        goto out;
+    }
+    if (tw->optlen > MATTX_SOCKOPT_MAX) {
+        ret = -ENOBUFS;
+        goto out;
+    }
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    size = sizeof(*req) + tw->optlen;
+    req = kzalloc(size, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    if (tw->optlen && copy_from_user(req->optval, tw->optval, tw->optlen)) {
+        ret = -EFAULT;
+        goto out;
+    }
+
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->fd = tw->remote_fd;
+    req->level = tw->level;
+    req->optname = tw->optname;
+    req->optlen = tw->optlen;
+    req->req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: setsockopt(fd=%d, level %d, option %d, %d bytes) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, tw->level, tw->optname, tw->optlen, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_SETSOCKOPT_REQ, req, size) < 0) {
+        mattx_dbg("[RPC] Thread %d: SETSOCKOPT_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0)
+        ret = t->retval;
+
+    mattx_dbg("[RPC] setsockopt() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);       // nothing was done and the wait was interrupted: restart
+    kfree(req);
+    kfree(tw);
+}
+
+static int entry_handler_setsockopt(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct setsockopt_kretprobe_data *data = (struct setsockopt_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    data->sabotaged = false;
+    // Without task_work_add there is no proxy: the call runs natively on the ghost fd (ENOTSOCK)
+    if (!real_task_work_add || !is_guest_process(current->tgid))
+        return 0;
+    if (!is_wormhole_fd((int)sys_regs->di, &data->remote_fd))
+        return 0;
+    data->di = sys_regs->di;
+    data->level = (int)sys_regs->si;
+    data->optname = (int)sys_regs->dx;
+    data->optval = (void __user *)sys_regs->r10;
+    data->optlen = (int)sys_regs->r8;
+    data->sabotaged = true;
+    sys_regs->di = -1; // Sabotage!
     return 0;
 }
 
-static int ret_handler_sockopt(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    struct sockopt_kretprobe_data *data = (struct sockopt_kretprobe_data *)ri->data;
-    int home_node = -1; u32 orig_pid = 0;
-    if (!data->is_ghost) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
+static int ret_handler_setsockopt(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct setsockopt_kretprobe_data *data = (struct setsockopt_kretprobe_data *)ri->data;
+    struct mattx_setsockopt_tw *tw;
+    int home_node = -1; u32 orig_pid = 0; int i;
+
+    if (!data->sabotaged)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the fd
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
 
     spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
+    for (i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; break;
+            break;
         }
     }
     spin_unlock(&guest_lock);
+    if (home_node == -1)
+        return 0;
 
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_setsockopt_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->remote_fd = data->remote_fd;
+    tw->level = data->level;
+    tw->optname = data->optname;
+    tw->optlen = data->optlen;
+    tw->optval = data->optval;
 
-            // --- Use strstr to safely identify the syscall! ---
-            if (strstr(get_kretprobe(ri)->kp.symbol_name, "setsockopt")) rpc->is_setsockopt = true;
-            else rpc->is_getsockopt = true;            
-            
-            rpc->remote_fd = data->remote_fd;
-            rpc->sock_level = data->level;
-            rpc->sock_optname = data->optname;
-            rpc->buff = data->optval;
-            
-            // For setsockopt, optlen is an integer. For getsockopt, it's a pointer!
-            if (rpc->is_setsockopt) rpc->sock_optlen = (int)(size_t)data->optlen;
-            else rpc->size = (size_t)data->optlen; // Reuse size for the pointer
+    mattx_dbg("[HOOK] Intercepted setsockopt(fd=%d). Thread %d waits on its own ticket...\n", (int)data->di, current->pid);
+    // The sabotaged call returned -EBADF; the task_work overwrites it with the real result.
+    regs->ax = -EINTR;
 
-            regs->ax = -EINTR;
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
-        }
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
+
+static struct kretprobe setsockopt_kprobe;
+/*
+ * getsockopt() of a ghost socket (0101): ticket + task_work, as setsockopt() above. The buffer's content goes along,
+ * some options read it. Back come the result, the length the kernel wrote to *optlen (on an error too: ERANGE tells
+ * the size that is needed) and at most as many bytes as the buffer holds.
+ */
+static bool mattx_getsockopt_refused(int level, int optname)
+{
+    if (level == SOL_SOCKET)        // SO_GET_FILTER counts instructions, not bytes; SO_PEERPIDFD creates an fd
+        return optname == SO_GET_FILTER || optname == SO_PEERPIDFD;
+    if (level == SOL_TCP)
+        return optname == TCP_ZEROCOPY_RECEIVE;             // addresses of the caller inside
+    return false;
+}
+
+struct getsockopt_kretprobe_data { unsigned long di; void __user *optval; int __user *optlen; int level; int optname; int remote_fd; bool sabotaged; };
+
+struct mattx_getsockopt_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;
+    int level;
+    int optname;
+    void __user *optval;
+    int __user *optlen;
+};
+
+static void mattx_getsockopt_tw_fn(struct callback_head *cb)
+{
+    struct mattx_getsockopt_tw *tw = container_of(cb, struct mattx_getsockopt_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_getsockopt_req *req = NULL;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+    int len, newlen;
+    size_t size, bytes;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+    if (mattx_getsockopt_refused(tw->level, tw->optname)) {
+        mattx_dbg("[RPC] getsockopt(level %d, option %d) is not supported for a migrated process (pointer or fd inside)\n", tw->level, tw->optname);
+        ret = -EOPNOTSUPP;
+        goto out;
+    }
+    if (get_user(len, tw->optlen)) {
+        ret = -EFAULT;
+        goto out;
+    }
+    if (len < 0) {
+        ret = -EINVAL;
+        goto out;
+    }
+    len = min(len, MATTX_SOCKOPT_MAX);
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    size = sizeof(*req) + len;
+    req = kzalloc(size, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    // Best effort: a bad buffer only matters if the kernel has something to write into it
+    if (len && copy_from_user(req->optval, tw->optval, len))
+        mattx_dbg("[RPC] getsockopt: the value buffer cannot be read\n");
+
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, sizeof(int) + MATTX_SOCKOPT_MAX);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->fd = tw->remote_fd;
+    req->level = tw->level;
+    req->optname = tw->optname;
+    req->optlen = len;
+    req->req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: getsockopt(fd=%d, level %d, option %d, %d bytes) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, tw->level, tw->optname, len, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_GETSOCKOPT_REQ, req, size) < 0) {
+        mattx_dbg("[RPC] Thread %d: GETSOCKOPT_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
+        ret = t->retval;
+        if (t->data && t->data_len >= sizeof(int)) {
+            memcpy(&newlen, t->data, sizeof(int));
+            bytes = t->data_len - sizeof(int);
+            if (bytes && copy_to_user(tw->optval, (char *)t->data + sizeof(int), bytes))
+                ret = -EFAULT;
+            else if ((!ret || newlen != len) && put_user(newlen, tw->optlen))
+                ret = -EFAULT;
+        }
+    }
+
+    mattx_dbg("[RPC] getsockopt() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
+
+    if (tw->level == SOL_SOCKET && tw->optname == SO_ERROR)
+        mattx_gpoll_consume(tw->orig_pid, tw->remote_fd, EPOLLERR);     // 0079
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);       // nothing was done and the wait was interrupted: restart
+    kfree(req);
+    kfree(tw);
+}
+
+static int entry_handler_getsockopt(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct getsockopt_kretprobe_data *data = (struct getsockopt_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    data->sabotaged = false;
+    // Without task_work_add there is no proxy: the call runs natively on the ghost fd (ENOTSOCK)
+    if (!real_task_work_add || !is_guest_process(current->tgid))
+        return 0;
+    if (!is_wormhole_fd((int)sys_regs->di, &data->remote_fd))
+        return 0;
+    data->di = sys_regs->di;
+    data->level = (int)sys_regs->si;
+    data->optname = (int)sys_regs->dx;
+    data->optval = (void __user *)sys_regs->r10;
+    data->optlen = (int __user *)sys_regs->r8;
+    data->sabotaged = true;
+    sys_regs->di = -1; // Sabotage!
+    return 0;
+}
+
+static int ret_handler_getsockopt(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct getsockopt_kretprobe_data *data = (struct getsockopt_kretprobe_data *)ri->data;
+    struct mattx_getsockopt_tw *tw;
+    int home_node = -1; u32 orig_pid = 0; int i;
+
+    if (!data->sabotaged)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the fd
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == current->tgid) {
+            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+    if (home_node == -1)
+        return 0;
+
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_getsockopt_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->remote_fd = data->remote_fd;
+    tw->level = data->level;
+    tw->optname = data->optname;
+    tw->optval = data->optval;
+    tw->optlen = data->optlen;
+
+    mattx_dbg("[HOOK] Intercepted getsockopt(fd=%d). Thread %d waits on its own ticket...\n", (int)data->di, current->pid);
+    // The sabotaged call returned -EBADF; the task_work overwrites it with the real result.
+    regs->ax = -EINTR;
+
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
+    }
+    return 0;
+}
+
+static struct kretprobe getsockopt_kprobe;
+
 
 
 // --- THE NETWORK HIJACKERS: Sendmsg & Recvmsg ---
@@ -11612,18 +11840,18 @@ int mattx_hooks_init(void) {
     // --- SOCKOPTS ---
     memset(&setsockopt_kprobe, 0, sizeof(setsockopt_kprobe));
     setsockopt_kprobe.kp.symbol_name = "__x64_sys_setsockopt";
-    setsockopt_kprobe.entry_handler = entry_handler_sockopt;
-    setsockopt_kprobe.handler = ret_handler_sockopt;
-    setsockopt_kprobe.data_size = sizeof(struct sockopt_kretprobe_data);
+    setsockopt_kprobe.entry_handler = entry_handler_setsockopt;
+    setsockopt_kprobe.handler = ret_handler_setsockopt;
+    setsockopt_kprobe.data_size = sizeof(struct setsockopt_kretprobe_data);
     setsockopt_kprobe.maxactive = 64;
     ret = mattx_register_kretprobe(&setsockopt_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for setsockopt, returned %d\n", ret);
 
     memset(&getsockopt_kprobe, 0, sizeof(getsockopt_kprobe));
     getsockopt_kprobe.kp.symbol_name = "__x64_sys_getsockopt";
-    getsockopt_kprobe.entry_handler = entry_handler_sockopt; // Shared!
-    getsockopt_kprobe.handler = ret_handler_sockopt;         // Shared!
-    getsockopt_kprobe.data_size = sizeof(struct sockopt_kretprobe_data);
+    getsockopt_kprobe.entry_handler = entry_handler_getsockopt;
+    getsockopt_kprobe.handler = ret_handler_getsockopt;
+    getsockopt_kprobe.data_size = sizeof(struct getsockopt_kretprobe_data);
     getsockopt_kprobe.maxactive = 64;
     ret = mattx_register_kretprobe(&getsockopt_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for getsockopt, returned %d\n", ret);

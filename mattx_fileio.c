@@ -6962,189 +6962,211 @@ static void handle_sys_getpeername_reply(struct mattx_link *link, struct mattx_h
 }
 
 // --- THE DEPUTY HIJACK: SETSOCKOPT ---
-struct mattx_setsockopt_ctx {
-    struct callback_head cb;
-    u32 orig_pid;
-    int fd;
-    int level;
-    int optname;
-    int optlen;
+/*
+ * setsockopt() (0100): a kworker runs the real system call with the Deputy's memory, files and credentials, like
+ * bind(). The Deputy stays frozen. The lengths come from the wire and are checked before anything is copied.
+ */
+struct mattx_setsockopt_kworker_ctx {
+    struct work_struct work;
     int target_node;
-    char optval[];
+    struct mattx_sys_setsockopt_req req;    // req.optval[] is a flexible array: must stay the LAST member
 };
 
-static void mattx_setsockopt_fail(struct mattx_setsockopt_ctx *ctx, int err) {
+static void mattx_setsockopt_reply_send(int node, u32 orig_pid, u32 req_id, int err)
+{
     struct mattx_sys_setsockopt_reply reply;
+    struct mattx_link *link = READ_ONCE(cluster_map[node]);
 
     memset(&reply, 0, sizeof(reply));
-    reply.orig_pid = ctx->orig_pid;
+    reply.orig_pid = orig_pid;
     reply.error = err;
-    mattx_dbg("[GUARD] setsockopt of PID %u not executed (Deputy exiting or not reachable), answering %d\n", ctx->orig_pid, err);
-    if (cluster_map[ctx->target_node])
-        mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_SETSOCKOPT_REPLY, &reply, sizeof(reply));
+    reply.req_id = req_id;
+    if (link)
+        mattx_comm_send(link, MATTX_MSG_SYS_SETSOCKOPT_REPLY, &reply, sizeof(reply));
 }
 
-static void mattx_setsockopt_cb(struct callback_head *cb) {
-    struct mattx_setsockopt_ctx *ctx = container_of(cb, struct mattx_setsockopt_ctx, cb);
-    if (mattx_deputy_dying()) {
-        mattx_setsockopt_fail(ctx, -ESRCH);
-        kfree(ctx);
-        return;                 // no SIGSTOP: this thread is on its way out
-    }
-    struct pt_regs *task_regs = task_pt_regs(current);
+static void mattx_setsockopt_kworker(struct work_struct *work)
+{
+    struct mattx_setsockopt_kworker_ctx *ctx = container_of(work, struct mattx_setsockopt_kworker_ctx, work);
+    struct task_struct *deputy = mattx_deputy_get(ctx->req.orig_pid);
+    struct mm_struct *mm = deputy ? get_task_mm(deputy) : NULL;
     struct pt_regs regs;
-    int ret = -EFAULT;
-    struct mattx_sys_setsockopt_reply reply;
+    int err = -ESRCH;
 
-    unsigned long user_ptr = task_regs->sp - 128 - ctx->optlen;
-
-    if (copy_to_user((void __user *)user_ptr, ctx->optval, ctx->optlen) == 0) {
+    if (mm && !(READ_ONCE(deputy->flags) & PF_EXITING) && real_sys_setsockopt) {
         memset(&regs, 0, sizeof(regs));
-        regs.di = ctx->fd;
-        regs.si = ctx->level;
-        regs.dx = ctx->optname;
-        regs.r10 = user_ptr;
-        regs.r8 = ctx->optlen;
-
-        if (real_sys_setsockopt) ret = real_sys_setsockopt(&regs);
+        regs.di = ctx->req.fd;
+        regs.si = ctx->req.level;
+        regs.dx = ctx->req.optname;
+        regs.r8 = ctx->req.optlen;
+        err = mattx_execute_as_deputy_full(deputy, real_sys_setsockopt, &regs, NULL, 0, NULL, 0, NULL, 0, 0, -1, 0, -1, 0,
+                                           ctx->req.optval, ctx->req.optlen, 4);
     }
+    if (mm) mmput(mm);
+    if (deputy) put_task_struct(deputy);
 
-    reply.orig_pid = ctx->orig_pid;
-    reply.error = ret;
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_SETSOCKOPT_REPLY, &reply, sizeof(reply));
-
+    mattx_dbg("[WORMHOLE] setsockopt(FD %d, level %d, option %d) for PID %u: %d\n", ctx->req.fd, ctx->req.level, ctx->req.optname, ctx->req.orig_pid, err);
+    mattx_setsockopt_reply_send(ctx->target_node, ctx->req.orig_pid, ctx->req.req_id, err);
     kfree(ctx);
-    send_sig(SIGSTOP, current, 0); // Let the kernel freeze us natively!
 }
 
-static void handle_sys_setsockopt_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+static void handle_sys_setsockopt_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
     struct mattx_sys_setsockopt_req *req = payload;
-    struct task_struct *deputy = NULL;
-    rcu_read_lock(); deputy = pid_task(find_vpid(req->orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy) {
-        struct mattx_setsockopt_ctx *ctx = kmalloc(sizeof(*ctx) + req->optlen, GFP_KERNEL);
-        if (ctx) {
-            ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->level = req->level; ctx->optname = req->optname;
-            ctx->optlen = req->optlen; ctx->target_node = hdr->sender_id; memcpy(ctx->optval, req->optval, req->optlen);
-            init_task_work(&ctx->cb, mattx_setsockopt_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_setsockopt_fail(ctx, -ESRCH); kfree(ctx); }
-        }
-        put_task_struct(deputy);
+    struct mattx_setsockopt_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (req->optlen < 0 || req->optlen > MATTX_SOCKOPT_MAX || hdr->length < sizeof(*req) + req->optlen) {
+        mattx_setsockopt_reply_send(hdr->sender_id, req->orig_pid, req->req_id, -EINVAL);
+        return;
     }
+    ctx = kmalloc(sizeof(*ctx) + req->optlen, GFP_KERNEL);
+    if (!ctx) {
+        mattx_setsockopt_reply_send(hdr->sender_id, req->orig_pid, req->req_id, -ENOMEM);
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_setsockopt_kworker);
+    ctx->target_node = hdr->sender_id;
+    memcpy(&ctx->req, req, sizeof(*req) + req->optlen);
+    schedule_work(&ctx->work);
+}
+
+static void handle_sys_setsockopt_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_setsockopt_reply *reply = payload;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0);
 }
 
 // --- THE DEPUTY HIJACK: GETSOCKOPT ---
-struct mattx_getsockopt_ctx {
-    struct callback_head cb;
-    u32 orig_pid;
-    int fd;
-    int level;
-    int optname;
-    int optlen;
+/*
+ * getsockopt() (0101): a kworker runs the real system call with the Deputy's memory, files and credentials. Most
+ * protocols take user pointers only, so value and length live for the call below the Deputy's stack pointer (the
+ * scratch area of mattx_execute_as_deputy_full(), with its lock). The Deputy stays frozen.
+ */
+struct mattx_getsockopt_kworker_ctx {
+    struct work_struct work;
     int target_node;
+    struct mattx_sys_getsockopt_req req;    // req.optval[] is a flexible array: must stay the LAST member
 };
 
-static void mattx_getsockopt_fail(struct mattx_getsockopt_ctx *ctx, int err) {
-    struct mattx_sys_getsockopt_reply reply;    // no option value: the flexible array stays empty
+static void mattx_getsockopt_reply_send(int node, u32 orig_pid, u32 req_id, int err, int optlen, const void *val, size_t bytes)
+{
+    struct mattx_sys_getsockopt_reply *reply = kzalloc(sizeof(*reply) + bytes, GFP_KERNEL);
+    struct mattx_link *link = READ_ONCE(cluster_map[node]);
 
-    memset(&reply, 0, sizeof(reply));
-    reply.orig_pid = ctx->orig_pid;
-    reply.error = err;
-    mattx_dbg("[GUARD] getsockopt of PID %u not executed (Deputy exiting or not reachable), answering %d\n", ctx->orig_pid, err);
-    if (cluster_map[ctx->target_node])
-        mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_GETSOCKOPT_REPLY, &reply, sizeof(reply));
+    if (!reply)
+        return;                 // the waiter stays interruptible
+    reply->orig_pid = orig_pid;
+    reply->error = err;
+    reply->req_id = req_id;
+    reply->optlen = optlen;
+    if (bytes)
+        memcpy(reply->optval, val, bytes);
+    if (link)
+        mattx_comm_send(link, MATTX_MSG_SYS_GETSOCKOPT_REPLY, reply, sizeof(*reply) + bytes);
+    kfree(reply);
 }
 
-static void mattx_getsockopt_cb(struct callback_head *cb) {
-    struct mattx_getsockopt_ctx *ctx = container_of(cb, struct mattx_getsockopt_ctx, cb);
-    if (mattx_deputy_dying()) {
-        mattx_getsockopt_fail(ctx, -ESRCH);
-        kfree(ctx);
-        return;                 // no SIGSTOP: this thread is on its way out
-    }
-    struct pt_regs *task_regs = task_pt_regs(current);
+static int mattx_deputy_getsockopt(struct task_struct *deputy, struct mm_struct *mm, struct mattx_sys_getsockopt_req *req,
+                                   int *newlen, size_t *bytes)
+{
+    const struct cred *old_cred;
+    struct files_struct *old_files;
+    unsigned long val_ptr, len_ptr;
     struct pt_regs regs;
     int ret = -EFAULT;
 
-    unsigned long val_ptr = task_regs->sp - 128 - ctx->optlen - sizeof(int);
-    unsigned long len_ptr = val_ptr + ctx->optlen;
-    int initial_len = ctx->optlen;
+    mutex_lock(mattx_deputy_scratch_mutex(deputy));
+    kthread_use_mm(mm);
+    old_files = current->files;
+    current->files = deputy->files;
+    old_cred = override_creds(deputy->cred);
 
-    if (copy_to_user((void __user *)len_ptr, &initial_len, sizeof(int)) == 0) {
-        memset(&regs, 0, sizeof(regs));
-        regs.di = ctx->fd;
-        regs.si = ctx->level;
-        regs.dx = ctx->optname;
-        regs.r10 = val_ptr;
-        regs.r8 = len_ptr;
+    val_ptr = task_pt_regs(deputy)->sp - 8192 - MATTX_SOCKOPT_MAX;
+    len_ptr = task_pt_regs(deputy)->sp - 8192;
 
-        if (real_sys_getsockopt) ret = real_sys_getsockopt(&regs);
-    }
+    if (req->optlen && copy_to_user((void __user *)val_ptr, req->optval, req->optlen))
+        goto out;
+    if (put_user(req->optlen, (int __user *)len_ptr))
+        goto out;
 
-    size_t reply_size = sizeof(struct mattx_sys_getsockopt_reply) + (ret == 0 ? ctx->optlen : 0);
-    struct mattx_sys_getsockopt_reply *reply = kzalloc(reply_size, GFP_KERNEL);
-    
-    if (reply) {
-        reply->orig_pid = ctx->orig_pid;
-        reply->error = ret;
-        if (ret == 0) {
-            int final_len = 0;
-            if (copy_from_user(&final_len, (void __user *)len_ptr, sizeof(int)) == 0) {
-                reply->optlen = final_len;
-                if (final_len > 0 && final_len <= ctx->optlen) {
-                    // --- FIXED: Appease the compiler warning! ---
-                    if (copy_from_user(reply->optval, (void __user *)val_ptr, final_len)) {
-                        mattx_dbg("[HIJACK] Warning: Failed to copy getsockopt val\n");
-                    }
-                }
-            }
+    memset(&regs, 0, sizeof(regs));
+    regs.di = req->fd;
+    regs.si = req->level;
+    regs.dx = req->optname;
+    regs.r10 = val_ptr;
+    regs.r8 = len_ptr;
+    ret = real_sys_getsockopt(&regs);
+
+    if (get_user(*newlen, (int __user *)len_ptr))
+        *newlen = req->optlen;
+    if (!ret && *newlen > 0) {
+        *bytes = min(*newlen, req->optlen);             // never more than the caller's buffer
+        if (*bytes && copy_from_user(req->optval, (void __user *)val_ptr, *bytes)) {
+            *bytes = 0;
+            ret = -EFAULT;
         }
-        if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_GETSOCKOPT_REPLY, reply, reply_size);
-        kfree(reply);
     }
 
+out:
+    current->files = old_files;
+    revert_creds(old_cred);
+    kthread_unuse_mm(mm);
+    mutex_unlock(mattx_deputy_scratch_mutex(deputy));
+    return ret;
+}
+
+static void mattx_getsockopt_kworker(struct work_struct *work)
+{
+    struct mattx_getsockopt_kworker_ctx *ctx = container_of(work, struct mattx_getsockopt_kworker_ctx, work);
+    struct task_struct *deputy = mattx_deputy_get(ctx->req.orig_pid);
+    struct mm_struct *mm = deputy ? get_task_mm(deputy) : NULL;
+    int err = -ESRCH, newlen = ctx->req.optlen;
+    size_t bytes = 0;
+
+    if (mm && !(READ_ONCE(deputy->flags) & PF_EXITING) && real_sys_getsockopt)
+        err = mattx_deputy_getsockopt(deputy, mm, &ctx->req, &newlen, &bytes);
+    if (mm) mmput(mm);
+    if (deputy) put_task_struct(deputy);
+
+    mattx_dbg("[WORMHOLE] getsockopt(FD %d, level %d, option %d) for PID %u: %d (length %d)\n", ctx->req.fd, ctx->req.level, ctx->req.optname, ctx->req.orig_pid, err, newlen);
+    mattx_getsockopt_reply_send(ctx->target_node, ctx->req.orig_pid, ctx->req.req_id, err, newlen, ctx->req.optval, bytes);
     kfree(ctx);
-    send_sig(SIGSTOP, current, 0); // Let the kernel freeze us natively!
 }
 
-
-static void handle_sys_getsockopt_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+static void handle_sys_getsockopt_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
     struct mattx_sys_getsockopt_req *req = payload;
-    struct task_struct *deputy = NULL;
-    rcu_read_lock(); deputy = pid_task(find_vpid(req->orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy) {
-        struct mattx_getsockopt_ctx *ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
-        if (ctx) {
-            ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->level = req->level; ctx->optname = req->optname;
-            ctx->optlen = req->optlen; ctx->target_node = hdr->sender_id;
-            init_task_work(&ctx->cb, mattx_getsockopt_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_getsockopt_fail(ctx, -ESRCH); kfree(ctx); }
-        }
-        put_task_struct(deputy);
+    struct mattx_getsockopt_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (req->optlen < 0 || req->optlen > MATTX_SOCKOPT_MAX || hdr->length < sizeof(*req) + req->optlen) {
+        mattx_getsockopt_reply_send(hdr->sender_id, req->orig_pid, req->req_id, -EINVAL, 0, NULL, 0);
+        return;
     }
+    ctx = kmalloc(sizeof(*ctx) + req->optlen, GFP_KERNEL);
+    if (!ctx) {
+        mattx_getsockopt_reply_send(hdr->sender_id, req->orig_pid, req->req_id, -ENOMEM, 0, NULL, 0);
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_getsockopt_kworker);
+    ctx->target_node = hdr->sender_id;
+    memcpy(&ctx->req, req, sizeof(*req) + req->optlen);
+    schedule_work(&ctx->work);
 }
 
-
-static void handle_sys_getsockopt_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+static void handle_sys_getsockopt_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
     struct mattx_sys_getsockopt_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error;
-            guest_registry[i].rpc_lseek_res = reply->optlen; // Store the length here!
-            if (reply->error == 0 && reply->optlen > 0) {
-                guest_registry[i].rpc_read_buf = kmalloc(reply->optlen, GFP_ATOMIC);
-                if (guest_registry[i].rpc_read_buf) {
-                    memcpy(guest_registry[i].rpc_read_buf, reply->optval, reply->optlen);
-                }
-            }
-            guest_registry[i].rpc_done = true;
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
-}
+    size_t bytes;
 
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    bytes = min_t(size_t, hdr->length - sizeof(*reply), MATTX_SOCKOPT_MAX);
+    // the ticket takes optlen and, right behind it, the bytes of the value
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, &reply->optlen, sizeof(int) + bytes);
+}
 
 // === DATA PLANE: SENDMSG (Scatter/Gather) ===
 /*
@@ -16436,7 +16458,7 @@ void mattx_fileio_init_handlers(void) {
     mattx_register_handler(MATTX_MSG_SYS_GETPEERNAME_REQ, handle_sys_getpeername_req);
     mattx_register_handler(MATTX_MSG_SYS_GETPEERNAME_REPLY, handle_sys_getpeername_reply);
     mattx_register_handler(MATTX_MSG_SYS_SETSOCKOPT_REQ, handle_sys_setsockopt_req);
-    mattx_register_handler(MATTX_MSG_SYS_SETSOCKOPT_REPLY, handle_sys_generic_int_reply);
+    mattx_register_handler(MATTX_MSG_SYS_SETSOCKOPT_REPLY, handle_sys_setsockopt_reply);
     mattx_register_handler(MATTX_MSG_SYS_GETSOCKOPT_REQ, handle_sys_getsockopt_req);
     mattx_register_handler(MATTX_MSG_SYS_GETSOCKOPT_REPLY, handle_sys_getsockopt_reply);
     mattx_register_handler(MATTX_MSG_SYS_SENDMSG_REQ, handle_sys_sendmsg_req);
