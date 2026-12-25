@@ -199,6 +199,19 @@ sequenceDiagram
 *   **Usage:** Custom `inode_operations` attached to ghost files. Intercepts `fstat` and `statx` calls.
 *   **Detailed Description:** Asks VM1 for the real physical file metadata, and dynamically unpacks the results into the Surrogate's memory buffer, bypassing the local VM2 kernel's dummy attributes.
 
+## 🔗 Mixed-version clusters (ticketed syscalls)
+*Applies to every syscall that uses a ticket (`req_id` on the wire): `uname()`, `pipe2()`, and the others converted to the ticket + `task_work` pattern.*
+
+Run the **same MattX module on both nodes**. A request carries a `req_id` and the reply must echo it. A node that still has the older
+module answers with a shorter reply (no `req_id`, or an older struct size). The receiving node drops a reply that is too short, so the
+Surrogate thread that waits for it gets no answer until it is cancelled (recall, signal) or the link goes away. Nothing is corrupted, but
+the call hangs: upgrade all nodes of a cluster together.
+
+Coverage counters (read-only module parameters, `/sys/module/mattx/parameters/`): `uname_proxied`, `uname_restarted`, `uname_eintr`,
+`ticket_cancels`, `ticket_cancel_answered`. They show how often a test reached the interrupted path of a ticketed syscall.
+
+---
+
 ## 📂 File: mattx_comm.c
 *The networking subsystem. This is where data moves across the cluster.*
 

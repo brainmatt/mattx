@@ -1414,6 +1414,16 @@ bool mattx_blocker_wait(struct mattx_blocker *b, unsigned long timeout);   // tr
 void mattx_blocker_kick(struct mattx_blocker *b);                          // SIGKILL: the interruptible wait in fn returns
 long mattx_blocker_finish(struct mattx_blocker *b);                        // join, free, return fn's result
 
+/*
+ * Read-only coverage counter as a module parameter (/sys/module/mattx/parameters/<name>): an atomic_long_t that the
+ * code bumps with atomic_long_inc() and sysfs reads with atomic_long_read().
+ */
+#define MATTX_COUNTER_PARAM(name, var)                                                          \
+    static int mattx_param_##name##_get(char *buf, const struct kernel_param *kp)               \
+    { return sysfs_emit(buf, "%ld\n", atomic_long_read(&(var))); }                              \
+    static const struct kernel_param_ops mattx_param_##name##_ops = { .get = mattx_param_##name##_get }; \
+    module_param_cb(name, &mattx_param_##name##_ops, NULL, 0444)
+
 struct mattx_ticket *mattx_ticket_add(u32 orig_pid, int home_node, size_t data_cap);
 void mattx_ticket_del(struct mattx_ticket *t);
 bool mattx_ticket_complete(int home_node, u32 orig_pid, u32 req_id, long retval, const void *data, size_t len);
@@ -1862,6 +1872,7 @@ struct mattx_rpc_work {
 
     // For UNAME
     bool is_uname;
+    struct mattx_ticket *uname_t;   // legacy uname: its own ticket (req_id on the wire), so threads of one Surrogate do not share the per-guest slot
 
     // For PRLIMIT64
     bool is_prlimit64;

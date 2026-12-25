@@ -5814,6 +5814,12 @@ bool mattx_ticket_complete(int home_node, u32 orig_pid, u32 req_id, long retval,
     return found;
 }
 
+/* Coverage counters (/sys/module/mattx/parameters/ticket_*): waits interrupted by a freeze/signal (CANCEL sent), and
+ * those that got a final answer to the CANCEL. A cancelled wait is the interrupted path every ticketed syscall has. */
+static atomic_long_t mattx_ticket_cancels = ATOMIC_LONG_INIT(0), mattx_ticket_cancel_answered = ATOMIC_LONG_INIT(0);
+MATTX_COUNTER_PARAM(ticket_cancels, mattx_ticket_cancels);
+MATTX_COUNTER_PARAM(ticket_cancel_answered, mattx_ticket_cancel_answered);
+
 /*
  * Waits for the reply. 0: the reply is in (t->retval, t->data). The wait is interruptible so that a
  * signal, or the freeze that precedes a migration or recall (a task_work), can always stop the
@@ -5823,12 +5829,6 @@ bool mattx_ticket_complete(int home_node, u32 orig_pid, u32 req_id, long retval,
  * consumed). -EINTR: no reply could be obtained at all (dying task, lost link, dead home node).
  * A timeout (MAX_SCHEDULE_TIMEOUT = none) that elapses is handled like an interruption.
  */
-/* Coverage counters (/sys/module/mattx/parameters/ticket_*): waits interrupted by a freeze/signal (CANCEL sent), and
- * those that got a final answer to the CANCEL. A cancelled wait is the interrupted path every ticketed syscall has. */
-static unsigned long mattx_ticket_cancels, mattx_ticket_cancel_answered;
-module_param_named(ticket_cancels, mattx_ticket_cancels, ulong, 0444);
-module_param_named(ticket_cancel_answered, mattx_ticket_cancel_answered, ulong, 0444);
-
 int mattx_ticket_wait(struct mattx_ticket *t, long timeout)
 {
     struct mattx_sys_req_cancel cancel = { .orig_pid = t->orig_pid, .req_id = t->req_id };
@@ -5851,10 +5851,10 @@ int mattx_ticket_wait(struct mattx_ticket *t, long timeout)
         return -EINTR;
     }
 
-    __sync_fetch_and_add(&mattx_ticket_cancels, 1);
+    atomic_long_inc(&mattx_ticket_cancels);
     rc = wait_for_completion_killable_timeout(&t->done, MATTX_TICKET_CANCEL_WAIT);
     if (rc > 0) {
-        __sync_fetch_and_add(&mattx_ticket_cancel_answered, 1);
+        atomic_long_inc(&mattx_ticket_cancel_answered);
         return 0;
     }
     mattx_dbg("[RPC] PID %u req %u: no answer to the CANCEL, giving up\n", t->orig_pid, t->req_id);
@@ -7550,19 +7550,55 @@ static void handle_sys_recvmsg_reply(struct mattx_link *link, struct mattx_heade
 
 
 
+/*
+ * uname() of a Surrogate answers with the HOME node's struct new_utsname, as the Deputy sees it. Served in a kworker, like
+ * pipe2: the receiver kthread's own UTS namespace is not the Deputy's (a Deputy in a container or after unshare(CLONE_NEWUTS)
+ * has its own hostname), so the kworker copies the name out of the Deputy's own UTS namespace, under task_lock(Deputy).
+ * No Deputy (already gone): the namespace of the kworker, as before.
+ */
+struct mattx_uname_kworker_ctx { struct work_struct work; struct mattx_sys_uname_req req; int target_node; };
+static void mattx_uname_kworker(struct work_struct *work) {
+    struct mattx_uname_kworker_ctx *ctx = container_of(work, struct mattx_uname_kworker_ctx, work);
+    struct mattx_sys_uname_reply reply;
+    struct task_struct *deputy = NULL;
+    struct mattx_link *link;
+    bool copied = false;
+
+    memset(&reply, 0, sizeof(reply));
+    reply.orig_pid = ctx->req.orig_pid;
+    reply.req_id = ctx->req.req_id;
+    reply.error = 0;
+
+    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
+    if (deputy) {
+        // Copy under task_lock(): it pins nsproxy, which is NULL once the Deputy has exited (a zombie can still be found by pid)
+        task_lock(deputy);
+        if (deputy->nsproxy) {
+            memcpy(&reply.uts, &deputy->nsproxy->uts_ns->name, sizeof(reply.uts));   // uts_sem is not exported to modules
+            copied = true;
+        }
+        task_unlock(deputy);
+        put_task_struct(deputy);
+    }
+    if (!copied)
+        memcpy(&reply.uts, utsname(), sizeof(reply.uts));       // no (live) Deputy: this kworker's namespace, as before
+
+    link = READ_ONCE(cluster_map[ctx->target_node]);
+    if (link) mattx_comm_send(link, MATTX_MSG_SYS_UNAME_REPLY, &reply, sizeof(reply));
+    kfree(ctx);
+}
+
 static void handle_sys_uname_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_uname_req *req = payload;
-    struct mattx_sys_uname_reply reply;
+    struct mattx_uname_kworker_ctx *ctx;
 
     if (!payload || hdr->length < sizeof(*req)) return;
-    memset(&reply, 0, sizeof(reply));
-    reply.orig_pid = req->orig_pid;
-    reply.req_id = req->req_id;
-    reply.error = 0;
-    
-    memcpy(&reply.uts, utsname(), sizeof(struct new_utsname));
-    
-    if (cluster_map[hdr->sender_id]) mattx_comm_send(cluster_map[hdr->sender_id], MATTX_MSG_SYS_UNAME_REPLY, &reply, sizeof(reply));
+    ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);    // receiver kthread: may sleep. A dropped request would leave the Surrogate waiting for ever
+    if (!ctx) return;
+    INIT_WORK(&ctx->work, mattx_uname_kworker);
+    memcpy(&ctx->req, req, sizeof(*req));
+    ctx->target_node = hdr->sender_id;
+    schedule_work(&ctx->work);
 }
 
 static void handle_sys_uname_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
