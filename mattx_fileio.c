@@ -6828,135 +6828,138 @@ static void handle_sys_epoll_wait_reply(struct mattx_link *link, struct mattx_he
 }
 
 
-// --- THE DEPUTY HIJACK: GETSOCKNAME & GETPEERNAME ---
-struct mattx_sockname_ctx {
-    struct callback_head cb;
-    u32 orig_pid;
-    int fd;
-    int target_node;
-    bool is_peer;
-};
+/*
+ * getsockname() of a ghost socket (0098): a kworker asks the socket of the Deputy's file itself. The Deputy is not
+ * woken and nothing is written into it. (Unlike the system call, this does not ask the security module.)
+ */
+struct mattx_getsockname_kworker_ctx { struct work_struct work; struct mattx_sys_getsockname_req req; int target_node; };
 
-static void mattx_sockname_fail(struct mattx_sockname_ctx *ctx, int err) {
-    struct mattx_sys_getsockname_reply reply;   // the same layout for getsockname and getpeername
+static void mattx_getsockname_kworker(struct work_struct *work)
+{
+    struct mattx_getsockname_kworker_ctx *ctx = container_of(work, struct mattx_getsockname_kworker_ctx, work);
+    struct mattx_sys_getsockname_reply reply;
+    struct mattx_link *link;
+    struct socket *sock;
+    struct file *file;
+    int err = -EBADF, len;
 
     memset(&reply, 0, sizeof(reply));
-    reply.orig_pid = ctx->orig_pid;
+    reply.orig_pid = ctx->req.orig_pid;
+    reply.req_id = ctx->req.req_id;
+
+    file = mattx_get_remote_file(ctx->req.orig_pid, ctx->req.fd);
+    if (file) {
+        sock = sock_from_file(file);
+        if (!sock) {
+            err = -ENOTSOCK;
+        } else {
+            len = sock->ops->getname(sock, (struct sockaddr *)&reply.addr, 0);   // 0 = own name
+            if (len < 0) {
+                err = len;
+            } else {
+                err = 0;
+                reply.addrlen = len;
+            }
+        }
+        fput(file);
+    }
     reply.error = err;
-    mattx_dbg("[GUARD] %s of PID %u not executed (Deputy exiting or not reachable), answering %d\n",
-              ctx->is_peer ? "getpeername" : "getsockname", ctx->orig_pid, err);
-    if (cluster_map[ctx->target_node])
-        mattx_comm_send(cluster_map[ctx->target_node],
-                        ctx->is_peer ? MATTX_MSG_SYS_GETPEERNAME_REPLY : MATTX_MSG_SYS_GETSOCKNAME_REPLY,
-                        &reply, sizeof(reply));
+    mattx_dbg("[WORMHOLE] getsockname of FD %d for PID %u: %d (length %d)\n", ctx->req.fd, ctx->req.orig_pid, err, reply.addrlen);
+
+    link = READ_ONCE(cluster_map[ctx->target_node]);
+    if (link) mattx_comm_send(link, MATTX_MSG_SYS_GETSOCKNAME_REPLY, &reply, sizeof(reply));
+    kfree(ctx);
 }
 
-static void mattx_sockname_cb(struct callback_head *cb) {
-    struct mattx_sockname_ctx *ctx = container_of(cb, struct mattx_sockname_ctx, cb);
-    if (mattx_deputy_dying()) {
-        mattx_sockname_fail(ctx, -ESRCH);
-        kfree(ctx);
-        return;                 // no SIGSTOP: this thread is on its way out
-    }
-    struct pt_regs *task_regs = task_pt_regs(current);
-    struct pt_regs regs;
-    int ret = -EFAULT;
-    struct mattx_sys_getsockname_reply reply; // Reuse for both
+static void handle_sys_getsockname_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_getsockname_req *req = payload;
+    struct mattx_getsockname_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx) return;
+    INIT_WORK(&ctx->work, mattx_getsockname_kworker);
+    memcpy(&ctx->req, req, sizeof(*req));
+    ctx->target_node = hdr->sender_id;
+    schedule_work(&ctx->work);
+}
+
+static void handle_sys_getsockname_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_getsockname_reply *reply = payload;
+    size_t len = 0;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    if (!reply->error && reply->addrlen > 0 && reply->addrlen <= sizeof(reply->addr))
+        len = reply->addrlen;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, len ? &reply->addr : NULL, len);
+}
+
+/* getpeername() of a ghost socket (0099): as getsockname() above */
+struct mattx_getpeername_kworker_ctx { struct work_struct work; struct mattx_sys_getpeername_req req; int target_node; };
+
+static void mattx_getpeername_kworker(struct work_struct *work)
+{
+    struct mattx_getpeername_kworker_ctx *ctx = container_of(work, struct mattx_getpeername_kworker_ctx, work);
+    struct mattx_sys_getpeername_reply reply;
+    struct mattx_link *link;
+    struct socket *sock;
+    struct file *file;
+    int err = -EBADF, len;
 
     memset(&reply, 0, sizeof(reply));
-    reply.orig_pid = ctx->orig_pid;
+    reply.orig_pid = ctx->req.orig_pid;
+    reply.req_id = ctx->req.req_id;
 
-    unsigned long addr_ptr = task_regs->sp - 128 - sizeof(struct sockaddr_storage) - sizeof(int);
-    unsigned long len_ptr = addr_ptr + sizeof(struct sockaddr_storage);
-    int initial_len = sizeof(struct sockaddr_storage);
-
-    if (copy_to_user((void __user *)len_ptr, &initial_len, sizeof(int)) == 0) {
-        memset(&regs, 0, sizeof(regs));
-        regs.di = ctx->fd;
-        regs.si = addr_ptr;
-        regs.dx = len_ptr;
-
-        if (ctx->is_peer && real_sys_getpeername) {
-            ret = real_sys_getpeername(&regs);
-        } else if (!ctx->is_peer && real_sys_getsockname) {
-            ret = real_sys_getsockname(&regs);
-        }
-
-        if (ret == 0) {
-            int final_len = 0;
-            if (copy_from_user(&final_len, (void __user *)len_ptr, sizeof(int)) == 0) {
-                if (final_len > 0 && final_len <= sizeof(struct sockaddr_storage)) {
-                    if (copy_from_user(&reply.addr, (void __user *)addr_ptr, final_len) == 0) {
-                        reply.addrlen = final_len;
-                    }
-                }
+    file = mattx_get_remote_file(ctx->req.orig_pid, ctx->req.fd);
+    if (file) {
+        sock = sock_from_file(file);
+        if (!sock) {
+            err = -ENOTSOCK;
+        } else {
+            len = sock->ops->getname(sock, (struct sockaddr *)&reply.addr, 1);   // 1 = peer name
+            if (len < 0) {
+                err = len;
+            } else {
+                err = 0;
+                reply.addrlen = len;
             }
         }
+        fput(file);
     }
+    reply.error = err;
+    mattx_dbg("[WORMHOLE] getpeername of FD %d for PID %u: %d (length %d)\n", ctx->req.fd, ctx->req.orig_pid, err, reply.addrlen);
 
-    reply.error = ret;
-    if (cluster_map[ctx->target_node]) {
-        u32 msg_type = ctx->is_peer ? MATTX_MSG_SYS_GETPEERNAME_REPLY : MATTX_MSG_SYS_GETSOCKNAME_REPLY;
-        mattx_comm_send(cluster_map[ctx->target_node], msg_type, &reply, sizeof(reply));
-    }
-
+    link = READ_ONCE(cluster_map[ctx->target_node]);
+    if (link) mattx_comm_send(link, MATTX_MSG_SYS_GETPEERNAME_REPLY, &reply, sizeof(reply));
     kfree(ctx);
-    send_sig(SIGSTOP, current, 0); // Let the kernel freeze us natively!
 }
 
-static void handle_sys_getsockname_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_getsockname_req *req = payload;
-    struct task_struct *deputy = NULL;
-    rcu_read_lock(); deputy = pid_task(find_vpid(req->orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy) {
-        struct mattx_sockname_ctx *ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
-        if (ctx) {
-            ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->target_node = hdr->sender_id; ctx->is_peer = false;
-            init_task_work(&ctx->cb, mattx_sockname_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_sockname_fail(ctx, -ESRCH); kfree(ctx); }
-        }
-        put_task_struct(deputy);
-    }
+static void handle_sys_getpeername_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_getpeername_req *req = payload;
+    struct mattx_getpeername_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx) return;
+    INIT_WORK(&ctx->work, mattx_getpeername_kworker);
+    memcpy(&ctx->req, req, sizeof(*req));
+    ctx->target_node = hdr->sender_id;
+    schedule_work(&ctx->work);
 }
 
-static void handle_sys_getpeername_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_getsockname_req *req = payload; // Same struct layout
-    struct task_struct *deputy = NULL;
-    rcu_read_lock(); deputy = pid_task(find_vpid(req->orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy) {
-        struct mattx_sockname_ctx *ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
-        if (ctx) {
-            ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->target_node = hdr->sender_id; ctx->is_peer = true;
-            init_task_work(&ctx->cb, mattx_sockname_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_sockname_fail(ctx, -ESRCH); kfree(ctx); }
-        }
-        put_task_struct(deputy);
-    }
+static void handle_sys_getpeername_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_getpeername_reply *reply = payload;
+    size_t len = 0;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    if (!reply->error && reply->addrlen > 0 && reply->addrlen <= sizeof(reply->addr))
+        len = reply->addrlen;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, len ? &reply->addr : NULL, len);
 }
-
-
-// --- THE NATIVE NETWORK REPLIES ---
-static void handle_sys_sockname_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_getsockname_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error;
-            if (reply->error == 0) {
-                // Allocate enough space for the sockaddr AND the integer length!
-                guest_registry[i].rpc_read_buf = kmalloc(sizeof(struct sockaddr_storage) + sizeof(int), GFP_ATOMIC);
-                if (guest_registry[i].rpc_read_buf) {
-                    memcpy(guest_registry[i].rpc_read_buf, &reply->addr, sizeof(struct sockaddr_storage));
-                    memcpy((char *)guest_registry[i].rpc_read_buf + sizeof(struct sockaddr_storage), &reply->addrlen, sizeof(int));
-                }
-            }
-            guest_registry[i].rpc_done = true;
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
-}
-
 
 // --- THE DEPUTY HIJACK: SETSOCKOPT ---
 struct mattx_setsockopt_ctx {
@@ -16429,9 +16432,9 @@ void mattx_fileio_init_handlers(void) {
     mattx_register_handler(MATTX_MSG_SYS_EPOLL_WAIT_CANCEL, handle_sys_epoll_wait_cancel);
     mattx_register_handler(MATTX_MSG_SYS_REQ_CANCEL, handle_sys_req_cancel);
     mattx_register_handler(MATTX_MSG_SYS_GETSOCKNAME_REQ, handle_sys_getsockname_req);
-    mattx_register_handler(MATTX_MSG_SYS_GETSOCKNAME_REPLY, handle_sys_sockname_reply);
+    mattx_register_handler(MATTX_MSG_SYS_GETSOCKNAME_REPLY, handle_sys_getsockname_reply);
     mattx_register_handler(MATTX_MSG_SYS_GETPEERNAME_REQ, handle_sys_getpeername_req);
-    mattx_register_handler(MATTX_MSG_SYS_GETPEERNAME_REPLY, handle_sys_sockname_reply); // Reuses the same handler!
+    mattx_register_handler(MATTX_MSG_SYS_GETPEERNAME_REPLY, handle_sys_getpeername_reply);
     mattx_register_handler(MATTX_MSG_SYS_SETSOCKOPT_REQ, handle_sys_setsockopt_req);
     mattx_register_handler(MATTX_MSG_SYS_SETSOCKOPT_REPLY, handle_sys_generic_int_reply);
     mattx_register_handler(MATTX_MSG_SYS_GETSOCKOPT_REQ, handle_sys_getsockopt_req);

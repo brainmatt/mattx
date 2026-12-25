@@ -1475,6 +1475,7 @@ void mattx_epoll_cancelled_purge(void);
 
 struct mattx_sys_getsockname_req { 
     u32 orig_pid; int fd; 
+    u32 req_id;                 // 0098: the ticket of the waiting thread
 };
 
 struct mattx_sys_getsockname_reply { 
@@ -1482,10 +1483,12 @@ struct mattx_sys_getsockname_reply {
     int error; 
     struct sockaddr_storage addr; 
     int addrlen; 
+    u32 req_id;                 // 0098
 };
 
 struct mattx_sys_getpeername_req { 
     u32 orig_pid; int fd; 
+    u32 req_id;                 // 0099: the ticket of the waiting thread
 };
 
 struct mattx_sys_getpeername_reply { 
@@ -1493,6 +1496,7 @@ struct mattx_sys_getpeername_reply {
     int error; 
     struct sockaddr_storage addr; 
     int addrlen; 
+    u32 req_id;                 // 0099
 };
 
 struct mattx_sys_setsockopt_req { 
@@ -1857,8 +1861,6 @@ struct mattx_rpc_work {
     u32 epoll_req_id; // home-node side: echoed back in the reply
 
     // For SOCKOPTS & NAMES ---
-    bool is_getsockname;
-    bool is_getpeername;
     bool is_setsockopt;
     bool is_getsockopt;
     int sock_level;
@@ -2588,12 +2590,6 @@ extern mattx_get_unused_fd_fn real_get_unused_fd_flags;
 
 typedef long (*mattx_sys_accept4_fn)(const struct pt_regs *regs);
 extern mattx_sys_accept4_fn real_sys_accept4;
-
-typedef long (*mattx_sys_getsockname_fn)(const struct pt_regs *regs);
-extern mattx_sys_getsockname_fn real_sys_getsockname;
-
-typedef long (*mattx_sys_getpeername_fn)(const struct pt_regs *regs);
-extern mattx_sys_getpeername_fn real_sys_getpeername;
 
 typedef long (*mattx_sys_setsockopt_fn)(const struct pt_regs *regs);
 extern mattx_sys_setsockopt_fn real_sys_setsockopt;

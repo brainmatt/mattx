@@ -228,15 +228,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
         }
 
 
-    // SOCKNAME WORKER ---
-    } else if (rpc->is_getsockname || rpc->is_getpeername) {
-        struct mattx_sys_getsockname_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.fd = rpc->remote_fd;
-        u32 msg_type = rpc->is_getsockname ? MATTX_MSG_SYS_GETSOCKNAME_REQ : MATTX_MSG_SYS_GETPEERNAME_REQ;
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], msg_type, &req, sizeof(req));
-
     // SETSOCKOPT WORKER ---
     } else if (rpc->is_setsockopt) {
         size_t req_size = sizeof(struct mattx_sys_setsockopt_req) + rpc->sock_optlen;
@@ -808,35 +799,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 
                 // Inject the result back into the Surrogate's Brain!
                 if (regs) regs->ax = retval;
-
-            // --- SOCKNAME AWAKENING ---
-            } else if (rpc->is_getsockname || rpc->is_getpeername) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR;
-                void *read_buf = NULL;
-
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) {
-                            error = guest_registry[i].rpc_fsync_res; 
-                            read_buf = guest_registry[i].rpc_read_buf; 
-                        }
-                        guest_registry[i].rpc_read_buf = NULL;
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                if (error == 0 && read_buf) {
-                    struct sockaddr_storage *addr = read_buf;
-                    int *addrlen = (int *)((char *)read_buf + sizeof(struct sockaddr_storage));
-                    // Inject the struct and the length back into user-space!
-                    access_process_vm(surrogate, (unsigned long)rpc->buff, addr, *addrlen, FOLL_WRITE | FOLL_FORCE);
-                    access_process_vm(surrogate, (unsigned long)rpc->size, addrlen, sizeof(int), FOLL_WRITE | FOLL_FORCE);
-                }
-                if (read_buf) kfree(read_buf);
-                if (regs) regs->ax = error;
 
             // --- SETSOCKOPT AWAKENING ---
             } else if (rpc->is_setsockopt) {
@@ -6760,66 +6722,291 @@ static int ret_handler_epoll_pwait2(struct kretprobe_instance *ri, struct pt_reg
 }
 
 // --- THE NETWORK HIJACKERS: Sockopts & Names ---
+/*
+ * getsockname() of a ghost socket (0098): ticket + task_work. The hook sabotages the fd only where the proxy can run,
+ * puts it back on the way out, and the thread then waits on its own ticket for the address. The result is written
+ * like the kernel's move_addr_to_user() writes it: at most *addrlen bytes, and the full length back to *addrlen.
+ */
+static long mattx_sockaddr_to_user(const void *kaddr, int klen, void __user *uaddr, int __user *ulen)
+{
+    int len;
+
+    if (get_user(len, ulen))
+        return -EFAULT;
+    if (len > klen)
+        len = klen;
+    if (len < 0)
+        return -EINVAL;
+    if (len && copy_to_user(uaddr, kaddr, len))
+        return -EFAULT;
+    return put_user(klen, ulen) ? -EFAULT : 0;
+}
+
+struct getsockname_kretprobe_data { unsigned long di; void __user *addr; int __user *len; int remote_fd; bool sabotaged; };
+
+struct mattx_getsockname_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;
+    void __user *addr;
+    int __user *len;
+};
+
+static void mattx_getsockname_tw_fn(struct callback_head *cb)
+{
+    struct mattx_getsockname_tw *tw = container_of(cb, struct mattx_getsockname_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_getsockname_req req;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, sizeof(struct sockaddr_storage));
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.orig_pid = tw->orig_pid;
+    req.fd = tw->remote_fd;
+    req.req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: getsockname(fd=%d) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_GETSOCKNAME_REQ, &req, sizeof(req)) < 0) {
+        mattx_dbg("[RPC] Thread %d: GETSOCKNAME_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
+        ret = t->retval;
+        if (!ret)
+            ret = mattx_sockaddr_to_user(t->data, t->data_len, tw->addr, tw->len);
+    }
+
+    mattx_dbg("[RPC] getsockname() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);       // it only reads: an interrupted call is restarted
+    kfree(tw);
+}
+
 static struct kretprobe getsockname_kprobe;
+
+static int entry_handler_getsockname(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct getsockname_kretprobe_data *data = (struct getsockname_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    data->sabotaged = false;
+    // Without task_work_add there is no proxy: the call runs natively on the ghost fd (ENOTSOCK)
+    if (!real_task_work_add || !is_guest_process(current->tgid))
+        return 0;
+    if (!is_wormhole_fd((int)sys_regs->di, &data->remote_fd))
+        return 0;
+    data->di = sys_regs->di;
+    data->addr = (void __user *)sys_regs->si;
+    data->len = (int __user *)sys_regs->dx;
+    data->sabotaged = true;
+    sys_regs->di = -1; // Sabotage!
+    return 0;
+}
+
+static int ret_handler_getsockname(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct getsockname_kretprobe_data *data = (struct getsockname_kretprobe_data *)ri->data;
+    struct mattx_getsockname_tw *tw;
+    int home_node = -1; u32 orig_pid = 0; int i;
+
+    if (!data->sabotaged)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the fd
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == current->tgid) {
+            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+    if (home_node == -1)
+        return 0;
+
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_getsockname_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->remote_fd = data->remote_fd;
+    tw->addr = data->addr;
+    tw->len = data->len;
+
+    mattx_dbg("[HOOK] Intercepted getsockname(fd=%d). Thread %d waits on its own ticket...\n", (int)data->di, current->pid);
+    // The sabotaged call returned -EBADF; the task_work overwrites it with the real result.
+    regs->ax = -EINTR;
+
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
+    }
+    return 0;
+}
+
+/* getpeername() of a ghost socket (0099): the same steps as getsockname() above, in handlers of its own */
+struct getpeername_kretprobe_data { unsigned long di; void __user *addr; int __user *len; int remote_fd; bool sabotaged; };
+
+struct mattx_getpeername_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;
+    void __user *addr;
+    int __user *len;
+};
+
+static void mattx_getpeername_tw_fn(struct callback_head *cb)
+{
+    struct mattx_getpeername_tw *tw = container_of(cb, struct mattx_getpeername_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_getpeername_req req;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, sizeof(struct sockaddr_storage));
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
+    memset(&req, 0, sizeof(req));
+    req.orig_pid = tw->orig_pid;
+    req.fd = tw->remote_fd;
+    req.req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: getpeername(fd=%d) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_GETPEERNAME_REQ, &req, sizeof(req)) < 0) {
+        mattx_dbg("[RPC] Thread %d: GETPEERNAME_REQ send failed\n", current->pid);
+        ret = -EIO;
+        goto done;
+    }
+
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
+        ret = t->retval;
+        if (!ret)
+            ret = mattx_sockaddr_to_user(t->data, t->data_len, tw->addr, tw->len);
+    }
+
+    mattx_dbg("[RPC] getpeername() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
+
+done:
+    mattx_ticket_del(t);
+out:
+    regs->ax = mattx_ticket_errno(ret);       // it only reads: an interrupted call is restarted
+    kfree(tw);
+}
+
+
+static int entry_handler_getpeername(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct getpeername_kretprobe_data *data = (struct getpeername_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    data->sabotaged = false;
+    // Without task_work_add there is no proxy: the call runs natively on the ghost fd (ENOTSOCK)
+    if (!real_task_work_add || !is_guest_process(current->tgid))
+        return 0;
+    if (!is_wormhole_fd((int)sys_regs->di, &data->remote_fd))
+        return 0;
+    data->di = sys_regs->di;
+    data->addr = (void __user *)sys_regs->si;
+    data->len = (int __user *)sys_regs->dx;
+    data->sabotaged = true;
+    sys_regs->di = -1; // Sabotage!
+    return 0;
+}
+
+static int ret_handler_getpeername(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct getpeername_kretprobe_data *data = (struct getpeername_kretprobe_data *)ri->data;
+    struct mattx_getpeername_tw *tw;
+    int home_node = -1; u32 orig_pid = 0; int i;
+
+    if (!data->sabotaged)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the fd
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == current->tgid) {
+            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+    if (home_node == -1)
+        return 0;
+
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_getpeername_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->remote_fd = data->remote_fd;
+    tw->addr = data->addr;
+    tw->len = data->len;
+
+    mattx_dbg("[HOOK] Intercepted getpeername(fd=%d). Thread %d waits on its own ticket...\n", (int)data->di, current->pid);
+    // The sabotaged call returned -EBADF; the task_work overwrites it with the real result.
+    regs->ax = -EINTR;
+
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
+    }
+    return 0;
+}
+
 static struct kretprobe getpeername_kprobe;
 static struct kretprobe setsockopt_kprobe;
 static struct kretprobe getsockopt_kprobe;
 
-struct sockname_kretprobe_data { int fd; void __user *addr; void __user *len; bool is_ghost; int remote_fd; };
 struct sockopt_kretprobe_data { int fd; int level; int optname; void __user *optval; void __user *optlen; bool is_ghost; int remote_fd; };
-
-static int entry_handler_sockname(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    struct sockname_kretprobe_data *data = (struct sockname_kretprobe_data *)ri->data;
-    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-    data->is_ghost = false;
-    if (is_guest_process(current->tgid)) {
-        data->fd = (int)sys_regs->di;
-        if (is_wormhole_fd(data->fd, &data->remote_fd)) {
-            data->is_ghost = true;
-            data->addr = (void __user *)sys_regs->si;
-            data->len = (void __user *)sys_regs->dx;
-            sys_regs->di = -1; // Sabotage!
-        }
-    }
-    return 0;
-}
-
-static int ret_handler_sockname(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    struct sockname_kretprobe_data *data = (struct sockname_kretprobe_data *)ri->data;
-    int home_node = -1; u32 orig_pid = 0;
-    if (!data->is_ghost) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) {
-            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; break;
-        }
-    }
-    spin_unlock(&guest_lock);
-
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-
-            // --- Use strstr to safely identify the syscall! ---
-            if (strstr(get_kretprobe(ri)->kp.symbol_name, "getsockname")) rpc->is_getsockname = true; 
-            else rpc->is_getpeername = true;            
-
-            rpc->remote_fd = data->remote_fd;
-            rpc->buff = data->addr;
-            rpc->size = (size_t)data->len; // Reuse size for the length pointer
-
-            regs->ax = -EINTR;
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
-        }
-    }
-    return 0;
-}
 
 static int entry_handler_sockopt(struct kretprobe_instance *ri, struct pt_regs *regs) {
     struct sockopt_kretprobe_data *data = (struct sockopt_kretprobe_data *)ri->data;
@@ -11406,18 +11593,18 @@ int mattx_hooks_init(void) {
     // --- SOCKNAME & PEERNAME ---
     memset(&getsockname_kprobe, 0, sizeof(getsockname_kprobe));
     getsockname_kprobe.kp.symbol_name = "__x64_sys_getsockname";
-    getsockname_kprobe.entry_handler = entry_handler_sockname;
-    getsockname_kprobe.handler = ret_handler_sockname;
-    getsockname_kprobe.data_size = sizeof(struct sockname_kretprobe_data);
+    getsockname_kprobe.entry_handler = entry_handler_getsockname;
+    getsockname_kprobe.handler = ret_handler_getsockname;
+    getsockname_kprobe.data_size = sizeof(struct getsockname_kretprobe_data);
     getsockname_kprobe.maxactive = 64;
     ret = mattx_register_kretprobe(&getsockname_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for getsockname, returned %d\n", ret);
 
     memset(&getpeername_kprobe, 0, sizeof(getpeername_kprobe));
     getpeername_kprobe.kp.symbol_name = "__x64_sys_getpeername";
-    getpeername_kprobe.entry_handler = entry_handler_sockname; // Shared!
-    getpeername_kprobe.handler = ret_handler_sockname;         // Shared!
-    getpeername_kprobe.data_size = sizeof(struct sockname_kretprobe_data);
+    getpeername_kprobe.entry_handler = entry_handler_getpeername;
+    getpeername_kprobe.handler = ret_handler_getpeername;
+    getpeername_kprobe.data_size = sizeof(struct getpeername_kretprobe_data);
     getpeername_kprobe.maxactive = 64;
     ret = mattx_register_kretprobe(&getpeername_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for getpeername, returned %d\n", ret );
