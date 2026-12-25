@@ -2569,6 +2569,8 @@ extern mattx_sys_recvfrom_fn real_sys_recvfrom;
 
 typedef long (*mattx_sys_socket_fn)(const struct pt_regs *regs);
 extern mattx_sys_socket_fn real_sys_socket;
+typedef int (*mattx_get_unused_fd_fn)(unsigned flags, unsigned long nofile);    // 0093
+extern mattx_get_unused_fd_fn real_get_unused_fd_flags;
 
 typedef long (*mattx_sys_accept4_fn)(const struct pt_regs *regs);
 extern mattx_sys_accept4_fn real_sys_accept4;

@@ -29,6 +29,7 @@
 #include <linux/namei.h> // For kern_path
 #include <linux/fs_struct.h> // For get_fs_pwd (cwd of the Deputy)
 #include <linux/nsproxy.h>
+#include <linux/un.h>                 // 0093: struct sockaddr_un
 #include <linux/highmem.h> // Required for kmap_local_page
 #include <linux/pagemap.h> // Required for read_mapping_page
 #include <linux/moduleparam.h>
@@ -785,6 +786,101 @@ static const struct cred *mattx_override_creds(u32 uid, u32 gid, struct cred **n
 static void mattx_revert_creds(const struct cred *old_cred, struct cred *new_cred) {
     if (old_cred) revert_creds(old_cred);
     if (new_cred) put_cred(new_cred);
+}
+
+/*
+ * 0093: a socket call that a kworker makes for a migrated process must be that process: its credentials (capability
+ * checks, permissions of a UNIX socket path, SO_PEERCRED / SCM_CREDENTIALS), and for a UNIX socket PATH also its
+ * root and working directory. A kworker is root in "/".
+ */
+static struct task_struct *mattx_deputy_get(u32 orig_pid)
+{
+    struct task_struct *deputy;
+
+    rcu_read_lock();
+    deputy = pid_task(find_vpid(orig_pid), PIDTYPE_PID);
+    if (deputy) get_task_struct(deputy);
+    rcu_read_unlock();
+    return deputy;
+}
+
+// The fs_struct of the Deputy for ONE path lookup. Returns what mattx_cwd_return() puts back, NULL: nothing borrowed.
+static struct fs_struct *mattx_cwd_borrow(struct task_struct *deputy)
+{
+    struct fs_struct *old = NULL, *fs;
+
+    if (!deputy)
+        return NULL;
+    task_lock(deputy);
+    fs = deputy->fs;            // the Deputy is stopped; the same assumption as mattx_execute_as_deputy()
+    task_unlock(deputy);
+    if (fs) {
+        task_lock(current);
+        old = current->fs;
+        current->fs = fs;
+        task_unlock(current);
+    }
+    return old;
+}
+
+static void mattx_cwd_return(struct fs_struct *old)
+{
+    if (!old)
+        return;
+    task_lock(current);
+    current->fs = old;
+    task_unlock(current);
+}
+
+static bool mattx_addr_is_unix_path(const struct sockaddr_storage *addr, int addrlen)
+{
+    return addr && addrlen > (int)offsetof(struct sockaddr_un, sun_path) && addr->ss_family == AF_UNIX &&
+           ((const struct sockaddr_un *)addr)->sun_path[0];
+}
+
+// MattXFS slots are numbered from 1000 on the wire, so a native fd of the Deputy must stay below that
+#define MATTX_NATIVE_FD_LIMIT 1000UL
+
+/*
+ * 0093: install @file into the Deputy's table like the Deputy itself would: lowest free number, the table grows,
+ * RLIMIT_NOFILE of the Deputy, O_CLOEXEC. Takes over the file reference only when it returns an fd (>= 0).
+ */
+static int mattx_deputy_fd_install(struct task_struct *deputy, struct file *file, unsigned int flags)
+{
+    struct files_struct *files, *old_files;
+    unsigned long nofile;
+    int fd;
+
+    if (!deputy || (READ_ONCE(deputy->flags) & PF_EXITING))
+        return -ESRCH;
+    task_lock(deputy);
+    files = deputy->files;
+    task_unlock(deputy);
+    if (!files)
+        return -ESRCH;
+    nofile = min(task_rlimit(deputy, RLIMIT_NOFILE), MATTX_NATIVE_FD_LIMIT);
+
+    task_lock(current);
+    old_files = current->files;
+    current->files = files;
+    task_unlock(current);
+
+    if (real_get_unused_fd_flags) {
+        fd = real_get_unused_fd_flags(flags, nofile);
+    } else {
+        fd = get_unused_fd_flags(flags);        // limit of the kworker, not of the Deputy
+        if (fd >= (int)MATTX_NATIVE_FD_LIMIT) {
+            put_unused_fd(fd);
+            fd = -EMFILE;
+        }
+    }
+    if (fd >= 0)
+        fd_install(fd, file);
+
+    task_lock(current);
+    current->files = old_files;
+    task_unlock(current);
+    return fd;
 }
 
 
@@ -2855,10 +2951,22 @@ static void mattx_write_kworker(struct work_struct *work)
     if (file) {
         struct socket *sock = sock_from_file(file);
 
-        if (sock && sock->sk)
-            ret = mattx_write_sock_cancellable(sock, file, req->data, req->len,
-                                               ctx->target_node, req->orig_pid, req->req_id, &abandoned);
-        else
+        if (sock && sock->sk) {
+            struct task_struct *task = mattx_deputy_get(req->orig_pid);
+            const struct cred *cred = task ? get_task_cred(task) : NULL;
+
+            if (cred) {         // 0093: SCM_CREDENTIALS of the bytes are the Deputy's
+                const struct cred *old_cred = override_creds(cred);
+
+                ret = mattx_write_sock_cancellable(sock, file, req->data, req->len,
+                                                   ctx->target_node, req->orig_pid, req->req_id, &abandoned);
+                revert_creds(old_cred);
+                put_cred(cred);
+            } else {
+                ret = -ESRCH;
+            }
+            if (task) put_task_struct(task);
+        } else
             ret = mattx_write_file_cancellable(file, deputy, req->data, req->len,
                                                ctx->target_node, req->orig_pid, req->req_id, &abandoned,
                                                req->flags & MATTX_WRITE_POSITIONAL, req->pos);
@@ -2948,7 +3056,7 @@ static void handle_sys_write_reply(struct mattx_link *link, struct mattx_header 
  */
 static ssize_t mattx_send_cancellable(struct socket *sock, struct file *file, struct sockaddr_storage *addr, int addrlen,
                                       const void *buf, size_t len, size_t total_len, int flags,
-                                      int sender, u32 orig_pid, u32 req_id, bool *abandoned)
+                                      int sender, u32 orig_pid, u32 req_id, bool *abandoned, struct task_struct *cwd_of)
 {
     bool nonblock = (flags & MSG_DONTWAIT) || (file->f_flags & O_NONBLOCK);
     long sndtimeo = nonblock ? 0 : READ_ONCE(sock->sk->sk_sndtimeo);
@@ -2976,7 +3084,12 @@ static ssize_t mattx_send_cancellable(struct socket *sock, struct file *file, st
         }
 
         // 1. Try: never blocks
-        ret = kernel_sendmsg(sock, &msg, &iov, 1, len - total);
+        {
+            struct fs_struct *old_fs = mattx_cwd_borrow(cwd_of);
+
+            ret = kernel_sendmsg(sock, &msg, &iov, 1, len - total);
+            mattx_cwd_return(old_fs);
+        }
         if (ret > 0) {
             total += ret;
             if (total >= len) {
@@ -3038,9 +3151,23 @@ static ssize_t mattx_send_proxy(int sender, u32 orig_pid, u32 req_id, u32 fd, st
     sock = sock_from_file(file);
     if (!sock || !sock->sk)
         ret = -ENOTSOCK;
-    else
-        ret = mattx_send_cancellable(sock, file, addr, addrlen, buf, len, total_len, flags,
-                                     sender, orig_pid, req_id, abandoned);
+    else {
+        struct task_struct *deputy = mattx_deputy_get(orig_pid);
+        const struct cred *cred = deputy ? get_task_cred(deputy) : NULL;
+
+        if (cred) {             // 0093: send as the Deputy (SCM_CREDENTIALS, permissions of the destination)
+            const struct cred *old_cred = override_creds(cred);
+
+            ret = mattx_send_cancellable(sock, file, addr, addrlen, buf, len, total_len, flags,
+                                         sender, orig_pid, req_id, abandoned,
+                                         mattx_addr_is_unix_path(addr, addrlen) ? deputy : NULL);
+            revert_creds(old_cred);
+            put_cred(cred);
+        } else {
+            ret = -ESRCH;
+        }
+        if (deputy) put_task_struct(deputy);
+    }
     fput(file);
     return ret;
 }
@@ -3443,9 +3570,11 @@ static void mattx_socket_kworker(struct work_struct *work) {
     struct mattx_sys_socket_reply reply;
     struct socket *sock = NULL;
     struct file *file = NULL;
-    struct task_struct *deputy = NULL;
+    struct task_struct *deputy = mattx_deputy_get(ctx->req.orig_pid);
+    const struct cred *cred = NULL, *old_cred;
+    struct net *net = NULL;
     int remote_fd = -1;
-    int err;
+    int err = -ESRCH;
 
     memset(&reply, 0, sizeof(reply));
     reply.orig_pid = ctx->req.orig_pid;
@@ -3455,52 +3584,50 @@ static void mattx_socket_kworker(struct work_struct *work) {
     int type = ctx->req.type & SOCK_TYPE_MASK;
     int file_flags = ctx->req.type & (O_CLOEXEC | O_NONBLOCK);
 
-    // 1. Create the socket natively in the kernel!
-    err = sock_create(ctx->req.domain, type, ctx->req.protocol, &sock);
-    
-    if (err == 0) {
-        // 2. Allocate a file descriptor for the socket
-        file = sock_alloc_file(sock, file_flags, NULL);
-        
-        if (IS_ERR(file)) {
-            err = PTR_ERR(file);
-            mattx_dbg("[KWORKER] Failed to allocate file for socket (err: %d)\n", err);
-        } else {
-            // --- THE NATIVE INJECTOR ---
-            rcu_read_lock();
-            deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID);
-            if (deputy) get_task_struct(deputy);
-            rcu_read_unlock();
-
-            if (deputy && deputy->files) {
-                spin_lock(&deputy->files->file_lock);
-                struct fdtable *fdt = files_fdtable(deputy->files);
-                for (int j = 3; j < fdt->max_fds; j++) {
-                    if (!rcu_dereference_raw(fdt->fd[j])) {
-                        rcu_assign_pointer(fdt->fd[j], file);
-                        __set_bit(j, fdt->open_fds);
-                        // 0055: the hand-made slot has no close_on_exec bit; SOCK_CLOEXEC must show up in F_GETFD
-                        if (file_flags & O_CLOEXEC) __set_bit(j, fdt->close_on_exec);
-                        else __clear_bit(j, fdt->close_on_exec);
-                        remote_fd = j;
-                        err = 0;
-                        break;
-                    }
-                }
-                spin_unlock(&deputy->files->file_lock);
-            }
-            
-            if (remote_fd == -1) {
-                fput(file);
-                err = -ENFILE;
-            } else {
-                mattx_dbg("[KWORKER] Successfully injected socket into Deputy Native FD: %d (cloexec=%d)\n", remote_fd, !!(file_flags & O_CLOEXEC));
-            }
-            if (deputy) put_task_struct(deputy);
-        }
-    } else {
-        mattx_dbg("[KWORKER] sock_create failed (err: %d)\n", err);
+    // 0093: the Deputy's network namespace and credentials, not the kworker's
+    if (deputy) {
+        task_lock(deputy);
+        if (deputy->nsproxy)
+            net = get_net(deputy->nsproxy->net_ns);
+        task_unlock(deputy);
+        cred = get_task_cred(deputy);
     }
+
+    if (net && cred) {
+        old_cred = override_creds(cred);
+
+        // 1. Create the socket like the Deputy's own socket() (kern = 0: capability and LSM checks apply)
+        if (ctx->req.type & ~(SOCK_TYPE_MASK | O_CLOEXEC | O_NONBLOCK))
+            err = -EINVAL;
+        else
+            err = __sock_create(net, ctx->req.domain, type, ctx->req.protocol, &sock, 0);
+
+        if (err == 0) {
+            // 2. Allocate a file for the socket (on failure it releases the socket itself)
+            file = sock_alloc_file(sock, file_flags, NULL);
+            if (IS_ERR(file)) {
+                err = PTR_ERR(file);
+                mattx_dbg("[KWORKER] Failed to allocate file for socket (err: %d)\n", err);
+            } else {
+                // --- THE NATIVE INJECTOR ---
+                remote_fd = mattx_deputy_fd_install(deputy, file, file_flags);
+                if (remote_fd < 0) {
+                    err = remote_fd;
+                    remote_fd = -1;
+                    fput(file);
+                    mattx_dbg("[KWORKER] No FD for the new socket (err: %d)\n", err);
+                } else {
+                    mattx_dbg("[KWORKER] Successfully injected socket into Deputy Native FD: %d (cloexec=%d)\n", remote_fd, !!(file_flags & O_CLOEXEC));
+                }
+            }
+        } else {
+            mattx_dbg("[KWORKER] sock_create failed (err: %d)\n", err);
+        }
+        revert_creds(old_cred);
+    }
+    if (cred) put_cred(cred);
+    if (net) put_net(net);
+    if (deputy) put_task_struct(deputy);
 
     reply.remote_fd = remote_fd;
     reply.error = err;
@@ -3541,24 +3668,28 @@ struct mattx_bind_kworker_ctx {
 static void mattx_bind_kworker(struct work_struct *work) {
     struct mattx_bind_kworker_ctx *ctx = container_of(work, struct mattx_bind_kworker_ctx, work);
     struct mattx_sys_bind_reply reply;
-    struct file *file = mattx_get_remote_file(ctx->req.orig_pid, ctx->req.fd);
-    int err = -EBADF;
+    struct task_struct *deputy = mattx_deputy_get(ctx->req.orig_pid);
+    struct mm_struct *mm = deputy ? get_task_mm(deputy) : NULL;
+    struct pt_regs regs;
+    int err = -ESRCH;
 
     memset(&reply, 0, sizeof(reply));
     reply.orig_pid = ctx->req.orig_pid;
     reply.req_id = ctx->req.req_id;         // the ticket of the thread that waits for this bind (0 = legacy)
 
-    if (file) {
-        struct socket *sock = sock_from_file(file);
-        if (sock) {
-            // Execute natively in the Kworker! No signals, no scratchpads!
-            err = kernel_bind(sock, MATTX_SA_CAST(&ctx->req.addr), ctx->req.addrlen);
-            mattx_dbg("[KWORKER] Executed kernel_bind natively. Result: %d\n", err);
-        } else {
-            err = -ENOTSOCK;
-        }
-        fput(file);
+    // 0093: the real bind() as the Deputy (credentials, LSM, working directory and umask for a UNIX socket path)
+    if (ctx->req.addrlen < 0 || (size_t)ctx->req.addrlen > sizeof(ctx->req.addr)) {
+        err = -EINVAL;
+    } else if (mm && real_sys_bind) {
+        memset(&regs, 0, sizeof(regs));
+        regs.di = ctx->req.fd;
+        regs.dx = ctx->req.addrlen;
+        err = mattx_execute_as_deputy_full(deputy, real_sys_bind, &regs, NULL, 0, NULL, 0, NULL, 0, 0, -1, 0, -1, 0,
+                                           &ctx->req.addr, ctx->req.addrlen, 2);
+        mattx_dbg("[KWORKER] Executed bind as the Deputy. Result: %d\n", err);
     }
+    if (mm) mmput(mm);
+    if (deputy) put_task_struct(deputy);
 
     reply.error = err;
     if (cluster_map[ctx->target_node]) {
@@ -3611,7 +3742,8 @@ struct mattx_connect_kworker_ctx {
 // SO_SNDTIMEO expired. -EINTR: cancelled, or nobody is left to answer (*abandoned: unload, link gone).
 // Other: the real error of the connect or of the handshake.
 static int mattx_connect_cancellable(struct socket *sock, struct file *file, struct sockaddr_storage *addr,
-                                     int addrlen, int sender, u32 orig_pid, u32 req_id, bool *abandoned)
+                                     int addrlen, int sender, u32 orig_pid, u32 req_id, bool *abandoned,
+                                     struct task_struct *cwd_of)
 {
     bool nonblock = file->f_flags & O_NONBLOCK;
     long sndtimeo = nonblock ? 0 : READ_ONCE(sock->sk->sk_sndtimeo);
@@ -3627,7 +3759,10 @@ static int mattx_connect_cancellable(struct socket *sock, struct file *file, str
     for (;;) {
         // 1. Look: never blocks
         if (!connecting) {
+            struct fs_struct *old_fs = mattx_cwd_borrow(cwd_of);
+
             err = kernel_connect(sock, MATTX_SA_CAST(addr), addrlen, O_NONBLOCK);
+            mattx_cwd_return(old_fs);
             mattx_dbg("[KWORKER] Executed kernel_connect natively. Result: %d (NonBlock: %d)\n", err, nonblock);
             if (err == -EINPROGRESS) {
                 // The handshake is under way: from now on we only wait for its end
@@ -3703,8 +3838,21 @@ static void mattx_connect_kworker(struct work_struct *work) {
         } else if (ctx->req.addrlen < 0 || (size_t)ctx->req.addrlen > sizeof(ctx->req.addr)) {
             err = -EINVAL;
         } else {
-            err = mattx_connect_cancellable(sock, file, &ctx->req.addr, ctx->req.addrlen,
-                                            ctx->target_node, ctx->req.orig_pid, ctx->req.req_id, &abandoned);
+            struct task_struct *deputy = mattx_deputy_get(ctx->req.orig_pid);
+            const struct cred *cred = deputy ? get_task_cred(deputy) : NULL;
+
+            if (cred) {         // 0093: connect as the Deputy
+                const struct cred *old_cred = override_creds(cred);
+
+                err = mattx_connect_cancellable(sock, file, &ctx->req.addr, ctx->req.addrlen,
+                                                ctx->target_node, ctx->req.orig_pid, ctx->req.req_id, &abandoned,
+                                                mattx_addr_is_unix_path(&ctx->req.addr, ctx->req.addrlen) ? deputy : NULL);
+                revert_creds(old_cred);
+                put_cred(cred);
+            } else {
+                err = -ESRCH;
+            }
+            if (deputy) put_task_struct(deputy);
         }
         fput(file);
     }
@@ -4002,7 +4150,19 @@ static void mattx_listen_kworker(struct work_struct *work) {
         struct socket *sock = sock_from_file(file);
         if (sock) {
             // Execute natively in the Kworker!
-            err = kernel_listen(sock, ctx->req.backlog);
+            struct task_struct *deputy = mattx_deputy_get(ctx->req.orig_pid);
+            const struct cred *cred = deputy ? get_task_cred(deputy) : NULL;
+
+            if (cred) {         // 0093: SO_PEERCRED of the accepted connections is the Deputy, not root
+                const struct cred *old_cred = override_creds(cred);
+
+                err = kernel_listen(sock, ctx->req.backlog);
+                revert_creds(old_cred);
+                put_cred(cred);
+            } else {
+                err = -ESRCH;
+            }
+            if (deputy) put_task_struct(deputy);
             mattx_dbg("[KWORKER] Executed kernel_listen natively. Result: %d\n", err);
         } else {
             err = -ENOTSOCK;
@@ -4643,8 +4803,7 @@ static void mattx_accept_kworker(struct work_struct *work) {
                 newfile = sock_alloc_file(newsock, file_flags, NULL);
 
                 if (IS_ERR(newfile)) {
-                    err = PTR_ERR(newfile);
-                    sock_release(newsock);
+                    err = PTR_ERR(newfile);     // sock_alloc_file() released the socket
                 } else {
                     // --- THE NATIVE INJECTOR ---
                     rcu_read_lock();
@@ -4652,26 +4811,13 @@ static void mattx_accept_kworker(struct work_struct *work) {
                     if (deputy) get_task_struct(deputy);
                     rcu_read_unlock();
 
-                    if (deputy && deputy->files) {
-                        spin_lock(&deputy->files->file_lock);
-                        struct fdtable *fdt = files_fdtable(deputy->files);
-                        for (int j = 3; j < fdt->max_fds; j++) {
-                            if (!rcu_dereference_raw(fdt->fd[j])) {
-                                rcu_assign_pointer(fdt->fd[j], newfile);
-                                __set_bit(j, fdt->open_fds);
-                                // 0055: accept4(SOCK_CLOEXEC) -> close_on_exec bit of the Deputy's slot
-                                if (file_flags & O_CLOEXEC) __set_bit(j, fdt->close_on_exec);
-                                else __clear_bit(j, fdt->close_on_exec);
-                                remote_fd = j;
-                                break;
-                            }
-                        }
-                        spin_unlock(&deputy->files->file_lock);
-                    }
+                    // 0093: a native fd (the table grows); it used to be a free slot of the table as it was
+                    remote_fd = mattx_deputy_fd_install(deputy, newfile, file_flags);
 
-                    if (remote_fd == -1) {
+                    if (remote_fd < 0) {
+                        err = remote_fd;
+                        remote_fd = -1;
                         fput(newfile);
-                        err = -ENFILE;
                     } else {
                         err = 0;
                         mattx_dbg("[KWORKER] Successfully injected accepted socket into Deputy Native FD: %d (cloexec=%d)\n", remote_fd, !!(file_flags & O_CLOEXEC));
@@ -6050,23 +6196,11 @@ static void mattx_open_kworker(struct work_struct *work) {
             } else {
                 // --- THE NATIVE INJECTOR ---
                 // Forcefully inject the open file into the sleeping Deputy's FD table!
-                err = -ENFILE;
-                if (deputy->files) {
-                    spin_lock(&deputy->files->file_lock);
-                    struct fdtable *fdt = files_fdtable(deputy->files);
-                    for (int j = 3; j < fdt->max_fds; j++) {
-                        if (!rcu_dereference_raw(fdt->fd[j])) {
-                            rcu_assign_pointer(fdt->fd[j], filp);
-                            __set_bit(j, fdt->open_fds);
-                            // 0055: open(O_CLOEXEC) -> close_on_exec bit of the Deputy's slot
-                            if (req->flags & O_CLOEXEC) __set_bit(j, fdt->close_on_exec);
-                            else __clear_bit(j, fdt->close_on_exec);
-                            remote_fd = j;
-                            err = 0;
-                            break;
-                        }
-                    }
-                    spin_unlock(&deputy->files->file_lock);
+                // 0093: a native fd (the table grows); it used to be a free slot of the table as it was
+                remote_fd = mattx_deputy_fd_install(deputy, filp, req->flags);
+                if (remote_fd < 0) {
+                    err = remote_fd;
+                    remote_fd = -1;
                 }
 
                 if (remote_fd == -1) {

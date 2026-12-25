@@ -40,6 +40,7 @@ mattx_sys_listen_fn real_sys_listen = NULL;
 mattx_sys_sendto_fn real_sys_sendto = NULL;
 mattx_sys_recvfrom_fn real_sys_recvfrom = NULL;
 mattx_sys_socket_fn real_sys_socket = NULL;
+mattx_get_unused_fd_fn real_get_unused_fd_flags = NULL;      // 0093: not exported
 mattx_sys_accept4_fn real_sys_accept4 = NULL;
 mattx_sys_getsockname_fn real_sys_getsockname = NULL;
 mattx_sys_getpeername_fn real_sys_getpeername = NULL;
@@ -194,6 +195,13 @@ static void mattx_resolve_hidden_symbols(void) {
     kp.symbol_name = "__x64_sys_recvfrom";
     if (register_kprobe(&kp) == 0) {
         real_sys_recvfrom = (mattx_sys_recvfrom_fn)kp.addr;
+        unregister_kprobe(&kp);
+    }
+
+    memset(&kp, 0, sizeof(kp));
+    kp.symbol_name = "__get_unused_fd_flags";
+    if (register_kprobe(&kp) == 0) {
+        real_get_unused_fd_flags = (mattx_get_unused_fd_fn)kp.addr;
         unregister_kprobe(&kp);
     }
 
