@@ -278,6 +278,7 @@ static void check_set(int negative)
     got = get_int(udp_fd, IPPROTO_IP, IP_TTL);
     snprintf(why, sizeof(why), "%s, reads back %d", err ? strerror(-err) : "succeeded", got);
     verdict(0, "a new value takes effect", !err && got == 44, why);
+    set_int(udp_fd, IPPROTO_IP, IP_TTL, 33);            /* the thread steps compare with the value from setup */
 
     expect(0, "a bad value pointer is EFAULT", set_raw(tcp_fd, SOL_SOCKET, SO_REUSEADDR, (void *)8, 4), -EFAULT);
     expect(0, "a value of 2 bytes is EINVAL", set_raw(tcp_fd, SOL_SOCKET, SO_REUSEADDR, &one, 2), -EINVAL);
