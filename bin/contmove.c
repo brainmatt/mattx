@@ -6,6 +6,9 @@
  *
  * The test itself stays on the home node and watches the state of the migrated child in /proc. It passes only for a
  * migrated process: without a migration step 1 fails.
+ *
+ * The handler records who sent each SIGCONT. Step 8 counts only the ones this test causes (its own sends and the
+ * kernel's orphan one), step 9 lists every other one: MattX's own wake-ups, which the program should not see. (0096)
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -21,7 +24,11 @@
 
 static int fails, stepno;
 static char dir[] = "/tmp/contmove-XXXXXX";
-static volatile sig_atomic_t conts;
+static pid_t tester;                                /* the sender of the signals of steps 2-5 */
+
+#define MAX_CONTS 64
+static struct { int pid, code, tid; } conts[MAX_CONTS];
+static int nconts;
 
 static void die(const char *what) { printf("FATAL %s: %s\n", what, strerror(errno)); exit(2); }
 
@@ -125,7 +132,24 @@ static void stays_frozen(const char *step, pid_t pid)
     }
 }
 
-static void on_cont(int sig) { (void)sig; conts++; }
+static void on_cont(int sig, siginfo_t *si, void *ctx)
+{
+    int i = __atomic_fetch_add(&nconts, 1, __ATOMIC_SEQ_CST);
+
+    (void)sig;
+    (void)ctx;
+    if (i < MAX_CONTS) {
+        conts[i].pid = si->si_pid;
+        conts[i].code = si->si_code;
+        conts[i].tid = (int)syscall(SYS_gettid);
+    }
+}
+
+/* ours: the kernel's orphaned group (SI_KERNEL), or sent by the test process */
+static int from_test(int i)
+{
+    return conts[i].code == SI_KERNEL || conts[i].pid == tester;
+}
 
 static void *idle_thread(void *arg)
 {
@@ -139,11 +163,16 @@ static void *idle_thread(void *arg)
 /* the process to migrate */
 static void subject(void)
 {
-    int ticks = 0;
+    struct sigaction sa;
+    int ticks = 0, ours = 0, others = 0, n, i;
     pthread_t t;
+    FILE *f;
 
     signal(SIGHUP, SIG_IGN);                        /* like nohup */
-    signal(SIGCONT, on_cont);
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = on_cont;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigaction(SIGCONT, &sa, NULL);
     setpgid(0, 0);
     if (pthread_create(&t, NULL, idle_thread, NULL))
         _exit(1);
@@ -152,7 +181,21 @@ static void subject(void)
         sleep(1);
         ticks++;
     }
-    put_line("result", ticks, conts);
+    n = __atomic_load_n(&nconts, __ATOMIC_SEQ_CST);
+    f = fopen(path("others"), "w");
+    for (i = 0; i < n && i < MAX_CONTS; i++) {
+        if (from_test(i)) {
+            ours++;
+            continue;
+        }
+        others++;
+        if (f)
+            fprintf(f, "      from PID %d, si_code %d, handled by thread %d\n", conts[i].pid, conts[i].code, conts[i].tid);
+    }
+    if (f)
+        fclose(f);
+    put_line("result", ticks, ours);
+    put_line("wakes", others, n);                   /* written after "others" is complete */
     _exit(0);
 }
 
@@ -169,11 +212,14 @@ static void countdown(const char *what, int seconds)
 int main(int argc, char **argv)
 {
     int secs = argc > 1 ? atoi(argv[1]) : 30;
-    int go[2], pid, tid, x, ticks, got;
+    int go[2], pid, tid, x, ticks, got, others, total;
+    char line[160];
+    FILE *f;
     union sigval v = { 0 };
     char states[64], d[96];
     pid_t parent;
 
+    tester = getpid();
     if (!mkdtemp(dir) || pipe(go))
         die("setup");
 
@@ -231,6 +277,16 @@ int main(int argc, char **argv)
     verdict("after the recall it carries on and finishes", got, d);
     snprintf(d, sizeof(d), "handler ran %d times", got ? x : -1);
     verdict("none of the dropped signals arrives later", got && x == 0, got && x == 0 ? "" : d);
+
+    got = get_line("wakes", &others, &total, 5);
+    snprintf(d, sizeof(d), "handler ran %d times for other senders", got ? others : -1);
+    verdict("MattX's wake-ups are invisible to the program", got && others == 0, got && others == 0 ? "" : d);
+    f = fopen(path("others"), "r");
+    if (f) {
+        while (fgets(line, sizeof(line), f))
+            fputs(line, stdout);
+        fclose(f);
+    }
 
     printf("%s: %d failed step(s)\n", fails ? "FAILED" : "OK", fails);
     return fails ? 1 : 0;
