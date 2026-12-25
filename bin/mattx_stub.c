@@ -168,11 +168,12 @@ struct mattx_migration_req {
     uint8_t local_libs;     // MUST STAY IN SYNC with struct mattx_migration_req in mattx.h (packed: vmas[] follows)
     uint32_t file_count;    // mattx_vma_file entries behind vmas[vma_count]
     uint32_t fdfile_count;  // mattx_fd_file entries behind the mattx_vma_file table (0035: the kernel opens them, the stub only keeps the layout)
+    char cwd[4096];         // 0094: MUST STAY IN SYNC with mattx.h (MATTX_CWD_MAX)
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
 
 // 0048a: MUST be the same number as MATTX_REQ_HDR_SIZE in mattx.h (the kernel asserts it as well)
-#define MATTX_REQ_HDR_SIZE 24070
+#define MATTX_REQ_HDR_SIZE 28166
 _Static_assert(offsetof(struct mattx_migration_req, vmas) == MATTX_REQ_HDR_SIZE,
                "struct mattx_migration_req is out of sync with mattx.h (MATTX_REQ_HDR_SIZE)");
 
@@ -702,6 +703,11 @@ int main() {
                 if (chdir("/") < 0) {
                     perror("MattX Stub: Failed to chdir to new root");
                 }                
+                // 0094: the working directory of the original (a home path, the same path behind the chroot)
+                received_req->cwd[sizeof(received_req->cwd) - 1] = '\0';
+                if (received_req->cwd[0] == '/' && chdir(received_req->cwd) < 0)
+                    fprintf(stderr, "MattX-Stub: WARNING - cannot chdir to '%s' (%s): the Surrogate starts in /\n",
+                            received_req->cwd, strerror(errno));
                 mkdir("/proc", 0755);
                 mount("proc", "/proc", "proc", 0, NULL);
                 printf("MattX-Stub: Illusion complete! Trapped in %s\n", mfs_path);

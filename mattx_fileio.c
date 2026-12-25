@@ -5866,7 +5866,7 @@ int mattx_ticket_wait(struct mattx_ticket *t, long timeout)
  * (the SIGSTOP of a migration freeze, a timer, SIGCHLD) that interrupted the read would end in SIGBUS, and a retry loop
  * would spin because the signal stays pending until the task is back in user mode. The stop / handler simply comes after the fault.
  */
-static int mattx_ticket_wait_killable(struct mattx_ticket *t)
+int mattx_ticket_wait_killable(struct mattx_ticket *t)
 {
     struct mattx_sys_req_cancel cancel = { .orig_pid = t->orig_pid, .req_id = t->req_id };
     struct mattx_link *link;

@@ -146,7 +146,8 @@
 #define MAX_EXPORT_FILES 256
 // The byte offset of vmas[] in struct mattx_migration_req. The stub keeps a mirror of the struct (bin/mattx_stub.c); both
 // sides assert this number at compile time, so a drifting mirror is a build error and not a blueprint that parses as garbage.
-#define MATTX_REQ_HDR_SIZE 24070
+#define MATTX_REQ_HDR_SIZE 28166
+#define MATTX_CWD_MAX 4096              // 0094: cwd[] of the blueprint
 #define MAX_DSM_PAGES 256 // 1MB max per segment for this prototype
 
 // LEGACY inline FPU buffer of struct mattx_thread_info. Since 0041c the register image of a thread does NOT travel
@@ -473,6 +474,7 @@ struct mattx_migration_req {
     u8 local_libs;          // LOCAL_LIBS of the home node: the stub bind-mounts the local library trees into the MattXFS namespace (HPC fast path)
     u32 file_count;         // issue #67 (P3, 0032): mattx_vma_file entries behind vmas[vma_count]
     u32 fdfile_count;       // issue #74 (P3, 0035): mattx_fd_file entries behind the mattx_vma_file table
+    char cwd[MATTX_CWD_MAX]; // 0094: the working directory of the process (home path), "": unknown, the stub stays in "/"
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
 
@@ -1416,6 +1418,7 @@ struct mattx_ticket *mattx_ticket_add(u32 orig_pid, int home_node, size_t data_c
 void mattx_ticket_del(struct mattx_ticket *t);
 bool mattx_ticket_complete(int home_node, u32 orig_pid, u32 req_id, long retval, const void *data, size_t len);
 int mattx_ticket_wait(struct mattx_ticket *t, long timeout);
+int mattx_ticket_wait_killable(struct mattx_ticket *t);     // 0032a; 0094: used by the cwd mirror
 
 /*
  * 0036a (issue #83): what an interrupted request shows the application.

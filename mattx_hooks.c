@@ -24,6 +24,7 @@
 #include <asm/ioctls.h>          // 0087: FIOCLEX, FIONCLEX
 #include "mattx.h"
 #include "mattx_inotify.h"
+#include <linux/fs_struct.h>    // 0094: get_fs_pwd
 #include <linux/wait.h> 
 #include <linux/poll.h>
 #include <linux/eventpoll.h>
@@ -3818,15 +3819,123 @@ struct chdir_kretprobe_data {
     const char __user *path;
 
     bool armed;                     // the entry handler took the call (the path was sabotaged)
+    bool mirror;                    // 0094, MattXFS mode: native chdir(), then the Deputy follows
 };
 
 static struct kretprobe chdir_kprobe;
 
+/*
+ * 0094: MattXFS mode. chdir() / fchdir() of a Surrogate run natively (its cwd is inside the MattXFS tree of the home
+ * node); the Deputy has to follow, because relative paths that are resolved at home (UNIX sockets, ..) use ITS cwd and
+ * it is the cwd the process has after the recall. The task_work sends the RESULTING directory (absolute, so a repeated
+ * request cannot walk further) as SYS_CHDIR. It is queued with TWA_SIGNAL (it runs before a stop of a recall is taken)
+ * and waits killable (a freeze does not cancel it).
+ */
+struct mattx_cwd_mirror_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+};
+
+static void mattx_cwd_mirror_tw_fn(struct callback_head *cb) {
+    struct mattx_cwd_mirror_tw *tw = container_of(cb, struct mattx_cwd_mirror_tw, cb);
+    struct mattx_sys_chdir_req *req = NULL;
+    struct mattx_ticket *t = NULL;
+    struct mattx_link *link;
+    struct path pwd;
+    char *buf = NULL, *p;
+    long ret = -EIO;
+    size_t len;
+
+    if ((current->flags & PF_EXITING) || fatal_signal_pending(current) || !current->fs ||
+        tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+
+    buf = kmalloc(PATH_MAX, GFP_KERNEL);
+    req = kzalloc(sizeof(*req) + PATH_MAX, GFP_KERNEL);
+    if (!buf || !req) {
+        ret = -ENOMEM;
+        goto fail;
+    }
+
+    get_fs_pwd(current->fs, &pwd);
+    p = d_path(&pwd, buf, PATH_MAX);        // relative to the chroot: the path at the home node
+    path_put(&pwd);
+    if (IS_ERR(p) || p[0] != '/') {
+        ret = IS_ERR(p) ? PTR_ERR(p) : -ENOENT;
+        goto fail;
+    }
+    len = strlen(p) + 1;
+    memcpy(req->path, p, len);
+    req->pathlen = len;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link)
+        goto fail;
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
+    if (!t) {
+        ret = -ENOMEM;
+        goto fail;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->req_id = t->req_id;
+
+    mattx_dbg("[RPC] Thread %d: the Deputy follows to '%s' (req %u)...\n", current->pid, req->path, t->req_id);
+    if (mattx_comm_send(link, MATTX_MSG_SYS_CHDIR_REQ, req, sizeof(*req) + len) >= 0 && mattx_ticket_wait_killable(t) == 0)
+        ret = t->retval;
+    mattx_ticket_del(t);
+    if (ret == 0)
+        goto out;
+fail:
+    printk_ratelimited(KERN_WARNING "MattX:[RPC] PID %d: the Deputy %u did not follow the chdir (%ld), it keeps its old cwd\n",
+                       current->pid, tw->orig_pid, ret);
+out:
+    kfree(req);
+    kfree(buf);
+    kfree(tw);
+}
+
+// Called by the return handlers of chdir / fchdir after the native call succeeded
+static void mattx_cwd_mirror_queue(void) {
+    struct mattx_cwd_mirror_tw *tw;
+    int home_node = -1;
+    u32 orig_pid = 0;
+    int i;
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == current->tgid) {
+            home_node = guest_registry[i].home_node;
+            orig_pid = guest_registry[i].orig_pid;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+    if (home_node == -1 || (current->flags & PF_EXITING))
+        return;
+
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        printk_ratelimited(KERN_WARNING "MattX:[RPC] PID %d: no memory, the Deputy keeps its old cwd\n", current->pid);
+        return;
+    }
+    init_task_work(&tw->cb, mattx_cwd_mirror_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    if (real_task_work_add(current, &tw->cb, TWA_SIGNAL))
+        kfree(tw);
+}
+
 static bool mattx_chdir_entry_wanted(struct chdir_kretprobe_data *data)
 {
     data->armed = false;
+    data->mirror = false;
+    // 0094: by TGID, a chdir() of any thread moves the cwd of the process
+    if (config_mattxfs_enabled) {
+        data->mirror = real_task_work_add && is_guest_process(current->tgid);
+        return data->mirror;            // true: the return handler must run; nothing is sabotaged
+    }
     if (!is_guest_process(current->pid)) return false;
-    if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
     return true;
@@ -3836,7 +3945,7 @@ static int entry_handler_chdir(struct kretprobe_instance *ri, struct pt_regs *re
     struct chdir_kretprobe_data *data = (struct chdir_kretprobe_data *)ri->data;
     struct pt_regs *sys_regs = SYSCALL_REGS(regs); // Unwrap!
 
-    if (!mattx_chdir_entry_wanted(data)) return 0;
+    if (!mattx_chdir_entry_wanted(data) || data->mirror) return 0;
 
     data->path = (const char __user *)sys_regs->di;
     if (!data->path) return 0;      // NULL: the native call returns the kernel's own -EFAULT
@@ -3937,6 +4046,8 @@ static int ret_handler_chdir(struct kretprobe_instance *ri, struct pt_regs *regs
     u32 orig_pid = 0;
     int i;
 
+    if (data->mirror && regs_return_value(regs) == 0)
+        mattx_cwd_mirror_queue();
     if (!data->armed) return 0;                 // not ours: the native result flows back
 
     spin_lock(&guest_lock);
@@ -3988,6 +4099,7 @@ static int ret_handler_chdir(struct kretprobe_instance *ri, struct pt_regs *regs
 struct fchdir_kretprobe_data {
     int fd;
     bool armed;                     // the entry handler took the call (the FD was sabotaged)
+    bool mirror;                    // 0094, MattXFS mode: native fchdir(), then the Deputy follows
 };
 
 static struct kretprobe fchdir_kprobe;
@@ -3995,8 +4107,12 @@ static struct kretprobe fchdir_kprobe;
 static bool mattx_fchdir_entry_wanted(struct fchdir_kretprobe_data *data)
 {
     data->armed = false;
+    data->mirror = false;
+    if (config_mattxfs_enabled) {       // 0094: see mattx_chdir_entry_wanted()
+        data->mirror = real_task_work_add && is_guest_process(current->tgid);
+        return data->mirror;
+    }
     if (!is_guest_process(current->pid)) return false;
-    if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
     return true;
@@ -4006,7 +4122,7 @@ static int entry_handler_fchdir(struct kretprobe_instance *ri, struct pt_regs *r
     struct fchdir_kretprobe_data *data = (struct fchdir_kretprobe_data *)ri->data;
     struct pt_regs *sys_regs = SYSCALL_REGS(regs); // Unwrap!
 
-    if (!mattx_fchdir_entry_wanted(data)) return 0;
+    if (!mattx_fchdir_entry_wanted(data) || data->mirror) return 0;
 
     data->fd = (int)sys_regs->di;
     if (data->fd < 0) return 0;     // the native call returns the kernel's own -EBADF
@@ -4093,6 +4209,8 @@ static int ret_handler_fchdir(struct kretprobe_instance *ri, struct pt_regs *reg
     u32 orig_pid = 0;
     int i;
 
+    if (data->mirror && regs_return_value(regs) == 0)
+        mattx_cwd_mirror_queue();
     if (!data->armed) return 0;                 // not ours: the native result flows back
 
     spin_lock(&guest_lock);

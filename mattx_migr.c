@@ -22,6 +22,7 @@
  */
 
 #include "mattx.h"
+#include <linux/fs_struct.h>    // 0094: get_fs_pwd
 #include <linux/task_work.h>   // For task_work_add
 #include <linux/sched/jobctl.h> // JOBCTL_STOPPED (0036b)
 #include <linux/completion.h>  // For wait_for_completion
@@ -589,6 +590,37 @@ static void mattx_resolve_hidden_symbols(void) {
 
 
 
+
+// 0094: the working directory of @task as a path, for the stub to chdir() into behind its chroot. A removed or
+// unreachable directory leaves @out empty (the Surrogate then starts in "/", as every Surrogate did before).
+static void mattx_pack_cwd(struct task_struct *task, char *out, size_t size)
+{
+    struct path pwd;
+    bool have = false;
+    char *buf, *p;
+
+    task_lock(task);
+    if (task->fs) {
+        get_fs_pwd(task->fs, &pwd);
+        have = true;
+    }
+    task_unlock(task);
+    if (!have)
+        return;
+
+    buf = kmalloc(PATH_MAX, GFP_KERNEL);
+    if (buf && !d_unlinked(pwd.dentry)) {
+        p = d_path(&pwd, buf, PATH_MAX);
+        if (!IS_ERR(p) && p[0] == '/' && strlen(p) < size)
+            strscpy(out, p, size);
+    }
+    if (!out[0])
+        printk(KERN_WARNING "MattX:[EXTRACT] PID %d: working directory not usable, the Surrogate starts in /\n", task->pid);
+    else
+        mattx_dbg("[EXTRACT] Working directory: '%s'\n", out);
+    kfree(buf);
+    path_put(&pwd);
+}
 
 static struct mattx_migration_req *local_migration_req = NULL;
 static struct task_struct *migrating_task = NULL;
@@ -1871,6 +1903,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
     req->local_libs = config_hpc_local_libs ? 1 : 0;      // MattXFS mode: the stub binds the local library trees (HPC fast path)
     // Pack the DFSA path into the Blueprint! ---
     strscpy_pad(req->dfsa_dir, config_dfsa_dir, sizeof(req->dfsa_dir));
+    mattx_pack_cwd(task, req->cwd, sizeof(req->cwd));     // 0094
 
     cred = get_task_cred(task);
     if (cred) {
