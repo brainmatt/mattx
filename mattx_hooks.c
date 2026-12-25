@@ -9309,13 +9309,15 @@ out:
     kfree(tw);
 }
 
-struct pipe2_kretprobe_data { void __user *pipefd; int flags; };
+struct pipe2_kretprobe_data { void __user *pipefd; int flags; bool sabotaged; };
 static struct kretprobe pipe2_kprobe;
 
 static int entry_handler_pipe2(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    ((struct pipe2_kretprobe_data *)ri->data)->sabotaged = false;
     if (is_guest_process(current->tgid)) {
         struct pipe2_kretprobe_data *data = (struct pipe2_kretprobe_data *)ri->data;
         struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+        data->sabotaged = true;
         data->pipefd = (void __user *)sys_regs->di; data->flags = (int)sys_regs->si;
         sys_regs->di = 0; // Sabotage! (Pass NULL so native pipe2 fails safely)
     }
@@ -9324,6 +9326,15 @@ static int entry_handler_pipe2(struct kretprobe_instance *ri, struct pt_regs *re
 
 static int ret_handler_pipe2(struct kretprobe_instance *ri, struct pt_regs *regs) {
     struct pipe2_kretprobe_data *data = (struct pipe2_kretprobe_data *)ri->data;
+
+    // The entry hook replaced pipefd (rdi) in the user registers (the sabotage). Put the application's arguments back on
+    // EVERY path out of here (legacy fallback, no home node, dying task): a restart of the call (-ERESTARTSYS) or the
+    // application looking at its registers afterwards must see its own pointer, not NULL.
+    if (data->sabotaged) {
+        task_pt_regs(current)->di = (unsigned long)data->pipefd;
+        task_pt_regs(current)->si = (unsigned long)(unsigned int)data->flags;
+    }
+
     if (!is_guest_process(current->tgid)) return 0;
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
 
@@ -9336,11 +9347,6 @@ static int ret_handler_pipe2(struct kretprobe_instance *ri, struct pt_regs *regs
 
     if (home_node != -1 && real_task_work_add) {
         struct mattx_pipe2_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
-
-        // The entry handler zeroed pipefd in the user registers (the sabotage). A restart of the call (-ERESTARTSYS after a
-        // recall) runs the syscall instruction again with the registers as they are now: put the application's arguments back.
-        task_pt_regs(current)->di = (unsigned long)data->pipefd;
-        task_pt_regs(current)->si = (unsigned long)(unsigned int)data->flags;
 
         if (!tw) {
             regs->ax = -ENOMEM;
