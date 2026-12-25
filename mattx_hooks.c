@@ -321,13 +321,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
             put_task_struct(s);
         }
 
-    } else if (rpc->is_uname) {
-        // Its own ticket: the answer completes THIS thread's ticket, not the per-guest slot that all threads of the
-        // Surrogate share. req_id 0 (no ticket: out of memory) falls back to the per-guest slot.
-        struct mattx_sys_uname_req req = { .orig_pid = rpc->orig_pid, .req_id = 0 };
-        rpc->uname_t = mattx_ticket_add(rpc->orig_pid, rpc->home_node, sizeof(struct new_utsname));
-        if (rpc->uname_t) req.req_id = rpc->uname_t->req_id;
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_UNAME_REQ, &req, sizeof(req));
 
     } else if (rpc->is_statfs) {
         struct mattx_sys_statfs_req req = { .orig_pid = rpc->orig_pid }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
@@ -428,7 +421,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
         for (i = 0; i < guest_count; i++) {
             if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
                 found = true;
-                done = rpc->uname_t ? completion_done(&rpc->uname_t->done) : guest_registry[i].rpc_done;
+                done = guest_registry[i].rpc_done;
                 if (done) remote_fd = guest_registry[i].rpc_remote_fd;
                 
                 // --- THE TIME MACHINE FIX ---
@@ -453,7 +446,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
     // If the Surrogate was assassinated, we just quietly exit and free our memory!
     if (!is_alive) {
         mattx_dbg("[RPC] Surrogate %d disappeared! Kworker aborting cleanly.\n", rpc->local_pid);
-        if (rpc->uname_t) mattx_ticket_del(rpc->uname_t);
         kfree(rpc);
         return; 
     }
@@ -809,35 +801,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 if (read_buf) kfree(read_buf);
                 if (regs) regs->ax = retval;
                 
-            // --- UNAME AWAKENING ---
-            } else if (rpc->is_uname) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR; void *read_buf = NULL;
-                if (rpc->uname_t) {
-                    // The thread's own ticket (the ticket is freed with rpc): nothing shared with the other threads
-                    if (completion_done(&rpc->uname_t->done)) {
-                        error = rpc->uname_t->retval;
-                        if (error == 0 && (!rpc->uname_t->data || rpc->uname_t->data_len != sizeof(struct new_utsname)))
-                            error = -EIO;
-                        else if (error == 0 &&
-                                 access_process_vm(surrogate, (unsigned long)rpc->buff, rpc->uname_t->data, sizeof(struct new_utsname),
-                                                   FOLL_WRITE | FOLL_FORCE) != sizeof(struct new_utsname))
-                            error = -EFAULT;
-                    }
-                    if (regs) regs->ax = error;
-                } else {
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) { error = guest_registry[i].rpc_fsync_res; read_buf = guest_registry[i].rpc_read_buf; }
-                        guest_registry[i].rpc_read_buf = NULL; break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                if (error == 0 && read_buf) access_process_vm(surrogate, (unsigned long)rpc->buff, read_buf, sizeof(struct new_utsname), FOLL_WRITE | FOLL_FORCE);
-                if (read_buf) kfree(read_buf);
-                if (regs) regs->ax = error;
-                }
 
             // --- META AWAKENING ---
             } else if (rpc->is_statfs || rpc->is_newfstatat || rpc->is_faccessat2 || rpc->is_readlink || rpc->is_readlinkat) {
@@ -1211,7 +1174,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
         put_task_struct(surrogate);
     }
 
-    if (rpc->uname_t) mattx_ticket_del(rpc->uname_t);
     kfree(rpc);
 }
 
@@ -8672,7 +8634,9 @@ static int entry_handler_uname(struct kretprobe_instance *ri, struct pt_regs *re
     struct uname_kretprobe_data *data = (struct uname_kretprobe_data *)ri->data;
 
     data->sabotaged = false;
-    if (is_guest_process(current->tgid)) {
+    // Only where the proxy can run (task_work_add resolved): without it the native uname() answers, with this node's name,
+    // which is better than an -EFAULT that nothing patches any more.
+    if (real_task_work_add && is_guest_process(current->tgid)) {
         data->buf = (void __user *)SYSCALL_REGS(regs)->di;
         data->sabotaged = true;
         SYSCALL_REGS(regs)->di = 0; // Sabotage!
@@ -8687,7 +8651,8 @@ static int entry_handler_uname(struct kretprobe_instance *ri, struct pt_regs *re
  * path (SIGSTOP + a worker that polls every 100 ms) left the raw -EFAULT in the registers when a recall caught the call
  * in flight: the recalled process got "OSError: [Errno 14] Bad address" from os.uname() (brainmatt/mattx#88). Now an
  * interrupted call answers -ERESTARTSYS (restarted by the kernel with the arguments put back), no SIGSTOP, no worker,
- * nothing for the recall drain to wait for. The legacy path stays for real_task_work_add == NULL.
+ * nothing for the recall drain to wait for. Without task_work_add (not resolvable) uname() is not proxied at all: the
+ * entry hook leaves the call alone and the application gets this node's own name.
  */
 struct mattx_uname_tw {
     struct callback_head cb;
@@ -8770,7 +8735,6 @@ out:
 
 // --- UNAME RET HANDLER ---
 static int ret_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
     struct uname_kretprobe_data *data = (struct uname_kretprobe_data *)ri->data;
     int home_node = -1; u32 orig_pid = 0; int i;
 
@@ -8793,7 +8757,7 @@ static int ret_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs
     }
     spin_unlock(&guest_lock);
 
-    if (home_node != -1 && real_task_work_add) {
+    if (home_node != -1) {
         struct mattx_uname_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
 
         if (!tw) {
@@ -8816,15 +8780,6 @@ static int ret_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs
         return 0;
     }
 
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_uname = true; rpc->buff = data->buf;
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
-    }
     return 0;
 }
 

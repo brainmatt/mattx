@@ -7644,20 +7644,8 @@ static void handle_sys_uname_reply(struct mattx_link *link, struct mattx_header 
         return;
     }
 
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error;
-            if (reply->error == 0) {
-                guest_registry[i].rpc_read_buf = kmalloc(sizeof(struct new_utsname), GFP_ATOMIC);
-                if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, &reply->uts, sizeof(struct new_utsname));
-            }
-            guest_registry[i].rpc_done = true;
-            if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq);
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
+    // req_id 0: a request of a node with the old (SIGSTOP + worker) uname path, which is gone: nobody waits for it
+    mattx_dbg("[RPC] UNAME_REPLY without a ticket id from node %d ignored\n", hdr->sender_id);
 }
 
 
