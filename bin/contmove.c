@@ -9,6 +9,7 @@
  *
  * The handler records who sent each SIGCONT. Step 8 counts only the ones this test causes (its own sends and the
  * kernel's orphan one), step 9 lists every other one: MattX's own wake-ups, which the program should not see. (0096)
+ * A thread that blocks SIGCONT must have none pending at the end, step 10. (0097)
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -160,13 +161,32 @@ static void *idle_thread(void *arg)
     return NULL;
 }
 
+/* blocks SIGCONT: a wake-up that is queued for it stays pending instead of running the handler */
+static void *blocked_thread(void *arg)
+{
+    sigset_t set, pending;
+
+    (void)arg;
+    sigemptyset(&set);
+    sigaddset(&set, SIGCONT);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+    put_line("blocking", 1, 0);
+    while (access(path("finish"), F_OK))
+        sleep(1);
+    sigemptyset(&pending);
+    sigpending(&pending);
+    put_line("blocked", sigismember(&pending, SIGCONT), 0);
+    return NULL;
+}
+
 /* the process to migrate */
 static void subject(void)
 {
     struct sigaction sa;
     int ticks = 0, ours = 0, others = 0, n, i;
-    pthread_t t;
+    pthread_t t, blocker;
     FILE *f;
+    int x, y;
 
     signal(SIGHUP, SIG_IGN);                        /* like nohup */
     memset(&sa, 0, sizeof(sa));
@@ -174,13 +194,16 @@ static void subject(void)
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigaction(SIGCONT, &sa, NULL);
     setpgid(0, 0);
-    if (pthread_create(&t, NULL, idle_thread, NULL))
+    if (pthread_create(&t, NULL, idle_thread, NULL) || pthread_create(&blocker, NULL, blocked_thread, NULL))
+        _exit(1);
+    if (!get_line("blocking", &x, &y, 5))
         _exit(1);
     put_line("pid", getpid(), 0);
     while (access(path("finish"), F_OK) && ticks < 3600) {
         sleep(1);
         ticks++;
     }
+    pthread_join(blocker, NULL);                    /* its answer is written before the result */
     n = __atomic_load_n(&nconts, __ATOMIC_SEQ_CST);
     f = fopen(path("others"), "w");
     for (i = 0; i < n && i < MAX_CONTS; i++) {
@@ -287,6 +310,10 @@ int main(int argc, char **argv)
             fputs(line, stdout);
         fclose(f);
     }
+
+    got = get_line("blocked", &x, &total, 5);
+    verdict("nothing is left pending for a thread that blocks SIGCONT", got && x == 0,
+            got && x == 0 ? "" : got ? "SIGCONT is pending" : "no answer");
 
     printf("%s: %d failed step(s)\n", fails ? "FAILED" : "OK", fails);
     return fails ? 1 : 0;

@@ -1380,7 +1380,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
 
             if (safe_to_wake) {
                 mattx_dbg("[RPC] Worker finished for PID %d. Waking Surrogate...\n", rpc->local_pid);
-                send_sig(SIGCONT, surrogate, 0);
+                mattx_wake(surrogate);
             } else {
                 mattx_dbg("[RPC] Worker finished, but Surrogate %d is migrating! Leaving it frozen.\n", rpc->local_pid);
             }
@@ -7807,6 +7807,65 @@ static int ret_handler_gettid(struct kretprobe_instance *ri, struct pt_regs *reg
 }
 
 /*
+ * 0097: MattX resumes what it froze with SIGCONT, and a program with a SIGCONT handler ran it at every migration and
+ * recall (a thread that blocks SIGCONT kept it pending). prepare_signal() wakes the threads first and queues nothing
+ * if the signal is ignored, which SIG_DFL is for SIGCONT. So for a send of mattx_wake() the handler and the blocked
+ * bit of the target are cleared around __send_signal_locked(), which runs under siglock as a whole: the program never
+ * sees it. A ptraced task still gets the signal, and a missed probe means the old behaviour.
+ */
+static DEFINE_PER_CPU(struct task_struct *, mattx_wake_target);
+
+void mattx_wake(struct task_struct *t)
+{
+    preempt_disable();
+    this_cpu_write(mattx_wake_target, t);
+    send_sig(SIGCONT, t, 0);
+    this_cpu_write(mattx_wake_target, NULL);
+    preempt_enable();
+}
+
+struct mattx_wake_saved {
+    struct task_struct *task;
+    __sighandler_t handler;
+    bool blocked;
+    bool real_blocked;
+};
+
+static struct kretprobe send_signal_wake_kretprobe;
+
+static int entry_handler_mattx_wake(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct mattx_wake_saved *saved = (struct mattx_wake_saved *)ri->data;
+    struct task_struct *t = (struct task_struct *)regs->dx;
+
+    if ((int)regs->di != SIGCONT || !t || this_cpu_read(mattx_wake_target) != t)
+        return 1;                       // not ours: no return handler
+
+    saved->task = t;
+    saved->handler = t->sighand->action[SIGCONT - 1].sa.sa_handler;
+    saved->blocked = sigismember(&t->blocked, SIGCONT);
+    saved->real_blocked = sigismember(&t->real_blocked, SIGCONT);
+    t->sighand->action[SIGCONT - 1].sa.sa_handler = SIG_DFL;
+    sigdelset(&t->blocked, SIGCONT);
+    sigdelset(&t->real_blocked, SIGCONT);
+    mattx_dbg("[WAKE] Waking PID %d without a SIGCONT for the program\n", t->pid);
+    return 0;
+}
+
+static int ret_handler_mattx_wake(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct mattx_wake_saved *saved = (struct mattx_wake_saved *)ri->data;
+    struct task_struct *t = saved->task;
+
+    t->sighand->action[SIGCONT - 1].sa.sa_handler = saved->handler;
+    if (saved->blocked)
+        sigaddset(&t->blocked, SIGCONT);
+    if (saved->real_blocked)
+        sigaddset(&t->real_blocked, SIGCONT);
+    return 0;
+}
+
+/*
  * Signals a Surrogate sends to its own thread group (pthread_cancel/pthread_kill -> tgkill,
  * kill(getpid(), ...)) carry the REAL local PID in si_pid, but the Surrogate sees the
  * spoofed home-node PID from getpid(). glibc's SIGCANCEL handler (sigcancel_handler) only
@@ -11670,6 +11729,15 @@ int mattx_hooks_init(void) {
     ret = register_kprobe(&send_signal_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kprobe failed for __send_signal_locked, returned %d (pthread_cancel() in a migrated process will not work, and SIGCONT can wake a Deputy)\n", ret);
 
+    memset(&send_signal_wake_kretprobe, 0, sizeof(send_signal_wake_kretprobe));
+    send_signal_wake_kretprobe.kp.symbol_name = "__send_signal_locked";
+    send_signal_wake_kretprobe.entry_handler = entry_handler_mattx_wake;   // 0097, see mattx_wake()
+    send_signal_wake_kretprobe.handler = ret_handler_mattx_wake;
+    send_signal_wake_kretprobe.data_size = sizeof(struct mattx_wake_saved);
+    send_signal_wake_kretprobe.maxactive = 64;
+    ret = register_kretprobe(&send_signal_wake_kretprobe);
+    if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for __send_signal_locked, returned %d (a migrated program sees MattX's SIGCONTs)\n", ret);
+
     // --- THE FUNERAL RECORDER ---
     memset(&do_group_exit_kprobe, 0, sizeof(do_group_exit_kprobe));
     do_group_exit_kprobe.symbol_name = "do_group_exit";
@@ -11784,6 +11852,7 @@ void mattx_hooks_exit(void) {
     while (mattx_nregistered_krp > 0)
         unregister_kretprobe(mattx_registered_krp[--mattx_nregistered_krp]);
     unregister_kprobe(&wake_up_new_task_kprobe);
+    unregister_kretprobe(&send_signal_wake_kretprobe);
     unregister_kprobe(&send_signal_kprobe);
     unregister_kprobe(&do_group_exit_kprobe);
     if (do_coredump_kprobe_ok) unregister_kprobe(&do_coredump_kprobe);

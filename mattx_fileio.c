@@ -5346,7 +5346,7 @@ static void handle_sys_epoll_create_req(struct mattx_link *link, struct mattx_he
                 if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add &&
                     !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) {
                     // Nudge the Deputy to wake up and execute our injected code!
-                    send_sig(SIGCONT, deputy, 0);
+                    mattx_wake(deputy);
                 } else {
                     mattx_epoll_hijack_fail(ctx, -ESRCH);
                     kfree(ctx);
@@ -5491,7 +5491,7 @@ static void handle_sys_epoll_ctl_req(struct mattx_link *link, struct mattx_heade
                 init_task_work(&ctx->cb, mattx_epoll_ctl_cb);
                 if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add &&
                     !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) {
-                    send_sig(SIGCONT, deputy, 0);
+                    mattx_wake(deputy);
                 } else {
                     mattx_epoll_ctl_fail(ctx, -ESRCH);
                     kfree(ctx);
@@ -6722,7 +6722,7 @@ static void mattx_epoll_wait_kworker(struct work_struct *work) {
             init_task_work(&ctx->cb, mattx_epoll_wait_cb);
             if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add &&
                 !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) {
-                send_sig(SIGCONT, deputy, 0);
+                mattx_wake(deputy);
             } else {
                 // The Deputy is on its way out (the Funeral): nobody can execute this wait any more
                 mattx_epoll_wait_fail(ctx, -ESRCH);
@@ -6913,7 +6913,7 @@ static void handle_sys_getsockname_req(struct mattx_link *link, struct mattx_hea
         if (ctx) {
             ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->target_node = hdr->sender_id; ctx->is_peer = false;
             init_task_work(&ctx->cb, mattx_sockname_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { send_sig(SIGCONT, deputy, 0); } else { mattx_sockname_fail(ctx, -ESRCH); kfree(ctx); }
+            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_sockname_fail(ctx, -ESRCH); kfree(ctx); }
         }
         put_task_struct(deputy);
     }
@@ -6928,7 +6928,7 @@ static void handle_sys_getpeername_req(struct mattx_link *link, struct mattx_hea
         if (ctx) {
             ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->target_node = hdr->sender_id; ctx->is_peer = true;
             init_task_work(&ctx->cb, mattx_sockname_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { send_sig(SIGCONT, deputy, 0); } else { mattx_sockname_fail(ctx, -ESRCH); kfree(ctx); }
+            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_sockname_fail(ctx, -ESRCH); kfree(ctx); }
         }
         put_task_struct(deputy);
     }
@@ -7024,7 +7024,7 @@ static void handle_sys_setsockopt_req(struct mattx_link *link, struct mattx_head
             ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->level = req->level; ctx->optname = req->optname;
             ctx->optlen = req->optlen; ctx->target_node = hdr->sender_id; memcpy(ctx->optval, req->optval, req->optlen);
             init_task_work(&ctx->cb, mattx_setsockopt_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { send_sig(SIGCONT, deputy, 0); } else { mattx_setsockopt_fail(ctx, -ESRCH); kfree(ctx); }
+            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_setsockopt_fail(ctx, -ESRCH); kfree(ctx); }
         }
         put_task_struct(deputy);
     }
@@ -7115,7 +7115,7 @@ static void handle_sys_getsockopt_req(struct mattx_link *link, struct mattx_head
             ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->level = req->level; ctx->optname = req->optname;
             ctx->optlen = req->optlen; ctx->target_node = hdr->sender_id;
             init_task_work(&ctx->cb, mattx_getsockopt_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { send_sig(SIGCONT, deputy, 0); } else { mattx_getsockopt_fail(ctx, -ESRCH); kfree(ctx); }
+            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_getsockopt_fail(ctx, -ESRCH); kfree(ctx); }
         }
         put_task_struct(deputy);
     }
@@ -7688,7 +7688,7 @@ static void handle_sys_prlimit64_req(struct mattx_link *link, struct mattx_heade
         if (ctx) {
             memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id;
             init_task_work(&ctx->cb, mattx_prlimit_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { send_sig(SIGCONT, deputy, 0); } else { mattx_prlimit_fail(ctx, -ESRCH); kfree(ctx); }
+            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_prlimit_fail(ctx, -ESRCH); kfree(ctx); }
         }
         put_task_struct(deputy);
     }
@@ -7703,7 +7703,7 @@ static void handle_sys_prctl_req(struct mattx_link *link, struct mattx_header *h
         if (ctx) {
             memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id;
             init_task_work(&ctx->cb, mattx_prctl_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { send_sig(SIGCONT, deputy, 0); } else { mattx_prctl_fail(ctx, -ESRCH); kfree(ctx); }
+            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_prctl_fail(ctx, -ESRCH); kfree(ctx); }
         }
         put_task_struct(deputy);
     }
@@ -7789,7 +7789,7 @@ static void handle_sys_fcntl_req(struct mattx_link *link, struct mattx_header *h
         if (ctx) {
             ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->cmd = req->cmd; ctx->arg = req->arg; ctx->has_ptr = req->has_ptr; memcpy(ctx->data, req->data, 256); ctx->target_node = hdr->sender_id; ctx->is_ioctl = false;
             init_task_work(&ctx->cb, mattx_fio_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { send_sig(SIGCONT, deputy, 0); } else { mattx_fio_fail(ctx, -ESRCH); kfree(ctx); }
+            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_fio_fail(ctx, -ESRCH); kfree(ctx); }
         }
         put_task_struct(deputy);
     }
@@ -7803,7 +7803,7 @@ static void handle_sys_ioctl_req(struct mattx_link *link, struct mattx_header *h
         if (ctx) {
             ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->cmd = req->cmd; ctx->arg = req->arg; ctx->has_ptr = req->has_ptr; memcpy(ctx->data, req->data, 256); ctx->target_node = hdr->sender_id; ctx->is_ioctl = true;
             init_task_work(&ctx->cb, mattx_fio_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { send_sig(SIGCONT, deputy, 0); } else { mattx_fio_fail(ctx, -ESRCH); kfree(ctx); }
+            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_fio_fail(ctx, -ESRCH); kfree(ctx); }
         }
         put_task_struct(deputy);
     }
@@ -10704,7 +10704,7 @@ static void mattx_vm1_shm_sync_kworker(struct work_struct *work) {
     rcu_read_lock(); native_task = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID); if (native_task) get_task_struct(native_task); rcu_read_unlock();
     if (native_task) {
         mattx_dbg("[MESI_VM1] Native Fault resolved. Waking PID %d to retry.\n", rpc->local_pid);
-        send_sig(SIGCONT, native_task, 0);
+        mattx_wake(native_task);
         put_task_struct(native_task);
     }
     

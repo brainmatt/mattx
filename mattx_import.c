@@ -421,7 +421,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                 
                 if (real_task_work_add) {
                     real_task_work_add(hijacked_stub_task, &vdso_ctx->cb, TWA_SIGNAL);
-                    send_sig(SIGCONT, hijacked_stub_task, 0);
+                    mattx_wake(hijacked_stub_task);
                     wait_for_completion(&vdso_ctx->done);
                     
                     // --- THE TRUE FREEZE ---
@@ -772,7 +772,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
         mattx_dbg("[IMPORT] IT'S ALIVE! Waking %d threads in Gang PID %d\n", current_threads, hijacked_stub_task->pid);
         rcu_read_lock();
         for_each_thread(hijacked_stub_task, t) {
-            send_sig(SIGCONT, t, 0);
+            mattx_wake(t);
         }
         rcu_read_unlock();
 
@@ -918,7 +918,7 @@ static void do_handle_return_blueprint(struct mattx_link *link, struct mattx_hea
 
                     if (real_task_work_add) {
                         real_task_work_add(deputy, &grow_ctx->cb, TWA_SIGNAL);
-                        send_sig(SIGCONT, deputy, 0);
+                        mattx_wake(deputy);
                         wait_for_completion(&grow_ctx->done);
                         
                         // --- THE TRUE FREEZE ---
@@ -1204,7 +1204,7 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
                 
                 if (real_task_work_add) {
                     real_task_work_add(hijacked_stub_task, &vdso_ctx->cb, TWA_SIGNAL);
-                    send_sig(SIGCONT, hijacked_stub_task, 0);
+                    mattx_wake(hijacked_stub_task);
                     wait_for_completion(&vdso_ctx->done);
                     
                     // --- THE TRUE FREEZE ---
@@ -1342,7 +1342,7 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
         mattx_dbg("[IMPORT] Welcome home! Waking Gang Deputy PID %d\n", hijacked_stub_task->pid);
         rcu_read_lock();
         for_each_thread(hijacked_stub_task, t) {
-            send_sig(SIGCONT, t, 0);
+            mattx_wake(t);
         }
         rcu_read_unlock();
         

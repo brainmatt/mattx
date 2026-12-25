@@ -709,7 +709,7 @@ static void __mattx_freeze_task(struct task_struct *task, bool gang_member) {
         mattx_dbg("[DRAIN] Injected Task Work into PID %d. Waiting for stable state...\n", task->pid);
         
         if (READ_ONCE(task->__state) & __TASK_STOPPED) {
-            send_sig(SIGCONT, task, 0);
+            mattx_wake(task);
         }
         
         wait_for_completion(&ctx.done);
@@ -1946,7 +1946,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
         kvfree(req);
         rcu_read_lock();
         for_each_thread(task, th)
-            send_sig(SIGCONT, th, 0);           // the same thaw as the failed blueprint send (mattx#17) and 0046a
+            mattx_wake(th);           // the same thaw as the failed blueprint send (mattx#17) and 0046a
         rcu_read_unlock();
         return;
     }
@@ -2048,7 +2048,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
     if (gone) {
         printk(KERN_WARNING "MattX:[EXTRACT] PID %d exited while it was being captured, migration aborted.\n", task->pid);
         kvfree(req);
-        send_sig(SIGCONT, task, 0); // undo the SIGSTOP fallback of the drainer, if it was used
+        mattx_wake(task); // undo the SIGSTOP fallback of the drainer, if it was used
         return;
     }
     mattx_dbg("[EXTRACT] Packed %d threads into the Gang Blueprint!\n", t_count);
@@ -2115,7 +2115,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
             kvfree(req);
             rcu_read_lock();
             for_each_thread(task, th)
-                send_sig(SIGCONT, th, 0);       // the same thaw as the failed blueprint send (mattx#17)
+                mattx_wake(th);       // the same thaw as the failed blueprint send (mattx#17)
             rcu_read_unlock();
             return;
         }
@@ -2178,14 +2178,14 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
             printk(KERN_ERR "MattX:[MIGRATE] Blueprint send to Node %d failed (%d)! Aborting migration, waking PID %d (and %d gang thread(s)) back up.\n",
                    target_node, send_ret, task->pid, t_count);
             for (int i = 0; i < t_count; i++) {
-                send_sig(SIGCONT, threads[i], 0);
+                mattx_wake(threads[i]);
             }
         }
     } else {
         printk(KERN_ERR "MattX:[MIGRATE] Node %d has no active link! Aborting migration, waking PID %d (and %d gang thread(s)) back up.\n",
                target_node, task->pid, t_count);
         for (int i = 0; i < t_count; i++) {
-            send_sig(SIGCONT, threads[i], 0);
+            mattx_wake(threads[i]);
         }
     }
     kvfree(req); // FIX: Use kvfree!
@@ -2343,7 +2343,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
             }
         }
         spin_unlock(&guest_lock);
-        send_sig(SIGCONT, task, 0); // undo the SIGSTOP fallback of the drainer, if it was used
+        mattx_wake(task); // undo the SIGSTOP fallback of the drainer, if it was used
         return;
     }
     mattx_dbg("[EXTRACT] Packed %d threads into the Return Blueprint!\n", t_count);
@@ -2437,7 +2437,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
             spin_unlock(&guest_lock);
             rcu_read_lock();
             for_each_thread(task, th)
-                send_sig(SIGCONT, th, 0);       // the same thaw as the failed blueprint send (mattx#17)
+                mattx_wake(th);       // the same thaw as the failed blueprint send (mattx#17)
             rcu_read_unlock();
             return;
         }
@@ -2520,7 +2520,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
                 printk(KERN_ERR "MattX:[MIGRATE] RETURN Blueprint send to Node %d failed (%d)! Aborting return migration, waking PID %d (and %d gang thread(s)) back up.\n",
                        target_node, send_ret, task->pid, t_count);
                 for (int i = 0; i < t_count; i++) {
-                    send_sig(SIGCONT, threads[i], 0);
+                    mattx_wake(threads[i]);
                 }
                 spin_lock(&guest_lock);
                 for (int i = 0; i < guest_count; i++) {
@@ -2536,7 +2536,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
             printk(KERN_ERR "MattX:[MIGRATE] Node %d has no active link! Aborting return migration, waking PID %d (and %d gang thread(s)) back up.\n",
                    target_node, task->pid, t_count);
             for (int i = 0; i < t_count; i++) {
-                send_sig(SIGCONT, threads[i], 0);
+                mattx_wake(threads[i]);
             }
             spin_lock(&guest_lock);
             for (int i = 0; i < guest_count; i++) {
@@ -2743,7 +2743,7 @@ static void mig_out_drop(struct mig_out_item *m, const char *why) {
            why, m->ret ? "recall" : "migration", m->task->pid, m->target, m->task->pid);
     rcu_read_lock();
     for_each_thread(m->task, th)
-        send_sig(SIGCONT, th, 0);
+        mattx_wake(th);
     rcu_read_unlock();
     if (m->ret) {
         spin_lock(&guest_lock);

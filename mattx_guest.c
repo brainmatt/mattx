@@ -697,7 +697,7 @@ static bool mattx_deputy_funeral(struct task_struct *deputy, int status) {
         return false;
     }
 
-    send_sig(SIGCONT, deputy, 0);       // wakes the whole group-stopped Deputy
+    mattx_wake(deputy);       // wakes the whole group-stopped Deputy
     return true;
 }
 
