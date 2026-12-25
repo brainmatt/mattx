@@ -8367,10 +8367,11 @@ struct mattx_uname_tw {
 
 /* Coverage counters of the proxied uname(), read from /sys/module/mattx/parameters/uname_*: calls proxied, calls
  * turned into -ERESTARTSYS (interrupted by a freeze/recall and restarted by the kernel), interrupted but left -EINTR. */
-static unsigned long mattx_uname_proxied, mattx_uname_restarted, mattx_uname_eintr;
-module_param_named(uname_proxied, mattx_uname_proxied, ulong, 0444);
-module_param_named(uname_restarted, mattx_uname_restarted, ulong, 0444);
-module_param_named(uname_eintr, mattx_uname_eintr, ulong, 0444);
+static atomic_long_t mattx_uname_proxied = ATOMIC_LONG_INIT(0), mattx_uname_restarted = ATOMIC_LONG_INIT(0),
+                     mattx_uname_eintr = ATOMIC_LONG_INIT(0);
+MATTX_COUNTER_PARAM(uname_proxied, mattx_uname_proxied);
+MATTX_COUNTER_PARAM(uname_restarted, mattx_uname_restarted);
+MATTX_COUNTER_PARAM(uname_eintr, mattx_uname_eintr);
 
 static void mattx_uname_tw_fn(struct callback_head *cb) {
     struct mattx_uname_tw *tw = container_of(cb, struct mattx_uname_tw, cb);
@@ -8428,11 +8429,11 @@ done:
     mattx_ticket_del(t);
 out:
     regs->ax = mattx_ticket_errno(ret);       // a uname interrupted by the recall is restarted, not shown to the application
-    __sync_fetch_and_add(&mattx_uname_proxied, 1);
+    atomic_long_inc(&mattx_uname_proxied);
     if (regs->ax == -ERESTARTSYS)
-        __sync_fetch_and_add(&mattx_uname_restarted, 1);
+        atomic_long_inc(&mattx_uname_restarted);
     else if (ret == -EINTR)
-        __sync_fetch_and_add(&mattx_uname_eintr, 1);
+        atomic_long_inc(&mattx_uname_eintr);
     kfree(tw);
 }
 
