@@ -2898,6 +2898,7 @@ int mattx_files_grow(struct files_struct *files, u32 top);    // 0086: makes slo
 void mattx_homecomer_register(pid_t tgid); // 0041b: a process that was recalled home: its death is recorded (Black Box)
 void mattx_watcher_kick(void); // The Funeral Bell: a guest is about to die, the Guest Watcher looks at once
 void mattx_capture_and_send_state(struct task_struct *task, int target_node);
+extern pid_t mattx_moving_tgid;           // 0095
 void mattx_capture_and_return_state(struct task_struct *task, u32 orig_pid, int target_node); 
 int mattx_send_vma_data(void);   // 0057: 0 = done, <0 = aborted (the migration worker drops the migration)
 void mattx_freeze_task_safely(struct task_struct *task); // Expose the Freezer!

@@ -624,6 +624,9 @@ static void mattx_pack_cwd(struct task_struct *task, char *out, size_t size)
 
 static struct mattx_migration_req *local_migration_req = NULL;
 static struct task_struct *migrating_task = NULL;
+// 0095: the process the migration worker is moving right now (from before its first freeze until it is registered as
+// exported or the migration is dropped), 0: none. Read by the SIGCONT guard (mattx_hooks.c).
+pid_t mattx_moving_tgid;
 static int migrating_target_node = -1;
 static bool is_returning = false; 
 
@@ -2762,6 +2765,7 @@ static void mig_out_fn(struct work_struct *work) {
     if (!READ_ONCE(mig_out_stopping)) {
         reinit_completion(&mig_out_ready);
         mig_out_inflight = false;
+        WRITE_ONCE(mattx_moving_tgid, m->task->tgid);       // 0095
         if (m->ret)
             mattx_do_capture_and_return_state(m->task, m->orig_pid, m->target);
         else
@@ -2787,6 +2791,7 @@ static void mig_out_fn(struct work_struct *work) {
                 mig_out_free_state();
             }
         }
+        WRITE_ONCE(mattx_moving_tgid, 0);                   // 0095
     }
     put_task_struct(m->task);
     kfree(m);

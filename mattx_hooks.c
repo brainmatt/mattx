@@ -7822,10 +7822,48 @@ static int ret_handler_gettid(struct kretprobe_instance *ri, struct pt_regs *reg
  */
 static struct kprobe send_signal_kprobe;
 
+/*
+ * 0095: a Deputy is frozen with SIGSTOP and must stay frozen while its process runs on another node. SIGCONT cannot be
+ * blocked or ignored: the kernel wakes the stopped threads when the signal is SENT (prepare_signal(), the first thing
+ * __send_signal_locked() does). So for a Deputy (and a process that is being moved) __send_signal_locked() is not
+ * executed at all: the sender sees success, nothing is woken and nothing is queued. MattX itself wakes with
+ * send_sig(SIGCONT, t, 0) = SEND_SIG_NOINFO, which passes; kill(), fg, sudo, systemd and the SIGHUP + SIGCONT of an
+ * orphaned process group (SEND_SIG_PRIV) do not.
+ */
+static noinline int mattx_signal_dropped(void)
+{
+    return 0;                   // what __send_signal_locked() returns for a signal it has dealt with
+}
+
+// Called under siglock with interrupts off: no lock, a plain read of a small table
+static bool mattx_process_is_frozen_by_us(pid_t tgid)
+{
+    int i, n = min_t(int, READ_ONCE(export_count), MAX_GUESTS);
+
+    if (READ_ONCE(mattx_moving_tgid) == tgid)
+        return true;
+    for (i = 0; i < n; i++)
+        if (READ_ONCE(export_registry[i].orig_pid) == tgid)
+            return true;
+    return false;
+}
+
+// Its presence keeps the probe from being jump-optimized: an optimized probe ignores a changed regs->ip
+static void post_handler_send_signal(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+{
+}
+
 static int pre_handler_send_signal(struct kprobe *p, struct pt_regs *regs) {
     struct kernel_siginfo *info = (struct kernel_siginfo *)regs->si;
     struct task_struct *t = (struct task_struct *)regs->dx;
     int i;
+
+    if ((int)regs->di == SIGCONT && info != SEND_SIG_NOINFO && t && mattx_process_is_frozen_by_us(t->tgid)) {
+        mattx_dbg("[GUARD] SIGCONT from %s (PID %d) for PID %d dropped: it is frozen while it runs elsewhere\n",
+                  current->comm, current->pid, t->tgid);
+        regs->ip = (unsigned long)mattx_signal_dropped;     // return to the caller without sending
+        return 1;
+    }
 
     if ((unsigned long)info <= 2 || !t)            /* SEND_SIG_NOINFO / SEND_SIG_PRIV */
         return 0;
@@ -11628,8 +11666,9 @@ int mattx_hooks_init(void) {
     memset(&send_signal_kprobe, 0, sizeof(send_signal_kprobe));
     send_signal_kprobe.symbol_name = "__send_signal_locked";
     send_signal_kprobe.pre_handler = pre_handler_send_signal;
+    send_signal_kprobe.post_handler = post_handler_send_signal;   // 0095, see there
     ret = register_kprobe(&send_signal_kprobe);
-    if (ret < 0) printk(KERN_ERR "MattX: register_kprobe failed for __send_signal_locked, returned %d (pthread_cancel() in a migrated process will not work)\n", ret);
+    if (ret < 0) printk(KERN_ERR "MattX: register_kprobe failed for __send_signal_locked, returned %d (pthread_cancel() in a migrated process will not work, and SIGCONT can wake a Deputy)\n", ret);
 
     // --- THE FUNERAL RECORDER ---
     memset(&do_group_exit_kprobe, 0, sizeof(do_group_exit_kprobe));
