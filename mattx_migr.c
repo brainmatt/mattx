@@ -66,7 +66,6 @@ mattx_sys_fcntl_fn real_sys_fcntl = NULL;
 mattx_put_files_struct_fn real_put_files_struct = NULL;
 mattx_sys_ioctl_fn real_sys_ioctl = NULL;
 mattx_sys_statfs_fn real_sys_statfs = NULL;
-mattx_sys_fstatfs_fn real_sys_fstatfs = NULL;
 mattx_sys_newfstatat_fn real_sys_newfstatat = NULL;
 mattx_sys_unlinkat_fn real_sys_unlinkat = NULL;
 mattx_sys_mkdirat_fn real_sys_mkdirat = NULL;
@@ -325,13 +324,6 @@ static void mattx_resolve_hidden_symbols(void) {
     kp.symbol_name = "__x64_sys_statfs";
     if (register_kprobe(&kp) == 0) { 
         real_sys_statfs = (mattx_sys_statfs_fn)kp.addr; 
-        unregister_kprobe(&kp); 
-    }
-
-    memset(&kp, 0, sizeof(kp)); 
-    kp.symbol_name = "__x64_sys_fstatfs";
-    if (register_kprobe(&kp) == 0) { 
-        real_sys_fstatfs = (mattx_sys_fstatfs_fn)kp.addr; 
         unregister_kprobe(&kp); 
     }
 

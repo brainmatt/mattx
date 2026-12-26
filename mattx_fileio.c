@@ -21,6 +21,7 @@
  * Commercial licensing options are available upon request.
  */
 
+#include <linux/statfs.h>
 #include <linux/prctl.h>
 #include <asm/ioctls.h>
 #include <linux/sockios.h>
@@ -8141,43 +8142,75 @@ static void handle_sys_statfs_reply(struct mattx_link *link, struct mattx_header
     spin_unlock(&guest_lock);
 }
 
-// --- FSTATFS ---
+// --- FSTATFS (0110) ---
+// Only the VFS is asked about the Deputy's file, with the Deputy's credentials (LSM): no syscall, no memory or fd table
+// of the Deputy is borrowed, and the Deputy stays frozen.
 struct mattx_fstatfs_kworker_ctx { struct work_struct work; struct mattx_sys_fstatfs_req req; int target_node; };
 static void mattx_fstatfs_kworker(struct work_struct *work) {
     struct mattx_fstatfs_kworker_ctx *ctx = container_of(work, struct mattx_fstatfs_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    int ret = -ENOSYS; void *out_buf = kmalloc(sizeof(struct statfs), GFP_KERNEL);
-    struct task_struct *deputy = NULL;
+    struct mattx_sys_fstatfs_reply reply;
+    struct task_struct *deputy;
+    struct kstatfs st = {};
+    struct file *file;
 
-    regs.di = ctx->req.fd;
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (real_sys_fstatfs) {
-        ret = mattx_execute_as_deputy(deputy, real_sys_fstatfs, &regs, NULL, 0, out_buf, sizeof(struct statfs), 2, ctx->req.fd, 1);
+    memset(&reply, 0, sizeof(reply));
+    reply.orig_pid = ctx->req.orig_pid;
+    reply.req_id = ctx->req.req_id;
+    reply.error = -ESRCH;
+
+    deputy = mattx_deputy_get(ctx->req.orig_pid);
+    if (deputy && !(READ_ONCE(deputy->flags) & PF_EXITING)) {
+        reply.error = -EBADF;
+        file = mattx_get_remote_file(ctx->req.orig_pid, ctx->req.fd);
+        if (file) {
+            const struct cred *cred = get_task_cred(deputy);
+            const struct cred *old = override_creds(cred);
+
+            reply.error = vfs_statfs(&file->f_path, &st);
+            revert_creds(old);
+            put_cred(cred);
+            fput(file);
+        }
     }
     if (deputy) put_task_struct(deputy);
 
-    struct mattx_sys_fstatfs_reply reply = { .orig_pid = ctx->req.orig_pid, .error = ret };
-    if (ret == 0 && out_buf) memcpy(&reply.buf, out_buf, sizeof(struct statfs));
+    if (!reply.error) {
+        reply.buf.f_type = st.f_type;
+        reply.buf.f_bsize = st.f_bsize;
+        reply.buf.f_blocks = st.f_blocks;
+        reply.buf.f_bfree = st.f_bfree;
+        reply.buf.f_bavail = st.f_bavail;
+        reply.buf.f_files = st.f_files;
+        reply.buf.f_ffree = st.f_ffree;
+        reply.buf.f_fsid = st.f_fsid;
+        reply.buf.f_namelen = st.f_namelen;
+        reply.buf.f_frsize = st.f_frsize;
+        reply.buf.f_flags = st.f_flags;
+    }
+    mattx_dbg("[WORMHOLE] fstatfs(fd %d) for PID %u: %d\n", ctx->req.fd, ctx->req.orig_pid, reply.error);
     if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_FSTATFS_REPLY, &reply, sizeof(reply));
-    if (out_buf) kfree(out_buf); 
-        kfree(ctx);
+    kfree(ctx);
 }
+
 static void handle_sys_fstatfs_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_fstatfs_req *req = payload; struct mattx_fstatfs_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_fstatfs_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
+    struct mattx_sys_fstatfs_req *req = payload;
+    struct mattx_fstatfs_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx) return;
+    INIT_WORK(&ctx->work, mattx_fstatfs_kworker);
+    memcpy(&ctx->req, req, sizeof(*req));
+    ctx->target_node = hdr->sender_id;
+    schedule_work(&ctx->work);
 }
 
 static void handle_sys_fstatfs_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_fstatfs_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error; guest_registry[i].rpc_lseek_res = sizeof(struct statfs);
-            if (reply->error == 0) { guest_registry[i].rpc_read_buf = kmalloc(sizeof(struct statfs), GFP_ATOMIC); if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, &reply->buf, sizeof(struct statfs)); }
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
-        }
-    }
-    spin_unlock(&guest_lock);
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error,
+                          reply->error ? NULL : &reply->buf, reply->error ? 0 : sizeof(reply->buf));
 }
 
 // --- NEWFSTATAT ---

@@ -1688,15 +1688,17 @@ struct mattx_sys_statfs_reply {
     struct statfs buf; 
 };
 
-struct mattx_sys_fstatfs_req { 
-    u32 orig_pid; 
-    int fd; 
+struct mattx_sys_fstatfs_req {          // 0110
+    u32 orig_pid;
+    u32 req_id;
+    int fd;
 };
 
-struct mattx_sys_fstatfs_reply { 
-    u32 orig_pid; 
-    int error; 
-    struct statfs buf; 
+struct mattx_sys_fstatfs_reply {
+    u32 orig_pid;
+    int error;
+    u32 req_id;
+    struct statfs buf;
 };
 
 struct mattx_sys_newfstatat_req { 
@@ -1911,7 +1913,7 @@ struct mattx_rpc_work {
 
 
     // For META FETCHERS (Microstep 2.2)
-    bool is_statfs, is_fstatfs, is_newfstatat, is_faccessat2, is_readlink, is_readlinkat;
+    bool is_statfs, is_newfstatat, is_faccessat2, is_readlink, is_readlinkat;
     int meta_dfd, meta_flags, meta_mode;
     size_t meta_bufsiz;
     char meta_path[256];
@@ -2758,8 +2760,6 @@ extern mattx_sys_ioctl_fn real_sys_ioctl;
 typedef long (*mattx_sys_statfs_fn)(const struct pt_regs *regs);
 extern mattx_sys_statfs_fn real_sys_statfs;
 
-typedef long (*mattx_sys_fstatfs_fn)(const struct pt_regs *regs);
-extern mattx_sys_fstatfs_fn real_sys_fstatfs;
 
 typedef long (*mattx_sys_newfstatat_fn)(const struct pt_regs *regs);
 extern mattx_sys_newfstatat_fn real_sys_newfstatat;

@@ -333,10 +333,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
         struct mattx_sys_statfs_req req = { .orig_pid = rpc->orig_pid }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_STATFS_REQ, &req, sizeof(req));
     
-    } else if (rpc->is_fstatfs) {
-        struct mattx_sys_fstatfs_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->meta_dfd };
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_FSTATFS_REQ, &req, sizeof(req));
-    
     } else if (rpc->is_newfstatat) {
         struct mattx_sys_newfstatat_req req = { .orig_pid = rpc->orig_pid, .dfd = rpc->meta_dfd, .flags = rpc->meta_flags }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_NEWFSTATAT_REQ, &req, sizeof(req));
@@ -844,7 +840,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 }
 
             // --- META AWAKENING ---
-            } else if (rpc->is_statfs || rpc->is_fstatfs || rpc->is_newfstatat || rpc->is_faccessat2 || rpc->is_readlink || rpc->is_readlinkat) {
+            } else if (rpc->is_statfs || rpc->is_newfstatat || rpc->is_faccessat2 || rpc->is_readlink || rpc->is_readlinkat) {
                 struct pt_regs *regs = task_pt_regs(surrogate);
                 int error = -EINTR; void *read_buf = NULL; size_t datalen = 0;
                 spin_lock(&guest_lock);
@@ -9702,50 +9698,120 @@ static int ret_handler_statfs(struct kretprobe_instance *ri, struct pt_regs *reg
 
 
 
-struct fstatfs_kretprobe_data { int fd; void __user *buf; bool is_ghost; };
-static int entry_handler_fstatfs(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct fstatfs_kretprobe_data *data = (struct fstatfs_kretprobe_data *)ri->data;
-        int local_fd = (int)SYSCALL_REGS(regs)->di;
-        data->fd = local_fd;
-        data->is_ghost = false;
+/* fstatfs() (0110): a ghost fd is a file of the home node, so only the Deputy's file can answer */
+struct fstatfs_kretprobe_data { unsigned long di; unsigned long buf; int remote_fd; bool is_ghost; };
 
-        if (local_fd >= 0) data->is_ghost = is_wormhole_fd(local_fd, &data->fd);
+struct mattx_fstatfs_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;
+    void __user *buf;
+};
 
-        if (data->is_ghost) {
-            mattx_dbg("[HOOK] fstatfs: Intercepted Ghost FD %d (Remote: %d). Tunneling to VM1...\n", local_fd, data->fd);
-            SYSCALL_REGS(regs)->di = -1; // Sabotage
-        } else {
-            mattx_dbg("[HOOK] fstatfs: Local FD %d detected. Executing locally on VM2.\n", local_fd);
-        }
-        data->buf = (void __user *)SYSCALL_REGS(regs)->si;
+static void mattx_fstatfs_tw_fn(struct callback_head *cb)
+{
+    struct mattx_fstatfs_tw *tw = container_of(cb, struct mattx_fstatfs_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_fstatfs_req req = {};
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
     }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, sizeof(struct statfs));
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req.orig_pid = tw->orig_pid;
+    req.req_id = t->req_id;
+    req.fd = tw->remote_fd;
+
+    mattx_dbg("[RPC] Thread %d: fstatfs(remote fd %d) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, t->req_id);
+    if (mattx_comm_send(link, MATTX_MSG_SYS_FSTATFS_REQ, &req, sizeof(req)) < 0) {
+        ret = -EIO;
+    } else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
+        ret = t->retval;
+        if (!ret) {
+            if (!t->data || t->data_len != sizeof(struct statfs))
+                ret = -EIO;
+            else if (copy_to_user(tw->buf, t->data, sizeof(struct statfs)))
+                ret = -EFAULT;
+        }
+    }
+    mattx_ticket_del(t);
+    mattx_dbg("[RPC] fstatfs(remote fd %d) returned %ld (thread %d)\n", tw->remote_fd, ret, current->pid);
+out:
+    regs->ax = mattx_ticket_errno(ret);
+    kfree(tw);
+}
+
+static int entry_handler_fstatfs(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct fstatfs_kretprobe_data *data = (struct fstatfs_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int local_fd = (int)sys_regs->di;
+
+    data->is_ghost = false;
+    if (!real_task_work_add || !is_guest_process(current->tgid))
+        return 0;
+    if (local_fd >= 0) data->is_ghost = is_wormhole_fd(local_fd, &data->remote_fd);
+    if (!data->is_ghost) {
+        mattx_dbg("[HOOK] fstatfs: Local FD %d detected. Executing locally on VM2.\n", local_fd);
+        return 0;
+    }
+    mattx_dbg("[HOOK] fstatfs: Intercepted Ghost FD %d (Remote: %d). Tunneling to VM1...\n", local_fd, data->remote_fd);
+    data->di = sys_regs->di;
+    data->buf = sys_regs->si;
+    sys_regs->di = -1; // Sabotage
     return 0;
 }
 
 static int ret_handler_fstatfs(struct kretprobe_instance *ri, struct pt_regs *regs) {
     struct fstatfs_kretprobe_data *data = (struct fstatfs_kretprobe_data *)ri->data;
-    if (!is_guest_process(current->tgid) || !data->is_ghost) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-    int home_node = -1; u32 orig_pid = 0;
+    struct mattx_fstatfs_tw *tw;
+    int home_node = -1; u32 orig_pid = 0; int i;
+
+    if (!data->is_ghost)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the fd
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
+
     spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) { home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid; guest_registry[i].rpc_done = false; break; }
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == current->tgid) {
+            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
+            break;
+        }
     }
     spin_unlock(&guest_lock);
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_fstatfs = true; rpc->meta_dfd = data->fd; rpc->meta_buf_ptr = data->buf;
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    if (home_node == -1)
+        return 0;
+
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_fstatfs_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->remote_fd = data->remote_fd;
+    tw->buf = (void __user *)data->buf;
+    regs->ax = -EINTR;          // the task_work overwrites it with the real result
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
-
-
 
 struct newfstatat_kretprobe_data { int dfd; const char __user *path; void __user *buf; int flags; bool is_ghost; bool is_hpc_fastpath; };
 
