@@ -79,6 +79,7 @@ mattx_sys_utimensat_fn real_sys_utimensat = NULL;
 mattx_sys_chdir_fn real_sys_chdir = NULL;
 mattx_sys_fchdir_fn real_sys_fchdir = NULL;
 mattx_sys_getcwd_fn real_sys_getcwd = NULL;
+mattx_update_rlimit_cpu_fn real_update_rlimit_cpu = NULL;
 mattx_sys_faccessat2_fn real_sys_faccessat2 = NULL;
 mattx_sys_readlink_fn real_sys_readlink = NULL;
 mattx_sys_readlinkat_fn real_sys_readlinkat = NULL;
@@ -264,6 +265,13 @@ static void mattx_resolve_hidden_symbols(void) {
     if (register_kprobe(&kp) == 0) { 
         real_sys_close = (mattx_sys_close_fn)kp.addr; 
         unregister_kprobe(&kp); 
+    }
+
+    memset(&kp, 0, sizeof(kp));
+    kp.symbol_name = "update_rlimit_cpu";
+    if (register_kprobe(&kp) == 0) {
+        real_update_rlimit_cpu = (mattx_update_rlimit_cpu_fn)kp.addr;
+        unregister_kprobe(&kp);
     }
 
     memset(&kp, 0, sizeof(kp)); 
@@ -577,6 +585,21 @@ static void mattx_resolve_hidden_symbols(void) {
 
 // 0094: the working directory of @task as a path, for the stub to chdir() into behind its chroot. A removed or
 // unreachable directory leaves @out empty (the Surrogate then starts in "/", as every Surrogate did before).
+// 0105: the Surrogate must enforce the limits of the process, not those of the mattx-stub
+static void mattx_pack_rlimits(struct task_struct *task, struct mattx_migration_req *req)
+{
+    int i;
+
+    BUILD_BUG_ON(MATTX_RLIMITS != RLIM_NLIMITS);
+    task_lock(task->group_leader);
+    for (i = 0; i < RLIM_NLIMITS; i++) {
+        req->rlim[i].cur = task->signal->rlim[i].rlim_cur;
+        req->rlim[i].max = task->signal->rlim[i].rlim_max;
+    }
+    task_unlock(task->group_leader);
+    req->rlim_count = RLIM_NLIMITS;
+}
+
 static void mattx_pack_cwd(struct task_struct *task, char *out, size_t size)
 {
     struct path pwd;
@@ -1891,6 +1914,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
     // Pack the DFSA path into the Blueprint! ---
     strscpy_pad(req->dfsa_dir, config_dfsa_dir, sizeof(req->dfsa_dir));
     mattx_pack_cwd(task, req->cwd, sizeof(req->cwd));     // 0094
+    mattx_pack_rlimits(task, req);                        // 0105
 
     cred = get_task_cred(task);
     if (cred) {

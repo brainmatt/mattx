@@ -7659,54 +7659,6 @@ static void handle_sys_uname_reply(struct mattx_link *link, struct mattx_header 
 }
 
 
-// The prlimit64 Deputy Hijack
-struct mattx_prlimit_ctx { struct callback_head cb; struct mattx_sys_prlimit64_req req; int target_node; };
-static void mattx_prlimit_fail(struct mattx_prlimit_ctx *ctx, int err) {
-    struct mattx_sys_prlimit64_reply reply;
-
-    memset(&reply, 0, sizeof(reply));
-    reply.orig_pid = ctx->req.orig_pid;
-    reply.error = err;
-    mattx_dbg("[GUARD] prlimit64 of PID %u not executed (Deputy exiting or not reachable), answering %d\n", ctx->req.orig_pid, err);
-    if (cluster_map[ctx->target_node])
-        mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_PRLIMIT64_REPLY, &reply, sizeof(reply));
-}
-
-static void mattx_prlimit_cb(struct callback_head *cb) {
-    struct mattx_prlimit_ctx *ctx = container_of(cb, struct mattx_prlimit_ctx, cb);
-    if (mattx_deputy_dying()) {
-        mattx_prlimit_fail(ctx, -ESRCH);
-        kfree(ctx);
-        return;                 // no SIGSTOP: this thread is on its way out
-    }
-    struct pt_regs *task_regs = task_pt_regs(current);
-    struct pt_regs regs; int ret = -EFAULT;
-    struct mattx_sys_prlimit64_reply reply;
-
-    unsigned long new_ptr = task_regs->sp - 128 - sizeof(struct rlimit) * 2;
-    unsigned long old_ptr = new_ptr + sizeof(struct rlimit);
-
-    if (!ctx->req.has_new || copy_to_user((void __user *)new_ptr, &ctx->req.new_rlim, sizeof(struct rlimit)) == 0) {
-        memset(&regs, 0, sizeof(regs));
-        regs.di = ctx->req.pid; regs.si = ctx->req.resource;
-        regs.dx = ctx->req.has_new ? new_ptr : 0; regs.r10 = ctx->req.has_old ? old_ptr : 0;
-        if (real_sys_prlimit64) ret = real_sys_prlimit64(&regs);
-    }
-
-    reply.orig_pid = ctx->req.orig_pid; reply.error = ret;
-
-    if (ret == 0 && ctx->req.has_old) {
-        if (copy_from_user(&reply.old_rlim, (void __user *)old_ptr, sizeof(struct rlimit))) {
-            mattx_dbg("[HIJACK] Warning: Failed to read old_rlim from user-space!\n");
-        }
-    }
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_PRLIMIT64_REPLY, &reply, sizeof(reply));
-    kfree(ctx);
-    send_sig(SIGSTOP, current, 0); // Let the kernel freeze us natively!
-}
-// (Add handle_sys_prlimit64_req to allocate ctx and task_work_add it to the Deputy)
-
-
 // The prctl Deputy Hijack
 struct mattx_prctl_ctx { struct callback_head cb; struct mattx_sys_prctl_req req; int target_node; };
 static void mattx_prctl_fail(struct mattx_prctl_ctx *ctx, int err) {
@@ -7743,19 +7695,71 @@ static void mattx_prctl_cb(struct callback_head *cb) {
 // (Add handle_sys_prctl_req to allocate ctx and task_work_add it to the Deputy)
 
 
-static void handle_sys_prlimit64_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_prlimit64_req *req = payload;
-    struct task_struct *deputy = NULL;
-    rcu_read_lock(); deputy = pid_task(find_vpid(req->orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy) {
-        struct mattx_prlimit_ctx *ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
-        if (ctx) {
-            memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id;
-            init_task_work(&ctx->cb, mattx_prlimit_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_prlimit_fail(ctx, -ESRCH); kfree(ctx); }
+// --- THE DEPUTY HIJACK: RESOURCE LIMITS (0106) ---
+// The Surrogate changed a limit of the process; the kworker sets it on the Deputy with the Deputy's credentials.
+struct mattx_prlimit_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_prlimit64_req req; };
+
+static void mattx_prlimit_reply_send(int node, u32 orig_pid, u32 req_id, int err)
+{
+    struct mattx_sys_prlimit64_reply reply = { .orig_pid = orig_pid, .error = err, .req_id = req_id };
+    struct mattx_link *link = READ_ONCE(cluster_map[node]);
+
+    if (link)
+        mattx_comm_send(link, MATTX_MSG_SYS_PRLIMIT64_REPLY, &reply, sizeof(reply));
+}
+
+static void mattx_prlimit_kworker(struct work_struct *work)
+{
+    struct mattx_prlimit_kworker_ctx *ctx = container_of(work, struct mattx_prlimit_kworker_ctx, work);
+    struct task_struct *deputy = mattx_deputy_get(ctx->req.orig_pid);
+    struct mm_struct *mm = deputy ? get_task_mm(deputy) : NULL;
+    int err = -ESRCH;
+
+    if (mm && !(READ_ONCE(deputy->flags) & PF_EXITING) && real_sys_prlimit64) {
+        struct rlimit64 val = { .rlim_cur = ctx->req.cur, .rlim_max = ctx->req.max };
+        const struct cred *old_cred;
+        unsigned long uptr;
+        struct pt_regs regs;
+
+        mutex_lock(mattx_deputy_scratch_mutex(deputy));
+        kthread_use_mm(mm);
+        old_cred = override_creds(deputy->cred);
+        uptr = task_pt_regs(deputy)->sp - 8192 - sizeof(val);
+        err = -EFAULT;
+        if (!copy_to_user((void __user *)uptr, &val, sizeof(val))) {
+            memset(&regs, 0, sizeof(regs));
+            regs.di = ctx->req.orig_pid;
+            regs.si = ctx->req.resource;
+            regs.dx = uptr;
+            err = real_sys_prlimit64(&regs);
         }
-        put_task_struct(deputy);
+        revert_creds(old_cred);
+        kthread_unuse_mm(mm);
+        mutex_unlock(mattx_deputy_scratch_mutex(deputy));
     }
+    if (mm) mmput(mm);
+    if (deputy) put_task_struct(deputy);
+
+    mattx_dbg("[WORMHOLE] limit %u of PID %u set to %llu/%llu: %d\n", ctx->req.resource, ctx->req.orig_pid, ctx->req.cur, ctx->req.max, err);
+    mattx_prlimit_reply_send(ctx->target_node, ctx->req.orig_pid, ctx->req.req_id, err);
+    kfree(ctx);
+}
+
+static void handle_sys_prlimit64_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_prlimit64_req *req = payload;
+    struct mattx_prlimit_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx) {
+        mattx_prlimit_reply_send(hdr->sender_id, req->orig_pid, req->req_id, -ENOMEM);
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_prlimit_kworker);
+    ctx->target_node = hdr->sender_id;
+    ctx->req = *req;
+    schedule_work(&ctx->work);
 }
 
 static void handle_sys_prctl_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
@@ -7774,22 +7778,12 @@ static void handle_sys_prctl_req(struct mattx_link *link, struct mattx_header *h
 }
 
 
-static void handle_sys_prlimit64_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+static void handle_sys_prlimit64_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
     struct mattx_sys_prlimit64_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error;
-            if (reply->error == 0) {
-                guest_registry[i].rpc_read_buf = kmalloc(sizeof(struct rlimit), GFP_ATOMIC);
-                if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, &reply->old_rlim, sizeof(struct rlimit));
-            }
-            guest_registry[i].rpc_done = true;
-            if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq);
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0);
 }
 
 

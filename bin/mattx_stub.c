@@ -169,11 +169,13 @@ struct mattx_migration_req {
     uint32_t file_count;    // mattx_vma_file entries behind vmas[vma_count]
     uint32_t fdfile_count;  // mattx_fd_file entries behind the mattx_vma_file table (0035: the kernel opens them, the stub only keeps the layout)
     char cwd[4096];         // 0094: MUST STAY IN SYNC with mattx.h (MATTX_CWD_MAX)
+    uint32_t rlim_count;    // 0105: MUST STAY IN SYNC with mattx.h (the kernel applies the limits, the stub only keeps the layout)
+    struct { uint64_t cur; uint64_t max; } rlim[16];
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
 
 // 0048a: MUST be the same number as MATTX_REQ_HDR_SIZE in mattx.h (the kernel asserts it as well)
-#define MATTX_REQ_HDR_SIZE 28166
+#define MATTX_REQ_HDR_SIZE 28426
 _Static_assert(offsetof(struct mattx_migration_req, vmas) == MATTX_REQ_HDR_SIZE,
                "struct mattx_migration_req is out of sync with mattx.h (MATTX_REQ_HDR_SIZE)");
 

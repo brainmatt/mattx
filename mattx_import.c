@@ -648,6 +648,24 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
             }
         }
 
+        // 0105: the limits of the process. Set here, without a permission check: they are what it had at home
+        if (pending_migration->rlim_count == RLIM_NLIMITS) {
+            struct task_struct *leader = hijacked_stub_task->group_leader;
+            unsigned long cpu;
+            int r;
+
+            task_lock(leader);
+            for (r = 0; r < RLIM_NLIMITS; r++) {
+                leader->signal->rlim[r].rlim_cur = pending_migration->rlim[r].cur;
+                leader->signal->rlim[r].rlim_max = pending_migration->rlim[r].max;
+            }
+            cpu = leader->signal->rlim[RLIMIT_CPU].rlim_cur;
+            task_unlock(leader);
+            if (cpu != RLIM_INFINITY && real_update_rlimit_cpu)
+                real_update_rlimit_cpu(leader, cpu);        // arms the CPU time timer
+            mattx_dbg("[IMPORT] 0105: stub PID %d got the resource limits of the process\n", leader->pid);
+        }
+
         // --- Register the clock-offset fixup BEFORE the SIGCONT below! ---
         // A woken thread can re-enter its interrupted clock_nanosleep()
         // essentially immediately, so this must be visible to the kretprobe

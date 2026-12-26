@@ -328,23 +328,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
         if (rpc->uname_t) req.req_id = rpc->uname_t->req_id;
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_UNAME_REQ, &req, sizeof(req));
 
-    } else if (rpc->is_prlimit64) {
-        struct mattx_sys_prlimit64_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid; 
-        req.pid = rpc->prlimit_pid; 
-        req.resource = rpc->prlimit_resource;
-        req.has_new = rpc->prlimit_has_new; 
-        req.has_old = rpc->prlimit_has_old;
-        
-        if (req.has_new) {
-            struct task_struct *s = NULL; rcu_read_lock(); s = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID); if (s) get_task_struct(s); rcu_read_unlock();
-            if (s) { 
-                access_process_vm(s, (unsigned long)rpc->prlimit_new_rlim_ptr, &req.new_rlim, sizeof(struct rlimit), FOLL_FORCE); put_task_struct(s); 
-            }
-        }
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_PRLIMIT64_REQ, &req, sizeof(req));
-
     } else if (rpc->is_prctl) {
         struct mattx_sys_prctl_req req = { .orig_pid = rpc->orig_pid, .option = rpc->prctl_option, .arg2 = rpc->prctl_arg2, .arg3 = rpc->prctl_arg3, .arg4 = rpc->prctl_arg4, .arg5 = rpc->prctl_arg5 };
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_PRCTL_REQ, &req, sizeof(req));
@@ -862,22 +845,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 if (read_buf) kfree(read_buf);
                 if (regs) regs->ax = error;
                 }
-
-            // --- PRLIMIT64 AWAKENING ---
-            } else if (rpc->is_prlimit64) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR; void *read_buf = NULL;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) { error = guest_registry[i].rpc_fsync_res; read_buf = guest_registry[i].rpc_read_buf; }
-                        guest_registry[i].rpc_read_buf = NULL; break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                if (error == 0 && rpc->prlimit_has_old && read_buf) access_process_vm(surrogate, (unsigned long)rpc->prlimit_old_rlim_ptr, read_buf, sizeof(struct rlimit), FOLL_WRITE | FOLL_FORCE);
-                if (read_buf) kfree(read_buf);
-                if (regs) regs->ax = error;
 
             // --- PRCTL AWAKENING ---
             } else if (rpc->is_prctl) {
@@ -8887,54 +8854,185 @@ static int ret_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs
 
 
 
-struct prlimit_kretprobe_data { pid_t pid; int resource; void __user *new_rlim; void __user *old_rlim; };
-static struct kretprobe prlimit64_kprobe;
-static int entry_handler_prlimit64(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct prlimit_kretprobe_data *data = (struct prlimit_kretprobe_data *)ri->data;
-        struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-        data->pid = (pid_t)sys_regs->di; data->resource = (int)sys_regs->si;
-        data->new_rlim = (void __user *)sys_regs->dx; data->old_rlim = (void __user *)sys_regs->r10;
-        sys_regs->di = -1; // Sabotage!
+/*
+ * Resource limits (0106). The limits of the process travel with it (0105), so the Surrogate's own are the truth: reading
+ * and setting run natively. After a successful change of the own process the Deputy follows, on its own ticket, so the
+ * limits are still there after a recall.
+ */
+static DEFINE_MUTEX(mattx_rlimit_mirror_lock);  // read and send as one step: the last change wins at home as well
+
+struct mattx_rlimit_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    unsigned int resource;
+};
+
+static void mattx_rlimit_tw_fn(struct callback_head *cb)
+{
+    struct mattx_rlimit_tw *tw = container_of(cb, struct mattx_rlimit_tw, cb);
+    struct mattx_sys_prlimit64_req req = {};
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EIO;
+
+    if ((current->flags & PF_EXITING) || fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+    if (mutex_lock_killable(&mattx_rlimit_mirror_lock))
+        goto out;
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    t = link ? mattx_ticket_add(tw->orig_pid, tw->home_node, 0) : NULL;
+    if (t) {
+        req.orig_pid = tw->orig_pid;
+        req.req_id = t->req_id;
+        req.resource = tw->resource;
+        task_lock(current->group_leader);
+        req.cur = current->signal->rlim[tw->resource].rlim_cur;
+        req.max = current->signal->rlim[tw->resource].rlim_max;
+        task_unlock(current->group_leader);
+
+        mattx_dbg("[RPC] Thread %d: the Deputy follows limit %u (req %u)...\n", current->pid, tw->resource, t->req_id);
+        if (mattx_comm_send(link, MATTX_MSG_SYS_PRLIMIT64_REQ, &req, sizeof(req)) >= 0 && mattx_ticket_wait_killable(t) == 0)
+            ret = t->retval;
+        mattx_ticket_del(t);
     }
-    return 0;
+    mutex_unlock(&mattx_rlimit_mirror_lock);
+out:
+    if (ret)
+        printk_ratelimited(KERN_WARNING "MattX:[RPC] PID %d: the Deputy %u did not follow limit %u (%ld)\n",
+                           current->pid, tw->orig_pid, tw->resource, ret);
+    kfree(tw);
 }
 
-
-// --- PRLIMIT64 RET HANDLER ---
-static int ret_handler_prlimit64(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
-    struct prlimit_kretprobe_data *data = (struct prlimit_kretprobe_data *)ri->data;
+// Called by the return handlers after the native call changed a limit of this process
+static void mattx_rlimit_mirror_queue(unsigned int resource)
+{
+    struct mattx_rlimit_tw *tw;
     int home_node = -1; u32 orig_pid = 0; int i;
-
-    // By TGID, like the entry hook and the registry lookup below: a call from a non-leader thread of the Surrogate is sabotaged
-    // on entry, and with a TID gate here it was never proxied (the application kept the sabotaged error for ever).
-    if (!is_guest_process(current->tgid)) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; break;
+            break;
         }
     }
     spin_unlock(&guest_lock);
+    if (home_node == -1 || resource >= RLIM_NLIMITS || !real_task_work_add || (current->flags & PF_EXITING))
+        return;
 
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_prlimit64 = true; rpc->prlimit_pid = data->pid; rpc->prlimit_resource = data->resource;
-            rpc->prlimit_has_new = (data->new_rlim != NULL); rpc->prlimit_has_old = (data->old_rlim != NULL);
-            rpc->prlimit_new_rlim_ptr = data->new_rlim; rpc->prlimit_old_rlim_ptr = data->old_rlim;
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        printk_ratelimited(KERN_WARNING "MattX:[RPC] PID %d: no memory, the Deputy keeps its old limit\n", current->pid);
+        return;
     }
+    init_task_work(&tw->cb, mattx_rlimit_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->resource = resource;
+    if (real_task_work_add(current, &tw->cb, TWA_SIGNAL))
+        kfree(tw);
+}
+
+// Is this a home PID / TID of the calling process? getpid() and gettid() answer with those on the Surrogate.
+static bool mattx_is_own_home_pid(pid_t pid)
+{
+    bool own = false;
+    int i, j;
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid != current->tgid)
+            continue;
+        own = pid == guest_registry[i].orig_pid;
+        for (j = 0; !own && j < guest_registry[i].thread_count; j++)
+            own = pid == guest_registry[i].orig_tids[j];
+        break;
+    }
+    spin_unlock(&guest_lock);
+    return own;
+}
+
+// A thread of this process (*self) or of one of its descendants on this node?
+static bool mattx_is_own_local_pid(pid_t pid, bool *self)
+{
+    struct task_struct *t;
+    bool own = false;
+
+    rcu_read_lock();
+    t = pid_task(find_vpid(pid), PIDTYPE_PID);
+    *self = t && t->tgid == current->tgid;
+    while (t && t->pid > 1 && !own) {
+        own = t->tgid == current->tgid;
+        t = rcu_dereference(t->real_parent);
+    }
+    rcu_read_unlock();
+    return own;
+}
+
+struct prlimit_kretprobe_data { unsigned long di; unsigned int resource; bool active; bool mirror; };
+static struct kretprobe prlimit64_kprobe;
+
+static int entry_handler_prlimit64(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct prlimit_kretprobe_data *data = (struct prlimit_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    pid_t pid;
+    bool self;
+
+    data->active = false;
+    if (!is_guest_process(current->tgid))
+        return 0;
+    data->active = true;
+    data->di = sys_regs->di;
+    data->resource = (unsigned int)sys_regs->si;
+    pid = (pid_t)sys_regs->di;
+
+    self = !pid || mattx_is_own_home_pid(pid);
+    if (self) {
+        sys_regs->di = 0;               // the home PID means nothing on this node
+    } else if (!mattx_is_own_local_pid(pid, &self)) {
+        mattx_dbg("[HOOK] prlimit64(PID %d) is not this process or a child of it: ESRCH\n", pid);
+        sys_regs->di = -1;              // never touch an unrelated process of this node
+    }
+    data->mirror = self && sys_regs->dx;
     return 0;
 }
 
+static int ret_handler_prlimit64(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct prlimit_kretprobe_data *data = (struct prlimit_kretprobe_data *)ri->data;
+
+    if (!data->active)
+        return 0;
+    task_pt_regs(current)->di = data->di;
+    if (data->mirror && !regs_return_value(regs))
+        mattx_rlimit_mirror_queue(data->resource);
+    return 0;
+}
+
+// setrlimit(): the old system call, glibc uses prlimit64
+struct setrlimit_kretprobe_data { unsigned int resource; bool active; };
+static struct kretprobe setrlimit_kprobe;
+
+static int entry_handler_setrlimit(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct setrlimit_kretprobe_data *data = (struct setrlimit_kretprobe_data *)ri->data;
+
+    data->active = is_guest_process(current->tgid);
+    data->resource = (unsigned int)SYSCALL_REGS(regs)->di;
+    return 0;
+}
+
+static int ret_handler_setrlimit(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct setrlimit_kretprobe_data *data = (struct setrlimit_kretprobe_data *)ri->data;
+
+    if (data->active && !regs_return_value(regs))
+        mattx_rlimit_mirror_queue(data->resource);
+    return 0;
+}
 
 struct prctl_kretprobe_data { int option; unsigned long arg2, arg3, arg4, arg5; };
 static struct kretprobe prctl_kprobe;
@@ -12216,6 +12314,15 @@ int mattx_hooks_init(void) {
     uname_kprobe.maxactive = 64;
     ret = mattx_register_kretprobe(&uname_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for uname, returned %d\n", ret   );
+
+    memset(&setrlimit_kprobe, 0, sizeof(setrlimit_kprobe));
+    setrlimit_kprobe.kp.symbol_name = "__x64_sys_setrlimit";
+    setrlimit_kprobe.entry_handler = entry_handler_setrlimit;
+    setrlimit_kprobe.handler = ret_handler_setrlimit;
+    setrlimit_kprobe.data_size = sizeof(struct setrlimit_kretprobe_data);
+    setrlimit_kprobe.maxactive = 64;
+    ret = mattx_register_kretprobe(&setrlimit_kprobe);
+    if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for setrlimit, returned %d\n", ret);
 
     memset(&prlimit64_kprobe, 0, sizeof(prlimit64_kprobe));
     prlimit64_kprobe.kp.symbol_name = "__x64_sys_prlimit64";

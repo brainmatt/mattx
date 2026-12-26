@@ -146,8 +146,10 @@
 #define MAX_EXPORT_FILES 256
 // The byte offset of vmas[] in struct mattx_migration_req. The stub keeps a mirror of the struct (bin/mattx_stub.c); both
 // sides assert this number at compile time, so a drifting mirror is a build error and not a blueprint that parses as garbage.
-#define MATTX_REQ_HDR_SIZE 28166
+#define MATTX_REQ_HDR_SIZE 28426
 #define MATTX_CWD_MAX 4096              // 0094: cwd[] of the blueprint
+#define MATTX_RLIMITS 16                // 0105: rlim[] of the blueprint (RLIM_NLIMITS)
+struct mattx_rlimit { uint64_t cur; uint64_t max; };
 #define MAX_DSM_PAGES 256 // 1MB max per segment for this prototype
 
 // LEGACY inline FPU buffer of struct mattx_thread_info. Since 0041c the register image of a thread does NOT travel
@@ -475,6 +477,8 @@ struct mattx_migration_req {
     u32 file_count;         // issue #67 (P3, 0032): mattx_vma_file entries behind vmas[vma_count]
     u32 fdfile_count;       // issue #74 (P3, 0035): mattx_fd_file entries behind the mattx_vma_file table
     char cwd[MATTX_CWD_MAX]; // 0094: the working directory of the process (home path), "": unknown, the stub stays in "/"
+    u32 rlim_count;         // 0105: MATTX_RLIMITS when rlim[] is filled in (forward migration), else 0
+    struct mattx_rlimit rlim[MATTX_RLIMITS]; // 0105: the resource limits of the process
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
 
@@ -1598,14 +1602,18 @@ struct mattx_sys_uname_reply {
     u32 req_id;                 // echo of the request's ticket id (0: legacy slot reply)
 };
 
-struct mattx_sys_prlimit64_req { 
-    u32 orig_pid; pid_t pid; int resource; 
-    u8 has_new; u8 has_old; struct rlimit new_rlim; 
+struct mattx_sys_prlimit64_req {         // 0106: the Surrogate changed a limit, the Deputy follows
+    u32 orig_pid;
+    u32 req_id;
+    u32 resource;
+    u32 pad;
+    u64 cur;
+    u64 max;
 };
-struct mattx_sys_prlimit64_reply { 
-    u32 orig_pid; 
-    int error; 
-    struct rlimit old_rlim; 
+struct mattx_sys_prlimit64_reply {
+    u32 orig_pid;
+    int error;
+    u32 req_id;
 };
 
 struct mattx_sys_prctl_req { 
@@ -1891,13 +1899,6 @@ struct mattx_rpc_work {
     struct mattx_ticket *uname_t;   // legacy uname: its own ticket (req_id on the wire), so threads of one Surrogate do not share the per-guest slot
 
     // For PRLIMIT64
-    bool is_prlimit64;
-    pid_t prlimit_pid;
-    int prlimit_resource;
-    bool prlimit_has_new;
-    bool prlimit_has_old;
-    void __user *prlimit_new_rlim_ptr;
-    void __user *prlimit_old_rlim_ptr;
 
     // For PRCTL
     bool is_prctl;
@@ -2788,6 +2789,8 @@ typedef long (*mattx_sys_fchdir_fn)(const struct pt_regs *regs);
 extern mattx_sys_fchdir_fn real_sys_fchdir;
 typedef long (*mattx_sys_getcwd_fn)(const struct pt_regs *regs);
 extern mattx_sys_getcwd_fn real_sys_getcwd;
+typedef int (*mattx_update_rlimit_cpu_fn)(struct task_struct *task, unsigned long rlim_new);
+extern mattx_update_rlimit_cpu_fn real_update_rlimit_cpu;       // 0105: not exported
 
 typedef long (*mattx_sys_faccessat2_fn)(const struct pt_regs *regs);
 extern mattx_sys_faccessat2_fn real_sys_faccessat2;
