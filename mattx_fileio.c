@@ -21,6 +21,7 @@
  * Commercial licensing options are available upon request.
  */
 
+#include <linux/prctl.h>
 #include <asm/ioctls.h>
 #include <linux/sockios.h>
 #include <linux/if.h>
@@ -7659,40 +7660,6 @@ static void handle_sys_uname_reply(struct mattx_link *link, struct mattx_header 
 }
 
 
-// The prctl Deputy Hijack
-struct mattx_prctl_ctx { struct callback_head cb; struct mattx_sys_prctl_req req; int target_node; };
-static void mattx_prctl_fail(struct mattx_prctl_ctx *ctx, int err) {
-    struct mattx_sys_prctl_reply reply;
-
-    memset(&reply, 0, sizeof(reply));
-    reply.orig_pid = ctx->req.orig_pid;
-    reply.error = err;
-    mattx_dbg("[GUARD] prctl of PID %u not executed (Deputy exiting or not reachable), answering %d\n", ctx->req.orig_pid, err);
-    if (cluster_map[ctx->target_node])
-        mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_PRCTL_REPLY, &reply, sizeof(reply));
-}
-
-static void mattx_prctl_cb(struct callback_head *cb) {
-    struct mattx_prctl_ctx *ctx = container_of(cb, struct mattx_prctl_ctx, cb);
-    if (mattx_deputy_dying()) {
-        mattx_prctl_fail(ctx, -ESRCH);
-        kfree(ctx);
-        return;                 // no SIGSTOP: this thread is on its way out
-    }
-    struct pt_regs regs; int ret = -ENOSYS;
-    struct mattx_sys_prctl_reply reply;
-
-    memset(&regs, 0, sizeof(regs));
-    regs.di = ctx->req.option; regs.si = ctx->req.arg2; regs.dx = ctx->req.arg3;
-    regs.r10 = ctx->req.arg4; regs.r8 = ctx->req.arg5;
-    if (real_sys_prctl) ret = real_sys_prctl(&regs);
-
-    reply.orig_pid = ctx->req.orig_pid; reply.error = ret;
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_PRCTL_REPLY, &reply, sizeof(reply));
-    kfree(ctx);
-    send_sig(SIGSTOP, current, 0); // Let the kernel freeze us natively!
-}
-// (Add handle_sys_prctl_req to allocate ctx and task_work_add it to the Deputy)
 
 
 // --- THE DEPUTY HIJACK: RESOURCE LIMITS (0106) ---
@@ -7762,21 +7729,45 @@ static void handle_sys_prlimit64_req(struct mattx_link *link, struct mattx_heade
     schedule_work(&ctx->work);
 }
 
-static void handle_sys_prctl_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+// --- THE PARENT DEATH SIGNAL (0107) ---
+// The one prctl() that concerns the home node: the signal belongs to the Deputy, whose parent is the real parent.
+static void handle_sys_prctl_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
     struct mattx_sys_prctl_req *req = payload;
-    struct task_struct *deputy = NULL;
-    rcu_read_lock(); deputy = pid_task(find_vpid(req->orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy) {
-        struct mattx_prctl_ctx *ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
-        if (ctx) {
-            memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id;
-            init_task_work(&ctx->cb, mattx_prctl_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_prctl_fail(ctx, -ESRCH); kfree(ctx); }
+    struct mattx_sys_prctl_reply reply = {};
+    struct task_struct *deputy;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    reply.orig_pid = req->orig_pid;
+    reply.req_id = req->req_id;
+    reply.error = -ESRCH;
+
+    deputy = mattx_deputy_get(req->orig_pid);
+    if (deputy && !(READ_ONCE(deputy->flags) & PF_EXITING)) {
+        if (req->option == PR_GET_PDEATHSIG) {
+            reply.sig = READ_ONCE(deputy->pdeath_signal);
+            reply.error = 0;
+        } else if (req->option == PR_SET_PDEATHSIG && req->sig >= 0 && req->sig <= _NSIG) {
+            WRITE_ONCE(deputy->pdeath_signal, req->sig);
+            reply.error = 0;
+        } else {
+            reply.error = -EINVAL;
         }
-        put_task_struct(deputy);
     }
+    if (deputy) put_task_struct(deputy);
+
+    mattx_dbg("[WORMHOLE] prctl(option %d) for PID %u: %d\n", req->option, req->orig_pid, reply.error);
+    if (cluster_map[hdr->sender_id])
+        mattx_comm_send(cluster_map[hdr->sender_id], MATTX_MSG_SYS_PRCTL_REPLY, &reply, sizeof(reply));
 }
 
+static void handle_sys_prctl_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_prctl_reply *reply = payload;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, &reply->sig, sizeof(int));
+}
 
 static void handle_sys_prlimit64_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
 {
@@ -16694,7 +16685,7 @@ void mattx_fileio_init_handlers(void) {
     mattx_register_handler(MATTX_MSG_SYS_PRLIMIT64_REQ, handle_sys_prlimit64_req);
     mattx_register_handler(MATTX_MSG_SYS_PRLIMIT64_REPLY, handle_sys_prlimit64_reply);
     mattx_register_handler(MATTX_MSG_SYS_PRCTL_REQ, handle_sys_prctl_req);
-    mattx_register_handler(MATTX_MSG_SYS_PRCTL_REPLY, handle_sys_generic_int_reply); // Reusing the generic int reply!
+    mattx_register_handler(MATTX_MSG_SYS_PRCTL_REPLY, handle_sys_prctl_reply);
     mattx_register_handler(MATTX_MSG_SYS_FCNTL_REPLY, handle_sys_fcntl_reply);
     mattx_register_handler(MATTX_MSG_SYS_FCNTL_REQ, handle_sys_fcntl_req);
     mattx_register_handler(MATTX_MSG_SYS_IOCTL_REPLY, handle_sys_ioctl_reply);

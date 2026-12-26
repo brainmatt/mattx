@@ -146,10 +146,13 @@
 #define MAX_EXPORT_FILES 256
 // The byte offset of vmas[] in struct mattx_migration_req. The stub keeps a mirror of the struct (bin/mattx_stub.c); both
 // sides assert this number at compile time, so a drifting mirror is a build error and not a blueprint that parses as garbage.
-#define MATTX_REQ_HDR_SIZE 28426
+#define MATTX_REQ_HDR_SIZE 28754
 #define MATTX_CWD_MAX 4096              // 0094: cwd[] of the blueprint
 #define MATTX_RLIMITS 16                // 0105: rlim[] of the blueprint (RLIM_NLIMITS)
 struct mattx_rlimit { uint64_t cur; uint64_t max; };
+// 0108: kernel state of one thread that the pages and registers do not carry
+#define MATTX_TS_NO_NEW_PRIVS 1U
+struct mattx_task_state { char comm[16]; uint32_t flags; };
 #define MAX_DSM_PAGES 256 // 1MB max per segment for this prototype
 
 // LEGACY inline FPU buffer of struct mattx_thread_info. Since 0041c the register image of a thread does NOT travel
@@ -479,6 +482,9 @@ struct mattx_migration_req {
     char cwd[MATTX_CWD_MAX]; // 0094: the working directory of the process (home path), "": unknown, the stub stays in "/"
     u32 rlim_count;         // 0105: MATTX_RLIMITS when rlim[] is filled in (forward migration), else 0
     struct mattx_rlimit rlim[MATTX_RLIMITS]; // 0105: the resource limits of the process
+    u32 state_count;        // 0108: entries of task_state[], same order as threads[]
+    u32 dumpable;           // 0108: PR_GET_DUMPABLE of the process
+    struct mattx_task_state task_state[MAX_GANG_THREADS]; // 0108
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
 
@@ -1616,15 +1622,17 @@ struct mattx_sys_prlimit64_reply {
     u32 req_id;
 };
 
-struct mattx_sys_prctl_req { 
-    u32 orig_pid; 
-    int option; 
-    unsigned long arg2, arg3, arg4, arg5; 
+struct mattx_sys_prctl_req {            // 0107: PR_SET_PDEATHSIG / PR_GET_PDEATHSIG only
+    u32 orig_pid;
+    u32 req_id;
+    int option;
+    int sig;                            // PR_SET_PDEATHSIG
 };
-
-struct mattx_sys_prctl_reply { 
-    u32 orig_pid; 
-    int error; 
+struct mattx_sys_prctl_reply {
+    u32 orig_pid;
+    int error;
+    u32 req_id;
+    int sig;                            // PR_GET_PDEATHSIG
 };
 
 
@@ -1900,10 +1908,6 @@ struct mattx_rpc_work {
 
     // For PRLIMIT64
 
-    // For PRCTL
-    bool is_prctl;
-    int prctl_option;
-    unsigned long prctl_arg2, prctl_arg3, prctl_arg4, prctl_arg5;
 
 
     // For META FETCHERS (Microstep 2.2)
@@ -2791,6 +2795,8 @@ typedef long (*mattx_sys_getcwd_fn)(const struct pt_regs *regs);
 extern mattx_sys_getcwd_fn real_sys_getcwd;
 typedef int (*mattx_update_rlimit_cpu_fn)(struct task_struct *task, unsigned long rlim_new);
 extern mattx_update_rlimit_cpu_fn real_update_rlimit_cpu;       // 0105: not exported
+typedef void (*mattx_set_dumpable_fn)(struct mm_struct *mm, int value);
+extern mattx_set_dumpable_fn real_set_dumpable;                  // 0108: not exported
 
 typedef long (*mattx_sys_faccessat2_fn)(const struct pt_regs *regs);
 extern mattx_sys_faccessat2_fn real_sys_faccessat2;

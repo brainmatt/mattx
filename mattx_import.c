@@ -22,6 +22,7 @@
  */
 
 #include "mattx.h"
+#include <linux/sched/coredump.h>
 #include <linux/timekeeping.h> // For ktime_get_ns()
 
 #include <linux/version.h>
@@ -287,6 +288,31 @@ struct mattx_vdso_transplant_ctx {
     unsigned long vdso_size;
 };
 
+/*
+ * 0108: the name and no_new_privs of thread idx of the blueprint. A blueprint without them keeps the old behaviour (every
+ * thread gets the name of the process). no_new_privs can only be set, never cleared.
+ */
+static void mattx_apply_task_state(struct task_struct *t, const struct mattx_migration_req *req, int idx)
+{
+    char comm[TASK_COMM_LEN];
+
+    if (idx >= req->state_count || idx >= MAX_GANG_THREADS) {
+        strscpy(t->comm, req->comm, sizeof(t->comm));
+        return;
+    }
+    memcpy(comm, req->task_state[idx].comm, sizeof(comm));
+    comm[sizeof(comm) - 1] = 0;
+    strscpy(t->comm, comm, sizeof(t->comm));
+    if (req->task_state[idx].flags & MATTX_TS_NO_NEW_PRIVS)
+        task_set_no_new_privs(t);
+}
+
+static void mattx_apply_dumpable(struct task_struct *task, const struct mattx_migration_req *req)
+{
+    if (req->state_count && req->dumpable <= 2 && real_set_dumpable && task->mm)
+        real_set_dumpable(task->mm, req->dumpable);
+}
+
 static void mattx_vdso_transplant_cb(struct callback_head *cb) {
     struct mattx_vdso_transplant_ctx *ctx = container_of(cb, struct mattx_vdso_transplant_ctx, cb);
     struct pt_regs regs;
@@ -443,6 +469,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
         // 0044: the signal dispositions of the source process (handlers installed there, e.g. glibc's SIGCANCEL at the first
         // pthread_cancel) -- kernel state that the pages do not carry
         mattx_sig_restore_actions(hijacked_stub_task, pending_migration, pending_migration_len, "IMPORT");
+        mattx_apply_dumpable(hijacked_stub_task, pending_migration);      // 0108
 
         // --- GANG INJECTION ---
         int t_idx = 0;
@@ -473,8 +500,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                     mattx_sig_restore_thread(t, pending_migration, pending_migration_len, t_idx, "IMPORT");   // 0044
                 }
 
-                // Child Comm Fix! ---
-                strscpy(t->comm, pending_migration->comm, sizeof(t->comm));
+                mattx_apply_task_state(t, pending_migration, t_idx);    // 0108
 
                 t_idx++;
             }
@@ -1244,6 +1270,7 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
 
         // 0044: same on the way home: the Deputy gets the dispositions the process has now (see the forward path)
         mattx_sig_restore_actions(hijacked_stub_task, pending_migration, pending_migration_len, "RECALL");
+        mattx_apply_dumpable(hijacked_stub_task, pending_migration);      // 0108
 
         // --- GANG RETURN INJECTION ---
         rcu_read_lock();
@@ -1279,8 +1306,7 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
                     if (rseq_count < MAX_GANG_THREADS) { get_task_struct(t); rseq_tasks[rseq_count++] = t; }
                 }
 
-                // Child Comm Fix on Return! ---
-                strscpy(t->comm, pending_migration->comm, sizeof(t->comm));
+                mattx_apply_task_state(t, pending_migration, t_idx);    // 0108
             } else {
                 // --- DEPLOY THE GHOST EXORCIST ---
                 // This thread exists on VM1 but died on VM2! We must assassinate it cleanly.

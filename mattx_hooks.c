@@ -21,6 +21,7 @@
  * Commercial licensing options are available upon request.
  */
 
+#include <linux/prctl.h>
 #include <asm/ioctls.h>          // 0087: FIOCLEX, FIONCLEX
 #include <linux/termios.h>
 #include <linux/sockios.h>
@@ -327,10 +328,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
         rpc->uname_t = mattx_ticket_add(rpc->orig_pid, rpc->home_node, sizeof(struct new_utsname));
         if (rpc->uname_t) req.req_id = rpc->uname_t->req_id;
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_UNAME_REQ, &req, sizeof(req));
-
-    } else if (rpc->is_prctl) {
-        struct mattx_sys_prctl_req req = { .orig_pid = rpc->orig_pid, .option = rpc->prctl_option, .arg2 = rpc->prctl_arg2, .arg3 = rpc->prctl_arg3, .arg4 = rpc->prctl_arg4, .arg5 = rpc->prctl_arg5 };
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_PRCTL_REQ, &req, sizeof(req));
 
     } else if (rpc->is_statfs) {
         struct mattx_sys_statfs_req req = { .orig_pid = rpc->orig_pid }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
@@ -845,23 +842,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 if (read_buf) kfree(read_buf);
                 if (regs) regs->ax = error;
                 }
-
-            // --- PRCTL AWAKENING ---
-            } else if (rpc->is_prctl) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) {
-                            error = guest_registry[i].rpc_fsync_res;
-                        }
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                if (regs) regs->ax = error;                
 
             // --- META AWAKENING ---
             } else if (rpc->is_statfs || rpc->is_fstatfs || rpc->is_newfstatat || rpc->is_faccessat2 || rpc->is_readlink || rpc->is_readlinkat) {
@@ -9034,54 +9014,124 @@ static int ret_handler_setrlimit(struct kretprobe_instance *ri, struct pt_regs *
     return 0;
 }
 
-struct prctl_kretprobe_data { int option; unsigned long arg2, arg3, arg4, arg5; };
+/*
+ * prctl() (0107) runs natively on the Surrogate: names, no_new_privs, seccomp and the rest belong to the thread that
+ * runs here. The exception is the parent death signal: the parent lives at home, so PR_SET_PDEATHSIG / PR_GET_PDEATHSIG
+ * go to the Deputy on their own ticket.
+ */
+struct prctl_kretprobe_data { unsigned long di; unsigned long arg2; bool sabotaged; };
 static struct kretprobe prctl_kprobe;
-static int entry_handler_prctl(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct prctl_kretprobe_data *data = (struct prctl_kretprobe_data *)ri->data;
-        struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-        data->option = (int)sys_regs->di; data->arg2 = sys_regs->si; data->arg3 = sys_regs->dx;
-        data->arg4 = sys_regs->r10; data->arg5 = sys_regs->r8;
-        sys_regs->di = -1; // Sabotage!
+
+struct mattx_prctl_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int option;
+    unsigned long arg2;
+};
+
+static void mattx_prctl_tw_fn(struct callback_head *cb)
+{
+    struct mattx_prctl_tw *tw = container_of(cb, struct mattx_prctl_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_prctl_req req = {};
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+    if (tw->option == PR_SET_PDEATHSIG && tw->arg2 > _NSIG) {     // valid_signal()
+        ret = -EINVAL;
+        goto out;
     }
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, sizeof(int));
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req.orig_pid = tw->orig_pid;
+    req.req_id = t->req_id;
+    req.option = tw->option;
+    req.sig = tw->option == PR_SET_PDEATHSIG ? (int)tw->arg2 : 0;
+
+    mattx_dbg("[RPC] Thread %d: prctl(option %d) as req %u, sleeping on its own ticket...\n", current->pid, tw->option, t->req_id);
+    if (mattx_comm_send(link, MATTX_MSG_SYS_PRCTL_REQ, &req, sizeof(req)) < 0) {
+        ret = -EIO;
+    } else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
+        ret = t->retval;
+        if (!ret && tw->option == PR_GET_PDEATHSIG && t->data && t->data_len == sizeof(int) &&
+            copy_to_user((void __user *)tw->arg2, t->data, sizeof(int)))
+            ret = -EFAULT;
+    }
+    mattx_ticket_del(t);
+    mattx_dbg("[RPC] prctl(option %d) returned %ld (thread %d)\n", tw->option, ret, current->pid);
+out:
+    regs->ax = mattx_ticket_errno(ret);
+    kfree(tw);
+}
+
+static int entry_handler_prctl(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct prctl_kretprobe_data *data = (struct prctl_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int option = (int)sys_regs->di;
+
+    data->sabotaged = false;
+    if ((option != PR_SET_PDEATHSIG && option != PR_GET_PDEATHSIG) || !real_task_work_add || !is_guest_process(current->tgid))
+        return 0;
+    data->di = sys_regs->di;
+    data->arg2 = sys_regs->si;
+    data->sabotaged = true;
+    sys_regs->di = -1; // Sabotage!
     return 0;
 }
 
-
-// --- PRCTL RET HANDLER ---
-static int ret_handler_prctl(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
+static int ret_handler_prctl(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
     struct prctl_kretprobe_data *data = (struct prctl_kretprobe_data *)ri->data;
+    struct mattx_prctl_tw *tw;
     int home_node = -1; u32 orig_pid = 0; int i;
 
-    // By TGID, like the entry hook and the registry lookup below: a call from a non-leader thread of the Surrogate is sabotaged
-    // on entry, and with a TID gate here it was never proxied (the application kept the sabotaged error for ever).
-    if (!is_guest_process(current->tgid)) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
+    if (!data->sabotaged)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the option
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; break;
+            break;
         }
     }
     spin_unlock(&guest_lock);
+    if (home_node == -1)
+        return 0;
 
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_prctl = true; rpc->prctl_option = data->option; rpc->prctl_arg2 = data->arg2;
-            rpc->prctl_arg3 = data->arg3; rpc->prctl_arg4 = data->arg4; rpc->prctl_arg5 = data->arg5;
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_prctl_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->option = (int)data->di;
+    tw->arg2 = data->arg2;
+    regs->ax = -EINTR;          // the task_work overwrites it with the real result
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
-
-
 
 // --- BATCH 2.1: FCNTL & IOCTL ---
 static struct kretprobe fcntl_kprobe;

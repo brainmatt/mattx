@@ -22,6 +22,8 @@
  */
 
 #include "mattx.h"
+#include <linux/seccomp.h>
+#include <linux/sched/coredump.h>
 #include <linux/fs_struct.h>    // 0094: get_fs_pwd
 #include <linux/task_work.h>   // For task_work_add
 #include <linux/sched/jobctl.h> // JOBCTL_STOPPED (0036b)
@@ -80,6 +82,7 @@ mattx_sys_chdir_fn real_sys_chdir = NULL;
 mattx_sys_fchdir_fn real_sys_fchdir = NULL;
 mattx_sys_getcwd_fn real_sys_getcwd = NULL;
 mattx_update_rlimit_cpu_fn real_update_rlimit_cpu = NULL;
+mattx_set_dumpable_fn real_set_dumpable = NULL;
 mattx_sys_faccessat2_fn real_sys_faccessat2 = NULL;
 mattx_sys_readlink_fn real_sys_readlink = NULL;
 mattx_sys_readlinkat_fn real_sys_readlinkat = NULL;
@@ -265,6 +268,13 @@ static void mattx_resolve_hidden_symbols(void) {
     if (register_kprobe(&kp) == 0) { 
         real_sys_close = (mattx_sys_close_fn)kp.addr; 
         unregister_kprobe(&kp); 
+    }
+
+    memset(&kp, 0, sizeof(kp));
+    kp.symbol_name = "set_dumpable";
+    if (register_kprobe(&kp) == 0) {
+        real_set_dumpable = (mattx_set_dumpable_fn)kp.addr;
+        unregister_kprobe(&kp);
     }
 
     memset(&kp, 0, sizeof(kp));
@@ -598,6 +608,38 @@ static void mattx_pack_rlimits(struct task_struct *task, struct mattx_migration_
     }
     task_unlock(task->group_leader);
     req->rlim_count = RLIM_NLIMITS;
+}
+
+// 0108: the name and no_new_privs of one thread, entry idx like threads[idx]
+static void mattx_pack_task_state(struct task_struct *t, struct mattx_migration_req *req, int idx)
+{
+    get_task_comm(req->task_state[idx].comm, t);
+    req->task_state[idx].flags = task_no_new_privs(t) ? MATTX_TS_NO_NEW_PRIVS : 0;
+    req->state_count = idx + 1;
+    if (t->mm)
+        req->dumpable = get_dumpable(t->mm);
+}
+
+/*
+ * 0109: a seccomp filter is kernel state that cannot be rebuilt on another node. Returns the TID of the first filtered
+ * thread of the process, 0 if there is none.
+ */
+static pid_t mattx_seccomp_thread(struct task_struct *task)
+{
+    pid_t tid = 0;
+#ifdef CONFIG_SECCOMP
+    struct task_struct *t;
+
+    rcu_read_lock();
+    for_each_thread(task, t) {
+        if (READ_ONCE(t->seccomp.mode) != SECCOMP_MODE_DISABLED) {
+            tid = t->pid;
+            break;
+        }
+    }
+    rcu_read_unlock();
+#endif
+    return tid;
 }
 
 static void mattx_pack_cwd(struct task_struct *task, char *out, size_t size)
@@ -1878,6 +1920,17 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
         return;
     }
 
+    // 0109: nothing is frozen yet, the process just stays here
+    {
+        pid_t filtered = mattx_seccomp_thread(task);
+
+        if (filtered) {
+            printk_ratelimited(KERN_WARNING "MattX:[EXTRACT] Migration of PID %d (%s) REFUSED: thread %d has a seccomp filter, which cannot be carried to another node.\n",
+                               task->pid, task->comm, filtered);
+            return;
+        }
+    }
+
     max_payload_size = sizeof(struct mattx_migration_req) + (MAX_VMAS * sizeof(struct mattx_vma_info))
                        + (MAX_FILE_VMAS * sizeof(struct mattx_vma_file))       // 0032: file table behind vmas[]
                        + (MAX_CARRY_FDS * sizeof(struct mattx_fd_file))              // 0035: fd table behind the file table
@@ -2028,6 +2081,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
             continue;
         }
         req->threads[i].tid = threads[i]->pid;
+        mattx_pack_task_state(threads[i], req, i);      // 0108
         struct pt_regs *t_regs = task_pt_regs(threads[i]);
         if (t_regs) {
             memcpy(&req->threads[i].regs, t_regs, sizeof(struct pt_regs));
@@ -2250,6 +2304,10 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
     // Use the Jedi Master Pivot!
     mattx_freeze_task_safely(task);
 
+    if (mattx_seccomp_thread(task))     // 0109: installed while the process was away
+        printk(KERN_WARNING "MattX:[RETURN] WARNING: PID %d (%s) installed a seccomp filter on this node. It CANNOT be carried: the process runs WITHOUT it after the recall.\n",
+               task->pid, task->comm);
+
     // Snapshot OUR (SOURCE, i.e. the Remote node the Surrogate is
     // returning FROM) CLOCK_MONOTONIC right at freeze time -- same
     // reasoning as the forward-migration capture above.
@@ -2321,6 +2379,7 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
             continue;
         }
         req->threads[i].tid = threads[i]->pid;
+        mattx_pack_task_state(threads[i], req, i);      // 0108
         struct pt_regs *t_regs = task_pt_regs(threads[i]);
         if (t_regs) {
             memcpy(&req->threads[i].regs, t_regs, sizeof(struct pt_regs));
