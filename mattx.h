@@ -1620,31 +1620,44 @@ struct mattx_sys_prctl_reply {
 };
 
 
+#define MATTX_CTL_MAX 4096              // 0103: largest struct an fcntl() / ioctl() of a ghost fd may carry
+
 struct mattx_sys_fcntl_req { 
-    u32 orig_pid; int fd; 
-    int cmd; unsigned long arg; 
-    u8 has_ptr; char data[256]; 
+    u32 orig_pid;
+    int fd;
+    int cmd;
+    u32 req_id;
+    u32 in_len;                 // bytes of the caller's struct that follow
+    u32 out_len;                // bytes wanted back; in_len == out_len == 0: arg is a plain value
+    u64 arg;
+    u8 data[];
 };
 
 struct mattx_sys_fcntl_reply { 
     u32 orig_pid; 
-    int error; 
-    char data[256]; 
+    int error;                  // the result of the call, >= 0 or -errno
+    u32 req_id;
+    u32 out_len;
+    u8 data[];
 };
 
 struct mattx_sys_ioctl_req { 
     u32 orig_pid; 
     int fd; 
-    unsigned int cmd; 
-    unsigned long arg; 
-    u8 has_ptr; 
-    char data[256]; 
+    u32 cmd;
+    u32 req_id;
+    u32 in_len;                 // bytes of the caller's struct that follow
+    u32 out_len;                // bytes wanted back; in_len == out_len == 0: arg is a plain value
+    u64 arg;                    // SIOCGIFCONF: 1 = the caller passed a buffer
+    u8 data[];
 };
 
 struct mattx_sys_ioctl_reply { 
     u32 orig_pid; 
-    int error; 
-    char data[256]; 
+    int error;                  // the result of the call, >= 0 or -errno
+    u32 req_id;
+    int ifc_len;                // SIOCGIFCONF only; data[] follows it directly
+    u8 data[];
 };
 
 
@@ -1891,14 +1904,6 @@ struct mattx_rpc_work {
     int prctl_option;
     unsigned long prctl_arg2, prctl_arg3, prctl_arg4, prctl_arg5;
 
-    // For FCNTL & IOCTL
-    bool is_fcntl;
-    bool is_ioctl;
-    int fcntl_cmd;
-    unsigned int ioctl_cmd;
-    unsigned long ioctl_arg; // Reused for fcntl_arg
-    bool ioctl_has_ptr;      // Reused for fcntl
-    char ioctl_data[256];    // Reused for fcntl
 
     // For META FETCHERS (Microstep 2.2)
     bool is_statfs, is_fstatfs, is_newfstatat, is_faccessat2, is_readlink, is_readlinkat;

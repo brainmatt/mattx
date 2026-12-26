@@ -22,6 +22,9 @@
  */
 
 #include <asm/ioctls.h>          // 0087: FIOCLEX, FIONCLEX
+#include <linux/termios.h>
+#include <linux/sockios.h>
+#include <linux/if.h>
 #include "mattx.h"
 #include "mattx_inotify.h"
 #include <linux/fs_struct.h>    // 0094: get_fs_pwd
@@ -345,17 +348,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
     } else if (rpc->is_prctl) {
         struct mattx_sys_prctl_req req = { .orig_pid = rpc->orig_pid, .option = rpc->prctl_option, .arg2 = rpc->prctl_arg2, .arg3 = rpc->prctl_arg3, .arg4 = rpc->prctl_arg4, .arg5 = rpc->prctl_arg5 };
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_PRCTL_REQ, &req, sizeof(req));
-
-    } else if (rpc->is_fcntl || rpc->is_ioctl) {
-        if (rpc->is_fcntl) {
-            struct mattx_sys_fcntl_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->remote_fd, .cmd = rpc->fcntl_cmd, .arg = rpc->ioctl_arg, .has_ptr = rpc->ioctl_has_ptr };
-            if (req.has_ptr) memcpy(req.data, rpc->ioctl_data, 256);
-            if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_FCNTL_REQ, &req, sizeof(req));
-        } else {
-            struct mattx_sys_ioctl_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->remote_fd, .cmd = rpc->ioctl_cmd, .arg = rpc->ioctl_arg, .has_ptr = rpc->ioctl_has_ptr };
-            if (req.has_ptr) memcpy(req.data, rpc->ioctl_data, 256);
-            if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_IOCTL_REQ, &req, sizeof(req));
-        }
 
     } else if (rpc->is_statfs) {
         struct mattx_sys_statfs_req req = { .orig_pid = rpc->orig_pid }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
@@ -903,25 +895,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 spin_unlock(&guest_lock);
 
                 if (regs) regs->ax = error;                
-
-            // --- FCNTL & IOCTL AWAKENING ---
-            } else if (rpc->is_fcntl || rpc->is_ioctl) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR; void *read_buf = NULL;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) { error = guest_registry[i].rpc_fsync_res; read_buf = guest_registry[i].rpc_read_buf; }
-                        guest_registry[i].rpc_read_buf = NULL; break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                
-                if (rpc->ioctl_has_ptr && read_buf) {
-                    access_process_vm(surrogate, rpc->ioctl_arg, read_buf, 256, FOLL_WRITE | FOLL_FORCE);
-                }
-                if (read_buf) kfree(read_buf);
-                if (regs) regs->ax = error;
 
             // --- META AWAKENING ---
             } else if (rpc->is_statfs || rpc->is_fstatfs || rpc->is_newfstatat || rpc->is_faccessat2 || rpc->is_readlink || rpc->is_readlinkat) {
@@ -9013,28 +8986,8 @@ static int ret_handler_prctl(struct kretprobe_instance *ri, struct pt_regs *regs
 
 
 // --- BATCH 2.1: FCNTL & IOCTL ---
-struct fcntl_kretprobe_data { int fd; int cmd; unsigned long arg; bool is_ghost; int remote_fd; };
 static struct kretprobe fcntl_kprobe;
 static struct kretprobe ioctl_kprobe;
-
-static int entry_handler_fcntl(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct fcntl_kretprobe_data *data = (struct fcntl_kretprobe_data *)ri->data;
-        struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-        data->fd = (int)sys_regs->di; data->cmd = (int)sys_regs->si; data->arg = sys_regs->dx;
-        data->is_ghost = is_wormhole_fd(data->fd, &data->remote_fd);
-        // 0087: what belongs to the fd NUMBER (duplicates, close-on-exec) is this kernel's business
-        if (data->is_ghost && strstr(get_kretprobe(ri)->kp.symbol_name, "ioctl")) {
-            if ((unsigned int)data->cmd == FIOCLEX || (unsigned int)data->cmd == FIONCLEX)
-                data->is_ghost = false;
-        } else if (data->is_ghost && (data->cmd == F_DUPFD || data->cmd == F_DUPFD_CLOEXEC ||
-                                      data->cmd == F_GETFD || data->cmd == F_SETFD)) {
-            data->is_ghost = false;
-        }
-        if (data->is_ghost) sys_regs->di = -1; // Sabotage!
-    }
-    return 0;
-}
 
 /*
  * F_SETLKW / F_OFD_SETLKW (issue #67, P2): the sabotaged call ends in a task_work that runs when the syscall
@@ -9111,77 +9064,423 @@ out:
     kfree(tw);
 }
 
-static int ret_handler_fcntl(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    struct fcntl_kretprobe_data *data = (struct fcntl_kretprobe_data *)ri->data;
-    if (!is_guest_process(current->tgid) || !data->is_ghost) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
+/*
+ * fcntl() of a ghost fd (0103): ticket + task_work. Each command says what it takes: a plain value, or a struct with a
+ * known size that goes in, comes out or both. Nothing is guessed from the value of the argument. Home, a kworker runs
+ * the call with the Deputy's memory, files and credentials.
+ */
+#ifndef F_DUPFD_QUERY
+#define F_DUPFD_QUERY (F_LINUX_SPECIFIC_BASE + 3)
+#endif
 
-    int home_node = -1; u32 orig_pid = 0;
-
-    // The blocking locks have their own path; everything else (and a node without the resolved
-    // put_files_struct or task_work) keeps the Deputy hijack below
-    if (real_task_work_add && real_put_files_struct &&
-        (data->cmd == F_SETLKW || data->cmd == F_OFD_SETLKW) &&
-        !strstr(get_kretprobe(ri)->kp.symbol_name, "ioctl")) {
-        spin_lock(&guest_lock);
-        for (int i = 0; i < guest_count; i++) {
-            if (guest_registry[i].local_pid == current->tgid) {
-                home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-                break;                          // the per-guest slot is not touched: this lock has its own ticket
-            }
-        }
-        spin_unlock(&guest_lock);
-
-        if (home_node != -1) {
-            struct mattx_setlkw_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
-            if (tw) {
-                init_task_work(&tw->cb, mattx_setlkw_tw_fn);
-                tw->orig_pid = orig_pid;
-                tw->home_node = home_node;
-                tw->remote_fd = data->remote_fd;
-                tw->cmd = data->cmd;
-                tw->uflock = (const struct flock __user *)data->arg;
-
-                mattx_dbg("[HOOK] Intercepted fcntl(F_SETLKW). Thread %d waits on its own ticket...\n", current->pid);
-                // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
-                regs->ax = -EINTR;
-
-                if (real_task_work_add(current, &tw->cb, TWA_RESUME))
-                    kfree(tw);
-            }
-        }
-        return 0;
+// false: not forwarded (F_SETLEASE and F_NOTIFY would signal the kworker, others are unknown)
+static bool mattx_fcntl_shape(int cmd, u32 *in, u32 *out)
+{
+    *in = 0;
+    *out = 0;
+    switch (cmd) {
+    case F_GETFL: case F_SETFL: case F_GETOWN: case F_SETOWN: case F_GETSIG: case F_SETSIG:
+    case F_GETLEASE: case F_GETPIPE_SZ: case F_SETPIPE_SZ: case F_ADD_SEALS: case F_GET_SEALS:
+        return true;
+    case F_GETLK: case F_OFD_GETLK:
+        *in = sizeof(struct flock); *out = sizeof(struct flock);
+        return true;
+    case F_SETLK: case F_OFD_SETLK:
+        *in = sizeof(struct flock);
+        return true;
+    case F_GETOWN_EX:
+        *out = sizeof(struct f_owner_ex);
+        return true;
+    case F_SETOWN_EX:
+        *in = sizeof(struct f_owner_ex);
+        return true;
+    case F_GETOWNER_UIDS:
+        *out = 2 * sizeof(u32);
+        return true;
+    case F_GET_RW_HINT: case F_GET_FILE_RW_HINT:
+        *out = sizeof(u64);
+        return true;
+    case F_SET_RW_HINT: case F_SET_FILE_RW_HINT:
+        *in = sizeof(u64);
+        return true;
     }
+    return false;
+}
+
+struct fcntl_kretprobe_data { unsigned long di; unsigned long arg; int cmd; int remote_fd; bool sabotaged; };
+
+struct mattx_fcntl_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;
+    int cmd;
+    unsigned long arg;
+};
+
+static void mattx_fcntl_tw_fn(struct callback_head *cb)
+{
+    struct mattx_fcntl_tw *tw = container_of(cb, struct mattx_fcntl_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_fcntl_req *req = NULL;
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+    u32 in, out;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out_free;
+    if (!mattx_fcntl_shape(tw->cmd, &in, &out)) {
+        mattx_dbg("[RPC] fcntl(command %d) is not supported for a migrated process\n", tw->cmd);
+        ret = -EINVAL;
+        goto out_free;
+    }
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out_free;
+    }
+    req = kzalloc(sizeof(*req) + in, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out_free;
+    }
+    if (in && copy_from_user(req->data, (void __user *)tw->arg, in)) {
+        ret = -EFAULT;
+        goto out_free;
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, out);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out_free;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->fd = tw->remote_fd;
+    req->cmd = tw->cmd;
+    req->req_id = t->req_id;
+    req->in_len = in;
+    req->out_len = out;
+    req->arg = tw->arg;
+
+    mattx_dbg("[RPC] Thread %d: fcntl(fd=%d, command %d) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, tw->cmd, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_FCNTL_REQ, req, sizeof(*req) + in) < 0) {
+        mattx_dbg("[RPC] Thread %d: FCNTL_REQ send failed\n", current->pid);
+        ret = -EIO;
+    } else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
+        ret = t->retval;
+        if (ret >= 0 && out && t->data && t->data_len == out && copy_to_user((void __user *)tw->arg, t->data, out))
+            ret = -EFAULT;
+    }
+    mattx_ticket_del(t);
+    mattx_dbg("[RPC] fcntl() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
+
+out_free:
+    regs->ax = mattx_ticket_errno(ret);
+    kfree(req);
+    kfree(tw);
+}
+
+static int entry_handler_fcntl(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct fcntl_kretprobe_data *data = (struct fcntl_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    data->sabotaged = false;
+    // Without task_work_add there is no proxy: the call runs natively on the ghost fd
+    if (!real_task_work_add || !is_guest_process(current->tgid))
+        return 0;
+    if (!is_wormhole_fd((int)sys_regs->di, &data->remote_fd))
+        return 0;
+    data->cmd = (int)sys_regs->si;
+    // 0087: what belongs to the fd NUMBER (duplicates, close-on-exec) is this kernel's business
+    if (data->cmd == F_DUPFD || data->cmd == F_DUPFD_CLOEXEC || data->cmd == F_DUPFD_QUERY ||
+        data->cmd == F_GETFD || data->cmd == F_SETFD)
+        return 0;
+    if ((data->cmd == F_SETLKW || data->cmd == F_OFD_SETLKW) && !real_put_files_struct)
+        return 0;
+    data->di = sys_regs->di;
+    data->arg = sys_regs->dx;
+    data->sabotaged = true;
+    sys_regs->di = -1; // Sabotage!
+    return 0;
+}
+
+static int ret_handler_fcntl(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct fcntl_kretprobe_data *data = (struct fcntl_kretprobe_data *)ri->data;
+    int home_node = -1; u32 orig_pid = 0; int i;
+    struct callback_head *cb;
+
+    if (!data->sabotaged)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the fd
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
+
     spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
+    for (i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false;
             break;
         }
     }
     spin_unlock(&guest_lock);
+    if (home_node == -1)
+        return 0;
 
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node; rpc->remote_fd = data->remote_fd;
-            
-            bool is_ioctl = strstr(get_kretprobe(ri)->kp.symbol_name, "ioctl") != NULL;
+    if (data->cmd == F_SETLKW || data->cmd == F_OFD_SETLKW) {
+        struct mattx_setlkw_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
 
-            if (is_ioctl) { rpc->is_ioctl = true; rpc->ioctl_cmd = data->cmd; } 
-            else { rpc->is_fcntl = true; rpc->fcntl_cmd = data->cmd; }
-            
-            rpc->ioctl_arg = data->arg;
-            rpc->ioctl_has_ptr = (data->arg > 4096); // Heuristic: If arg > 4096, it's a pointer!
-            
-            if (rpc->ioctl_has_ptr) {
-                struct task_struct *s = NULL; rcu_read_lock(); s = pid_task(find_vpid(current->pid), PIDTYPE_PID); if (s) get_task_struct(s); rcu_read_unlock();
-                if (s) { access_process_vm(s, data->arg, rpc->ioctl_data, 256, FOLL_FORCE); put_task_struct(s); }
-            }
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
+        if (!tw) {
+            regs->ax = -ENOMEM;
+            return 0;
         }
+        init_task_work(&tw->cb, mattx_setlkw_tw_fn);
+        tw->orig_pid = orig_pid;
+        tw->home_node = home_node;
+        tw->remote_fd = data->remote_fd;
+        tw->cmd = data->cmd;
+        tw->uflock = (const struct flock __user *)data->arg;
+        cb = &tw->cb;
+        mattx_dbg("[HOOK] Intercepted fcntl(F_SETLKW). Thread %d waits on its own ticket...\n", current->pid);
+    } else {
+        struct mattx_fcntl_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+
+        if (!tw) {
+            regs->ax = -ENOMEM;
+            return 0;
+        }
+        init_task_work(&tw->cb, mattx_fcntl_tw_fn);
+        tw->orig_pid = orig_pid;
+        tw->home_node = home_node;
+        tw->remote_fd = data->remote_fd;
+        tw->cmd = data->cmd;
+        tw->arg = data->arg;
+        cb = &tw->cb;
+        mattx_dbg("[HOOK] Intercepted fcntl(command %d). Thread %d waits on its own ticket...\n", data->cmd, current->pid);
+    }
+
+    // The sabotaged call returned -EBADF; the task_work overwrites it with the real result.
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, cb, TWA_RESUME)) {
+        kfree(cb);              // cb is the first member of both
+        regs->ax = -EAGAIN;
+    }
+    return 0;
+}
+
+/*
+ * ioctl() of a ghost fd (0104): ticket + task_work. An ioctl number does not always say what its argument is, so the old
+ * terminal, file and socket commands are listed with their sizes. Other commands use the size encoded in their number;
+ * the rest is refused. Pointers inside a struct are not followed, except for SIOCGIFCONF.
+ */
+static bool mattx_ioctl_shape(unsigned int cmd, u32 *in, u32 *out)
+{
+    u32 i = 0, o = 0;
+
+    switch (cmd) {
+    case TCSBRK: case TCSBRKP: case TCXONC: case TCFLSH:
+    case TIOCEXCL: case TIOCNXCL: case TIOCCONS: case TIOCSBRK: case TIOCCBRK:
+        break;                                              // a value or nothing
+    case TCGETS:                                            o = sizeof(struct termios); break;
+    case TCSETS: case TCSETSW: case TCSETSF:                i = sizeof(struct termios); break;
+    case TCGETA:                                            o = sizeof(struct termio); break;
+    case TCSETA: case TCSETAW: case TCSETAF:                i = sizeof(struct termio); break;
+    case TIOCGWINSZ:                                        o = sizeof(struct winsize); break;
+    case TIOCSWINSZ:                                        i = sizeof(struct winsize); break;
+    case TIOCSTI:                                           i = 1; break;
+    case TIOCOUTQ: case FIONREAD: case TIOCMGET: case TIOCGSOFTCAR: case TIOCGETD: case TIOCGPGRP: case TIOCGSID:
+    case SIOCATMARK: case SIOCGPGRP: case FIOGETOWN: case SIOCOUTQNSD:
+        o = sizeof(int); break;
+    case TIOCMSET: case TIOCMBIS: case TIOCMBIC: case TIOCSSOFTCAR: case TIOCSETD: case TIOCSPGRP:
+    case FIONBIO: case FIOASYNC: case SIOCSPGRP: case FIOSETOWN:
+        i = sizeof(int); break;
+    case FIOQSIZE:                                          o = sizeof(loff_t); break;
+    case SIOCGSTAMP_OLD: case SIOCGSTAMPNS_OLD:             o = 2 * sizeof(long); break;
+    case SIOCGIFNAME: case SIOCGIFFLAGS: case SIOCGIFADDR: case SIOCGIFDSTADDR: case SIOCGIFBRDADDR:
+    case SIOCGIFNETMASK: case SIOCGIFMETRIC: case SIOCGIFMTU: case SIOCGIFHWADDR: case SIOCGIFSLAVE:
+    case SIOCGIFINDEX: case SIOCGIFPFLAGS: case SIOCGIFTXQLEN: case SIOCGIFMAP:
+        i = sizeof(struct ifreq); o = sizeof(struct ifreq); break;
+    case SIOCSIFFLAGS: case SIOCSIFADDR: case SIOCSIFDSTADDR: case SIOCSIFBRDADDR: case SIOCSIFNETMASK:
+    case SIOCSIFMETRIC: case SIOCSIFMTU: case SIOCSIFHWADDR: case SIOCSIFNAME: case SIOCSIFTXQLEN:
+        i = sizeof(struct ifreq); break;
+    default:
+        if (_IOC_DIR(cmd) == _IOC_NONE || !_IOC_SIZE(cmd) || _IOC_SIZE(cmd) > MATTX_CTL_MAX)
+            return false;
+        if (_IOC_DIR(cmd) & _IOC_WRITE)
+            i = _IOC_SIZE(cmd);
+        if (_IOC_DIR(cmd) & _IOC_READ)
+            o = _IOC_SIZE(cmd);
+    }
+    *in = i;
+    *out = o;
+    return true;
+}
+
+struct ioctl_kretprobe_data { unsigned long di; unsigned long arg; unsigned int cmd; int remote_fd; bool sabotaged; };
+
+struct mattx_ioctl_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;
+    unsigned int cmd;
+    unsigned long arg;
+};
+
+static void mattx_ioctl_tw_fn(struct callback_head *cb)
+{
+    struct mattx_ioctl_tw *tw = container_of(cb, struct mattx_ioctl_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_ioctl_req *req = NULL;
+    void __user *uarg = (void __user *)tw->arg;
+    bool ifconf = tw->cmd == SIOCGIFCONF;
+    struct ifconf ifc = {};
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+    u32 in = 0, out = 0;
+    int ifc_len;
+    size_t n;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out_free;
+    if (ifconf) {
+        if (copy_from_user(&ifc, uarg, sizeof(ifc))) {
+            ret = -EFAULT;
+            goto out_free;
+        }
+        if (ifc.ifc_len < 0) {
+            ret = -EINVAL;
+            goto out_free;
+        }
+        out = ifc.ifc_buf ? min(ifc.ifc_len, MATTX_CTL_MAX) : 0;
+    } else if (!mattx_ioctl_shape(tw->cmd, &in, &out)) {
+        mattx_dbg("[RPC] ioctl(0x%x) is not supported for a migrated process\n", tw->cmd);
+        ret = -ENOTTY;
+        goto out_free;
+    }
+
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out_free;
+    }
+    req = kzalloc(sizeof(*req) + in, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out_free;
+    }
+    if (in && copy_from_user(req->data, uarg, in)) {
+        ret = -EFAULT;
+        goto out_free;
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, sizeof(int) + out);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out_free;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->fd = tw->remote_fd;
+    req->cmd = tw->cmd;
+    req->req_id = t->req_id;
+    req->in_len = in;
+    req->out_len = out;
+    req->arg = ifconf ? !!ifc.ifc_buf : tw->arg;
+
+    mattx_dbg("[RPC] Thread %d: ioctl(fd=%d, 0x%x) as req %u, sleeping on its own ticket...\n", current->pid, tw->remote_fd, tw->cmd, t->req_id);
+
+    if (mattx_comm_send(link, MATTX_MSG_SYS_IOCTL_REQ, req, sizeof(*req) + in) < 0) {
+        mattx_dbg("[RPC] Thread %d: IOCTL_REQ send failed\n", current->pid);
+        ret = -EIO;
+    } else if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT) == 0) {
+        ret = t->retval;
+        if (ret >= 0 && t->data && t->data_len >= sizeof(int)) {
+            memcpy(&ifc_len, t->data, sizeof(int));
+            n = t->data_len - sizeof(int);
+            if (ifconf) {
+                if (n && copy_to_user(ifc.ifc_buf, (char *)t->data + sizeof(int), n))
+                    ret = -EFAULT;
+                else if (put_user(ifc_len, &((struct ifconf __user *)uarg)->ifc_len))
+                    ret = -EFAULT;
+            } else if (n && copy_to_user(uarg, (char *)t->data + sizeof(int), n)) {
+                ret = -EFAULT;
+            }
+        }
+    }
+    mattx_ticket_del(t);
+    mattx_dbg("[RPC] ioctl() on Ghost FD returned %ld (thread %d)\n", ret, current->pid);
+
+out_free:
+    regs->ax = mattx_ticket_errno(ret);
+    kfree(req);
+    kfree(tw);
+}
+
+static int entry_handler_ioctl(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct ioctl_kretprobe_data *data = (struct ioctl_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    data->sabotaged = false;
+    if (!real_task_work_add || !is_guest_process(current->tgid))
+        return 0;
+    if (!is_wormhole_fd((int)sys_regs->di, &data->remote_fd))
+        return 0;
+    data->cmd = (unsigned int)sys_regs->si;
+    // 0087: close-on-exec belongs to the fd NUMBER, this kernel's business
+    if (data->cmd == FIOCLEX || data->cmd == FIONCLEX)
+        return 0;
+    data->di = sys_regs->di;
+    data->arg = sys_regs->dx;
+    data->sabotaged = true;
+    sys_regs->di = -1; // Sabotage!
+    return 0;
+}
+
+static int ret_handler_ioctl(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct ioctl_kretprobe_data *data = (struct ioctl_kretprobe_data *)ri->data;
+    struct mattx_ioctl_tw *tw;
+    int home_node = -1; u32 orig_pid = 0; int i;
+
+    if (!data->sabotaged)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the fd
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == current->tgid) {
+            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+    if (home_node == -1)
+        return 0;
+
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_ioctl_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->remote_fd = data->remote_fd;
+    tw->cmd = data->cmd;
+    tw->arg = data->arg;
+
+    mattx_dbg("[HOOK] Intercepted ioctl(0x%x). Thread %d waits on its own ticket...\n", data->cmd, current->pid);
+    // The sabotaged call returned -EBADF; the task_work overwrites it with the real result.
+    regs->ax = -EINTR;
+
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
@@ -11947,9 +12246,9 @@ int mattx_hooks_init(void) {
 
     memset(&ioctl_kprobe, 0, sizeof(ioctl_kprobe));
     ioctl_kprobe.kp.symbol_name = "__x64_sys_ioctl";
-    ioctl_kprobe.entry_handler = entry_handler_fcntl; // Reused!
-    ioctl_kprobe.handler = ret_handler_fcntl;         // Reused!
-    ioctl_kprobe.data_size = sizeof(struct fcntl_kretprobe_data);
+    ioctl_kprobe.entry_handler = entry_handler_ioctl;
+    ioctl_kprobe.handler = ret_handler_ioctl;
+    ioctl_kprobe.data_size = sizeof(struct ioctl_kretprobe_data);
     ioctl_kprobe.maxactive = 64;
     ret = mattx_register_kretprobe(&ioctl_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for ioctl, returned %d\n", ret);

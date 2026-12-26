@@ -21,6 +21,9 @@
  * Commercial licensing options are available upon request.
  */
 
+#include <asm/ioctls.h>
+#include <linux/sockios.h>
+#include <linux/if.h>
 #include <linux/eventfd.h>
 #include "mattx.h"
 #include "mattx_inotify.h"
@@ -7791,102 +7794,329 @@ static void handle_sys_prlimit64_reply(struct mattx_link *link, struct mattx_hea
 
 
 
-// The fcntl & ioctl Deputy Hijack:
-struct mattx_fio_ctx { struct callback_head cb; u32 orig_pid; int fd; int cmd; unsigned long arg; u8 has_ptr; char data[256]; int target_node; bool is_ioctl; };
-static void mattx_fio_fail(struct mattx_fio_ctx *ctx, int err) {
-    struct mattx_sys_fcntl_reply reply;     // reused for ioctl
+// --- THE DEPUTY HIJACK: FCNTL (0103) ---
+struct mattx_fcntl_kworker_ctx {
+    struct work_struct work;
+    int target_node;
+    struct mattx_sys_fcntl_req req;     // req.data[] is a flexible array: must stay the LAST member
+};
 
-    memset(&reply, 0, sizeof(reply));
-    reply.orig_pid = ctx->orig_pid;
-    reply.error = err;
-    mattx_dbg("[GUARD] %s of PID %u not executed (Deputy exiting or not reachable), answering %d\n",
-              ctx->is_ioctl ? "ioctl" : "fcntl", ctx->orig_pid, err);
-    if (cluster_map[ctx->target_node])
-        mattx_comm_send(cluster_map[ctx->target_node],
-                        ctx->is_ioctl ? MATTX_MSG_SYS_IOCTL_REPLY : MATTX_MSG_SYS_FCNTL_REPLY,
-                        &reply, sizeof(reply));
+static void mattx_fcntl_reply_send(int node, u32 orig_pid, u32 req_id, int res, const void *data, u32 len)
+{
+    struct mattx_sys_fcntl_reply *reply = kzalloc(sizeof(*reply) + len, GFP_KERNEL);
+    struct mattx_link *link = READ_ONCE(cluster_map[node]);
+
+    if (!reply)
+        return;                 // the waiter stays interruptible
+    reply->orig_pid = orig_pid;
+    reply->error = res;
+    reply->req_id = req_id;
+    reply->out_len = len;
+    if (len)
+        memcpy(reply->data, data, len);
+    if (link)
+        mattx_comm_send(link, MATTX_MSG_SYS_FCNTL_REPLY, reply, sizeof(*reply) + len);
+    kfree(reply);
 }
 
-static void mattx_fio_cb(struct callback_head *cb) {
-    struct mattx_fio_ctx *ctx = container_of(cb, struct mattx_fio_ctx, cb);
+static int mattx_deputy_fcntl(struct task_struct *deputy, struct mm_struct *mm, struct mattx_sys_fcntl_req *req, void *buf)
+{
+    u32 size = max(req->in_len, req->out_len);
+    const struct cred *old_cred;
+    struct files_struct *old_files;
+    unsigned long uptr;
+    struct pt_regs regs;
+    int ret = -EFAULT;
+
+    mutex_lock(mattx_deputy_scratch_mutex(deputy));
+    kthread_use_mm(mm);
+    old_files = current->files;
+    current->files = deputy->files;     // the owner of a POSIX lock is the files table
+    old_cred = override_creds(deputy->cred);
+
+    uptr = task_pt_regs(deputy)->sp - 8192 - MATTX_CTL_MAX;
+    if (size && copy_to_user((void __user *)uptr, buf, size))
+        goto out;
+
+    memset(&regs, 0, sizeof(regs));
+    regs.di = req->fd;
+    regs.si = req->cmd;
+    regs.dx = size ? uptr : req->arg;
+    ret = real_sys_fcntl(&regs);
+    if (ret == -ERESTARTSYS)
+        ret = -EINTR;
+    // F_GETOWN may return a negative process group: the out_len test comes first
+    if (req->out_len && ret >= 0 && copy_from_user(buf, (void __user *)uptr, req->out_len))
+        ret = -EFAULT;
+
+out:
+    current->files = old_files;
+    revert_creds(old_cred);
+    kthread_unuse_mm(mm);
+    mutex_unlock(mattx_deputy_scratch_mutex(deputy));
+    return ret;
+}
+
+static void mattx_fcntl_kworker(struct work_struct *work)
+{
+    struct mattx_fcntl_kworker_ctx *ctx = container_of(work, struct mattx_fcntl_kworker_ctx, work);
+    struct mattx_sys_fcntl_req *req = &ctx->req;
+    struct task_struct *deputy = mattx_deputy_get(req->orig_pid);
+    struct mm_struct *mm = deputy ? get_task_mm(deputy) : NULL;
+    u32 size = max(req->in_len, req->out_len);
+    void *buf = size ? kzalloc(size, GFP_KERNEL) : NULL;
+    int res = -ESRCH;
+
+    if (size && !buf) {
+        res = -ENOMEM;
+    } else if (mm && !(READ_ONCE(deputy->flags) & PF_EXITING) && real_sys_fcntl) {
+        if (req->in_len)
+            memcpy(buf, req->data, req->in_len);
+        res = mattx_deputy_fcntl(deputy, mm, req, buf);
+    }
+    if (mm) mmput(mm);
+    if (deputy) put_task_struct(deputy);
+
+    mattx_dbg("[WORMHOLE] fcntl(FD %d, command %d) for PID %u: %d\n", req->fd, req->cmd, req->orig_pid, res);
+    mattx_fcntl_reply_send(ctx->target_node, req->orig_pid, req->req_id, res, buf, res >= 0 || !req->out_len ? req->out_len : 0);
+    kfree(buf);
+    kfree(ctx);
+}
+
+static void handle_sys_fcntl_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_fcntl_req *req = payload;
+    struct mattx_fcntl_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (req->in_len > MATTX_CTL_MAX || req->out_len > MATTX_CTL_MAX || hdr->length < sizeof(*req) + req->in_len) {
+        mattx_fcntl_reply_send(hdr->sender_id, req->orig_pid, req->req_id, -EINVAL, NULL, 0);
+        return;
+    }
+    ctx = kmalloc(sizeof(*ctx) + req->in_len, GFP_KERNEL);
+    if (!ctx) {
+        mattx_fcntl_reply_send(hdr->sender_id, req->orig_pid, req->req_id, -ENOMEM, NULL, 0);
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_fcntl_kworker);
+    ctx->target_node = hdr->sender_id;
+    memcpy(&ctx->req, req, sizeof(*req) + req->in_len);
+    schedule_work(&ctx->work);
+}
+
+static void handle_sys_fcntl_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_fcntl_reply *reply = payload;
+    size_t len;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    len = min_t(size_t, reply->out_len, hdr->length - sizeof(*reply));
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, len ? reply->data : NULL, len);
+}
+
+// --- THE DEPUTY HIJACK: IOCTL (0104) ---
+/*
+ * A kworker runs the call with the Deputy's memory, files and credentials. The exception are tcgetpgrp(), tcsetpgrp()
+ * and tcgetsid(): the tty layer only answers a task whose controlling terminal it is, so these three run as a task_work
+ * of the Deputy itself, which is frozen again right after. SIGCONT wakes a whole thread group, so this is done for a
+ * single-threaded Deputy only (ENOTTY otherwise).
+ */
+struct mattx_ioctl_ctx {
+    struct work_struct work;
+    struct callback_head cb;
+    int target_node;
+    struct mattx_sys_ioctl_req req;     // req.data[] is a flexible array: must stay the LAST member
+};
+
+static void mattx_ioctl_reply_send(int node, u32 orig_pid, u32 req_id, int res, int ifc_len, const void *data, size_t len)
+{
+    struct mattx_sys_ioctl_reply *reply = kzalloc(sizeof(*reply) + len, GFP_KERNEL);
+    struct mattx_link *link = READ_ONCE(cluster_map[node]);
+
+    if (!reply)
+        return;                 // the waiter stays interruptible
+    reply->orig_pid = orig_pid;
+    reply->error = res;
+    reply->req_id = req_id;
+    reply->ifc_len = ifc_len;
+    if (len)
+        memcpy(reply->data, data, len);
+    if (link)
+        mattx_comm_send(link, MATTX_MSG_SYS_IOCTL_REPLY, reply, sizeof(*reply) + len);
+    kfree(reply);
+}
+
+/*
+ * The call itself, with the Deputy's memory and files current. buf holds req->in_len bytes on entry and the result on
+ * return (*len bytes of it).
+ */
+static int mattx_ioctl_run(struct task_struct *deputy, struct mattx_sys_ioctl_req *req, void *buf, int *ifc_len, size_t *len)
+{
+    bool ifconf = req->cmd == SIOCGIFCONF;
+    u32 size = max(req->in_len, req->out_len);
+    unsigned long uptr = task_pt_regs(deputy)->sp - 8192 - MATTX_CTL_MAX - 64;
+    unsigned long list = uptr + 64;
+    struct pt_regs regs;
+    int ret;
+
+    if (ifconf) {
+        struct ifconf ifc = { .ifc_len = req->out_len };
+
+        ifc.ifc_buf = req->arg ? (void __user *)list : NULL;
+        if (copy_to_user((void __user *)uptr, &ifc, sizeof(ifc)))
+            return -EFAULT;
+    } else if (size && copy_to_user((void __user *)uptr, buf, size)) {
+        return -EFAULT;
+    }
+
+    memset(&regs, 0, sizeof(regs));
+    regs.di = req->fd;
+    regs.si = req->cmd;
+    regs.dx = (ifconf || size) ? uptr : req->arg;
+    ret = real_sys_ioctl(&regs);
+    if (ret < 0)
+        return ret;
+
+    if (ifconf) {
+        if (get_user(*ifc_len, &((struct ifconf __user *)uptr)->ifc_len))
+            return -EFAULT;
+        if (req->arg && *ifc_len > 0)
+            *len = min_t(u32, *ifc_len, req->out_len);
+        if (*len && copy_from_user(buf, (void __user *)list, *len))
+            return -EFAULT;
+    } else if (req->out_len) {
+        if (copy_from_user(buf, (void __user *)uptr, req->out_len))
+            return -EFAULT;
+        *len = req->out_len;
+    }
+    return ret;
+}
+
+static void mattx_ioctl_finish(struct mattx_ioctl_ctx *ctx, int res, int ifc_len, const void *buf, size_t len)
+{
+    mattx_dbg("[WORMHOLE] ioctl(FD %d, 0x%x) for PID %u: %d\n", ctx->req.fd, ctx->req.cmd, ctx->req.orig_pid, res);
+    mattx_ioctl_reply_send(ctx->target_node, ctx->req.orig_pid, ctx->req.req_id, res, ifc_len, buf, res >= 0 ? len : 0);
+    kfree(ctx);
+}
+
+// task_work of the Deputy: tcgetpgrp(), tcsetpgrp(), tcgetsid()
+static void mattx_ioctl_deputy_cb(struct callback_head *cb)
+{
+    struct mattx_ioctl_ctx *ctx = container_of(cb, struct mattx_ioctl_ctx, cb);
+    int val = 0, ifc_len = 0, res;
+    size_t len = 0;
+
     if (mattx_deputy_dying()) {
-        mattx_fio_fail(ctx, -ESRCH);
-        kfree(ctx);
+        mattx_ioctl_finish(ctx, -ESRCH, 0, NULL, 0);
         return;                 // no SIGSTOP: this thread is on its way out
     }
-    struct pt_regs *task_regs = task_pt_regs(current);
-    struct pt_regs regs; int ret = -EFAULT;
-    struct mattx_sys_fcntl_reply reply; // Reused for ioctl
-
-    unsigned long user_ptr = task_regs->sp - 256 - 128; // 256 byte scratchpad below redzone
-
-    if (!ctx->has_ptr || copy_to_user((void __user *)user_ptr, ctx->data, 256) == 0) {
-        memset(&regs, 0, sizeof(regs));
-        regs.di = ctx->fd; regs.si = ctx->cmd; regs.dx = ctx->has_ptr ? user_ptr : ctx->arg;
-        
-        if (ctx->is_ioctl && real_sys_ioctl) ret = real_sys_ioctl(&regs);
-        else if (!ctx->is_ioctl && real_sys_fcntl) ret = real_sys_fcntl(&regs);
-    }
-
-    reply.orig_pid = ctx->orig_pid; reply.error = ret;
-    if (ctx->has_ptr) {
-        if (copy_from_user(reply.data, (void __user *)user_ptr, 256)) {
-            mattx_dbg("[HIJACK] Warning: Failed to read fcntl/ioctl data from user-space!\n");
-        }
-    }
-    
-    u32 msg_type = ctx->is_ioctl ? MATTX_MSG_SYS_IOCTL_REPLY : MATTX_MSG_SYS_FCNTL_REPLY;
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], msg_type, &reply, sizeof(reply));
-    
-    kfree(ctx);
-    send_sig(SIGSTOP, current, 0); // Let the kernel freeze us natively!
+    if (ctx->req.in_len)
+        memcpy(&val, ctx->req.data, ctx->req.in_len);
+    mutex_lock(mattx_deputy_scratch_mutex(current));
+    res = mattx_ioctl_run(current, &ctx->req, &val, &ifc_len, &len);
+    mutex_unlock(mattx_deputy_scratch_mutex(current));
+    if (res == -ERESTARTSYS)
+        res = -EIO;             // a background group asking for the terminal: never restarted here
+    mattx_ioctl_finish(ctx, res, ifc_len, &val, len);
+    send_sig(SIGSTOP, current, 0);      // freeze again
 }
 
-static void handle_sys_fcntl_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_fcntl_req *req = payload; struct task_struct *deputy = NULL;
-    rcu_read_lock(); deputy = pid_task(find_vpid(req->orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy) {
-        struct mattx_fio_ctx *ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
-        if (ctx) {
-            ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->cmd = req->cmd; ctx->arg = req->arg; ctx->has_ptr = req->has_ptr; memcpy(ctx->data, req->data, 256); ctx->target_node = hdr->sender_id; ctx->is_ioctl = false;
-            init_task_work(&ctx->cb, mattx_fio_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_fio_fail(ctx, -ESRCH); kfree(ctx); }
-        }
-        put_task_struct(deputy);
+static void mattx_ioctl_kworker(struct work_struct *work)
+{
+    struct mattx_ioctl_ctx *ctx = container_of(work, struct mattx_ioctl_ctx, work);
+    struct mattx_sys_ioctl_req *req = &ctx->req;
+    struct task_struct *deputy = mattx_deputy_get(req->orig_pid);
+    struct mm_struct *mm = deputy ? get_task_mm(deputy) : NULL;
+    u32 size = max(req->in_len, req->out_len);
+    void *buf = size ? kzalloc(size, GFP_KERNEL) : NULL;
+    int res = -ESRCH, ifc_len = 0;
+    size_t len = 0;
+
+    if (size && !buf) {
+        res = -ENOMEM;
+    } else if (mm && !(READ_ONCE(deputy->flags) & PF_EXITING) && real_sys_ioctl) {
+        const struct cred *old_cred;
+        struct files_struct *old_files;
+
+        if (req->in_len)
+            memcpy(buf, req->data, req->in_len);
+        mutex_lock(mattx_deputy_scratch_mutex(deputy));
+        kthread_use_mm(mm);
+        old_files = current->files;
+        current->files = deputy->files;
+        old_cred = override_creds(deputy->cred);
+        res = mattx_ioctl_run(deputy, req, buf, &ifc_len, &len);
+        current->files = old_files;
+        revert_creds(old_cred);
+        kthread_unuse_mm(mm);
+        mutex_unlock(mattx_deputy_scratch_mutex(deputy));
+        if (res == -ERESTARTSYS)
+            res = -EINTR;
     }
+    if (mm) mmput(mm);
+    if (deputy) put_task_struct(deputy);
+
+    mattx_ioctl_finish(ctx, res, ifc_len, buf, len);
+    kfree(buf);
 }
 
-static void handle_sys_ioctl_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_ioctl_req *req = payload; struct task_struct *deputy = NULL;
-    rcu_read_lock(); deputy = pid_task(find_vpid(req->orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy) {
-        struct mattx_fio_ctx *ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
-        if (ctx) {
-            ctx->orig_pid = req->orig_pid; ctx->fd = req->fd; ctx->cmd = req->cmd; ctx->arg = req->arg; ctx->has_ptr = req->has_ptr; memcpy(ctx->data, req->data, 256); ctx->target_node = hdr->sender_id; ctx->is_ioctl = true;
-            init_task_work(&ctx->cb, mattx_fio_cb);
-            if (!(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && !real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) { mattx_wake(deputy); } else { mattx_fio_fail(ctx, -ESRCH); kfree(ctx); }
-        }
-        put_task_struct(deputy);
+static void handle_sys_ioctl_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_ioctl_req *req = payload;
+    struct mattx_ioctl_ctx *ctx;
+    struct task_struct *deputy;
+    bool job_control;
+    int err = -ESRCH;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    job_control = req->cmd == TIOCGPGRP || req->cmd == TIOCSPGRP || req->cmd == TIOCGSID;
+    if (req->in_len > MATTX_CTL_MAX || req->out_len > MATTX_CTL_MAX || hdr->length < sizeof(*req) + req->in_len ||
+        (job_control && max(req->in_len, req->out_len) != sizeof(int))) {
+        mattx_ioctl_reply_send(hdr->sender_id, req->orig_pid, req->req_id, -EINVAL, 0, NULL, 0);
+        return;
     }
+    ctx = kmalloc(sizeof(*ctx) + req->in_len, GFP_KERNEL);
+    if (!ctx) {
+        mattx_ioctl_reply_send(hdr->sender_id, req->orig_pid, req->req_id, -ENOMEM, 0, NULL, 0);
+        return;
+    }
+    ctx->target_node = hdr->sender_id;
+    memcpy(&ctx->req, req, sizeof(*req) + req->in_len);
+
+    if (!job_control) {
+        INIT_WORK(&ctx->work, mattx_ioctl_kworker);
+        schedule_work(&ctx->work);
+        return;
+    }
+
+    deputy = mattx_deputy_get(req->orig_pid);
+    if (deputy && !(READ_ONCE(deputy->flags) & PF_EXITING) && real_task_work_add && real_sys_ioctl) {
+        if (!thread_group_empty(deputy)) {
+            mattx_dbg("[WORMHOLE] ioctl(0x%x): PID %u has more than one thread, its Deputy is not woken\n", req->cmd, req->orig_pid);
+            err = -ENOTTY;
+        } else {
+            init_task_work(&ctx->cb, mattx_ioctl_deputy_cb);
+            if (!real_task_work_add(deputy, &ctx->cb, TWA_SIGNAL)) {
+                mattx_wake(deputy);
+                put_task_struct(deputy);
+                return;
+            }
+        }
+    }
+    if (deputy) put_task_struct(deputy);
+    mattx_ioctl_finish(ctx, err, 0, NULL, 0);
 }
 
+static void handle_sys_ioctl_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_ioctl_reply *reply = payload;
+    size_t n;
 
-static void handle_sys_fio_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_fcntl_reply *reply = payload; // Reused for ioctl
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error;
-            guest_registry[i].rpc_read_buf = kmalloc(256, GFP_ATOMIC);
-            if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, reply->data, 256);
-            guest_registry[i].rpc_done = true;
-            if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq);
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    n = min_t(size_t, hdr->length - sizeof(*reply), MATTX_CTL_MAX);
+    // the ticket takes ifc_len and, right behind it, the bytes
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, &reply->ifc_len, sizeof(int) + n);
 }
-
 
 // --- STATFS ---
 struct mattx_statfs_kworker_ctx { struct work_struct work; struct mattx_sys_statfs_req req; int target_node; };
@@ -16471,9 +16701,9 @@ void mattx_fileio_init_handlers(void) {
     mattx_register_handler(MATTX_MSG_SYS_PRLIMIT64_REPLY, handle_sys_prlimit64_reply);
     mattx_register_handler(MATTX_MSG_SYS_PRCTL_REQ, handle_sys_prctl_req);
     mattx_register_handler(MATTX_MSG_SYS_PRCTL_REPLY, handle_sys_generic_int_reply); // Reusing the generic int reply!
-    mattx_register_handler(MATTX_MSG_SYS_FCNTL_REPLY, handle_sys_fio_reply);        // Reusing the sys fio reply for fnctl!
+    mattx_register_handler(MATTX_MSG_SYS_FCNTL_REPLY, handle_sys_fcntl_reply);
     mattx_register_handler(MATTX_MSG_SYS_FCNTL_REQ, handle_sys_fcntl_req);
-    mattx_register_handler(MATTX_MSG_SYS_IOCTL_REPLY, handle_sys_fio_reply);        // Reusing the sys fio reply for ioctl!
+    mattx_register_handler(MATTX_MSG_SYS_IOCTL_REPLY, handle_sys_ioctl_reply);
     mattx_register_handler(MATTX_MSG_SYS_IOCTL_REQ, handle_sys_ioctl_req);
     mattx_register_handler(MATTX_MSG_SYS_STATFS_REQ, handle_sys_statfs_req);
     mattx_register_handler(MATTX_MSG_SYS_STATFS_REPLY, handle_sys_statfs_reply);
