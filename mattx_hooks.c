@@ -8743,6 +8743,10 @@ static int ret_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs
     // or the application itself looking at rdi afterwards must see its own pointer, not NULL.
     if (data->sabotaged) task_pt_regs(current)->di = (unsigned long)data->buf;
 
+    // The entry hook left the call alone (no real_task_work_add, or not a Guest): nothing to proxy, and
+    // real_task_work_add may be NULL below.
+    if (!data->sabotaged) return 0;
+
     // By TGID, like the entry hook and the registry: a uname() from a non-leader thread of the Surrogate is sabotaged too,
     // and with a TID lookup it was never proxied (the application got -EFAULT for ever).
     if (!is_guest_process(current->tgid)) return 0;
