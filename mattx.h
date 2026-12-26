@@ -1904,9 +1904,6 @@ struct mattx_rpc_work {
     bool is_recvmsg;
     struct msghdr __user *msg_ptr;
 
-    // For UNAME
-    bool is_uname;
-    struct mattx_ticket *uname_t;   // legacy uname: its own ticket (req_id on the wire), so threads of one Surrogate do not share the per-guest slot
 
     // For PRLIMIT64
 
