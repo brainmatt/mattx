@@ -82,6 +82,7 @@ mattx_sys_fchdir_fn real_sys_fchdir = NULL;
 mattx_sys_getcwd_fn real_sys_getcwd = NULL;
 mattx_update_rlimit_cpu_fn real_update_rlimit_cpu = NULL;
 mattx_set_dumpable_fn real_set_dumpable = NULL;
+mattx_sys_mprotect_fn real_sys_mprotect = NULL;
 mattx_sys_faccessat2_fn real_sys_faccessat2 = NULL;
 mattx_sys_readlink_fn real_sys_readlink = NULL;
 mattx_sys_readlinkat_fn real_sys_readlinkat = NULL;
@@ -267,6 +268,13 @@ static void mattx_resolve_hidden_symbols(void) {
     if (register_kprobe(&kp) == 0) { 
         real_sys_close = (mattx_sys_close_fn)kp.addr; 
         unregister_kprobe(&kp); 
+    }
+
+    memset(&kp, 0, sizeof(kp));
+    kp.symbol_name = "__x64_sys_mprotect";
+    if (register_kprobe(&kp) == 0) {
+        real_sys_mprotect = (mattx_sys_mprotect_fn)kp.addr;
+        unregister_kprobe(&kp);
     }
 
     memset(&kp, 0, sizeof(kp));
@@ -2611,6 +2619,23 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
 }
 
 
+// 0112: true if a VMA of the Surrogate that is read-only now cannot hold anything the Deputy does not have
+static bool mattx_vma_unchanged(struct mm_struct *mm, const struct mattx_vma_info *v)
+{
+    struct vm_area_struct *vma;
+    bool unchanged;
+
+    if (v->is_shm)
+        return true;
+    if (!mm)
+        return false;
+    mmap_read_lock(mm);
+    vma = find_vma(mm, v->vm_start);
+    unchanged = vma && vma->vm_start <= v->vm_start && vma->vm_file && !vma->anon_vma;
+    mmap_read_unlock(mm);
+    return unchanged;
+}
+
 int mattx_send_vma_data(void) {
     int total_pages = 0;
     int sent_pages = 0;
@@ -2653,7 +2678,10 @@ int mattx_send_vma_data(void) {
         // silently leave the Deputy with stale/missing code and crash on
         // first use. Only truly-inert regions (no write, no exec -- e.g.
         // relocated .rodata/GOT/PLT) are safe to assume unchanged.
-        if (is_returning && !(vma_flags & (VM_WRITE | VM_EXEC))) {
+        // 0112: the protections are real now, so "read-only" says nothing about what happened before: an anonymous area
+        // may have been written and then locked. Only an untouched file mapping (and a DSM segment) stays here.
+        if (is_returning && !(vma_flags & (VM_WRITE | VM_EXEC)) &&
+            mattx_vma_unchanged(migrating_task->mm, &local_migration_req->vmas[i])) {
             mattx_dbg("[MIGRATE] -> Skipping VMA %d (Read-Only, non-exec during Return)\n", i);
             continue;
         }

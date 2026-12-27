@@ -2794,6 +2794,8 @@ typedef int (*mattx_update_rlimit_cpu_fn)(struct task_struct *task, unsigned lon
 extern mattx_update_rlimit_cpu_fn real_update_rlimit_cpu;       // 0105: not exported
 typedef void (*mattx_set_dumpable_fn)(struct mm_struct *mm, int value);
 extern mattx_set_dumpable_fn real_set_dumpable;                  // 0108: not exported
+typedef long (*mattx_sys_mprotect_fn)(const struct pt_regs *regs);
+extern mattx_sys_mprotect_fn real_sys_mprotect;                  // 0111
 
 typedef long (*mattx_sys_faccessat2_fn)(const struct pt_regs *regs);
 extern mattx_sys_faccessat2_fn real_sys_faccessat2;

@@ -22,6 +22,7 @@
  */
 
 #include "mattx.h"
+#include <linux/mman.h>
 #include <linux/sched/coredump.h>
 #include <linux/timekeeping.h> // For ktime_get_ns()
 
@@ -202,6 +203,25 @@ static void handle_migrate_req(struct mattx_link *link, struct mattx_header *hdr
     mig_in_enqueue(do_handle_migrate_req, link, hdr, payload);
 }
 
+/*
+ * 0112: true if an all-zero page arrives where zeros are already. It is then not written: a write would turn every
+ * untouched page of a large reservation (malloc arenas) into real memory. Reading maps the shared zero page only.
+ */
+static bool mattx_zero_already(struct task_struct *task, unsigned long addr, const void *data, u32 len)
+{
+    void *cur;
+    bool same;
+
+    if (!len || len > PAGE_SIZE || memchr_inv(data, 0, len))
+        return false;
+    cur = kmalloc(len, GFP_KERNEL);
+    if (!cur)
+        return false;
+    same = access_process_vm(task, addr, cur, len, FOLL_FORCE) == len && !memchr_inv(cur, 0, len);
+    kfree(cur);
+    return same;
+}
+
 static void handle_page_transfer(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     if (payload && pending_migration && hijacked_stub_task) {
         struct mattx_page_header *ph = (struct mattx_page_header *)payload;
@@ -254,7 +274,8 @@ static void handle_page_transfer(struct mattx_link *link, struct mattx_header *h
         }
 
         // Inject the memory!
-        res = access_process_vm(hijacked_stub_task, target_addr, data, ph->length, FOLL_WRITE | FOLL_FORCE);
+        res = mattx_zero_already(hijacked_stub_task, target_addr, data, ph->length) ? (int)ph->length :
+              access_process_vm(hijacked_stub_task, target_addr, data, ph->length, FOLL_WRITE | FOLL_FORCE);
         
         // Lock the memory back up!
         if (unprotect && mm) {
@@ -311,6 +332,91 @@ static void mattx_apply_dumpable(struct task_struct *task, const struct mattx_mi
 {
     if (req->state_count && req->dumpable <= 2 && real_set_dumpable && task->mm)
         real_set_dumpable(task->mm, req->dumpable);
+}
+
+/*
+ * 0111: mattx-stub creates the anonymous mappings read + write + execute so that the pages can be written into them.
+ * Once all pages are in, and before a thread runs, every mapping gets the protection it had at home. File mappings are
+ * created with their protection by the stub; shared memory segments are left to the DSM code.
+ */
+static void mattx_mprotect_mm(struct mm_struct *mm, unsigned long start, unsigned long len, unsigned long vm_flags)
+{
+    struct pt_regs regs = {};
+    long ret;
+
+    if (!real_sys_mprotect) {
+        printk_once(KERN_WARNING "MattX:[IMPORT] mprotect() cannot be resolved: memory protections are NOT restored\n");
+        return;
+    }
+    regs.di = start;
+    regs.si = len;
+    regs.dx = ((vm_flags & VM_READ) ? PROT_READ : 0) | ((vm_flags & VM_WRITE) ? PROT_WRITE : 0) |
+              ((vm_flags & VM_EXEC) ? PROT_EXEC : 0);
+    kthread_use_mm(mm);
+    ret = real_sys_mprotect(&regs);
+    kthread_unuse_mm(mm);
+    if (ret)
+        printk_ratelimited(KERN_WARNING "MattX:[IMPORT] mprotect(0x%lx, %lu, %lu) failed: %ld\n", start, len, regs.dx, ret);
+}
+
+static void mattx_apply_protections(struct task_struct *task, const struct mattx_migration_req *req)
+{
+    int i;
+
+    if (!task->mm)
+        return;
+    for (i = 0; i < req->vma_count; i++) {
+        const struct mattx_vma_info *v = &req->vmas[i];
+
+        if (v->is_shm || v->is_file || (v->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)) == (VM_READ | VM_WRITE | VM_EXEC))
+            continue;
+        mattx_mprotect_mm(task->mm, v->vm_start, v->vm_end - v->vm_start, v->vm_flags);
+        cond_resched();
+    }
+    mattx_dbg("[IMPORT] Memory protections of PID %d restored\n", task->pid);
+}
+
+/*
+ * 0112: the recall. The Deputy still has the protections it had when it left. Before the pages come back (final = false)
+ * its private mappings are opened for writing, so nothing is dropped on a PROT_NONE area; afterwards (final = true) they
+ * get the protections the Surrogate had. Shared and special mappings ([vdso], [vvar]) are not touched.
+ */
+static void mattx_deputy_protect(struct task_struct *deputy, const struct mattx_migration_req *req, bool final)
+{
+    struct mm_struct *mm = deputy->mm;
+    const unsigned long rwx = VM_READ | VM_WRITE | VM_EXEC;
+    int i;
+
+    if (!mm)
+        return;
+    for (i = 0; i < req->vma_count; i++) {
+        const struct mattx_vma_info *v = &req->vmas[i];
+        unsigned long addr = v->vm_start;
+
+        if (v->is_shm)
+            continue;
+        while (addr < v->vm_end) {
+            unsigned long start, end, flags, want;
+            struct vm_area_struct *vma;
+
+            mmap_read_lock(mm);
+            vma = find_vma(mm, addr);
+            if (!vma || vma->vm_start >= v->vm_end) {
+                mmap_read_unlock(mm);
+                break;
+            }
+            start = max(addr, vma->vm_start);
+            end = min_t(unsigned long, v->vm_end, vma->vm_end);
+            flags = vma->vm_flags;
+            mmap_read_unlock(mm);
+
+            want = final ? (v->vm_flags & rwx) : ((flags & rwx) | VM_READ | VM_WRITE);
+            if (!(flags & (VM_SHARED | VM_SPECIAL)) && (flags & rwx) != want)
+                mattx_mprotect_mm(mm, start, end - start, want);
+            addr = end;
+        }
+        cond_resched();
+    }
 }
 
 static void mattx_vdso_transplant_cb(struct callback_head *cb) {
@@ -513,6 +619,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
             hijacked_stub_task->mm->start_brk = pending_migration->start_brk;
             hijacked_stub_task->mm->brk = pending_migration->brk;
         }
+        mattx_apply_protections(hijacked_stub_task, pending_migration);   // 0111: all pages are in, no thread runs yet
         
         // 0065: a current mattx-stub has already done setresgid()/setresuid() itself (kernel set_user + ucounts +
         // commit_creds). Then the cred is right and is left alone; the swap below only runs for an old stub or when
@@ -1050,6 +1157,8 @@ static void do_handle_return_blueprint(struct mattx_link *link, struct mattx_hea
                 }
             }
 
+            mattx_deputy_protect(deputy, req, false);       // 0112: before any page arrives
+
             if (hijacked_stub_task) put_task_struct(hijacked_stub_task);
             hijacked_stub_task = deputy;
 
@@ -1195,6 +1304,8 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
             mattx_dbg("[RECALL] Deputy PID %d is stopped (waited %d ms), injecting its registers\n",
                       hijacked_stub_task->pid, (100 - stop_retries) * 10);
     }
+
+    mattx_deputy_protect(hijacked_stub_task, pending_migration, true);   // 0112: all pages are back
 
     // 0062: the Deputy's files go to the fd numbers the application uses (before anything looks at an fd number)
     // 0084: the epoll instances that moved away are rebuilt with the lists that came back, at the restored numbers
