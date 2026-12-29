@@ -1,5 +1,5 @@
 /*
- * protmove: the memory protections of a migrated process (MattX 0111 / 0112).
+ * protmove: the memory protections of a migrated process (MattX 0111 / 0112), guard pages (0113 / 0114).
  *
  *   bin/protmove [seconds=30]   migrate during the first countdown, recall during the second
  *
@@ -145,6 +145,36 @@ static void expect(const char *step, char *p, const char *want, int c)
     verdict(step, !strcmp(pm, want) && readable && got == c, why);
 }
 
+/* guard regions (Linux 6.13+): marks inside a mapping, /proc/self/maps does not show them */
+#ifndef MADV_GUARD_INSTALL
+#define MADV_GUARD_INSTALL 102
+#define MADV_GUARD_REMOVE 103
+#endif
+
+/* three read-write pages filled with 'k', optionally with a guard on the middle one */
+static char *three(int guarded)
+{
+    char *p = mmap(NULL, 3 * PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (p == MAP_FAILED)
+        die("mmap");
+    memset(p, 'k', 3 * PG);
+    if (guarded && madvise(p + PG, PG, MADV_GUARD_INSTALL))
+        die("madvise");
+    return p;
+}
+
+/* the middle page faults, both neighbours still have their content */
+static void expect_guard(const char *step, char *p)
+{
+    char a = 0, b = 0, why[96];
+    int faults = !can_read(p + PG + 100, NULL), sides = can_read(p + 100, &a) && can_read(p + 2 * PG + 100, &b);
+
+    snprintf(why, sizeof(why), "middle page %s, neighbours %s", faults ? "faults" : "can be read",
+             sides && a == 'k' && b == 'k' ? "good" : "bad");
+    verdict(step, faults && sides && a == 'k' && b == 'k', why);
+}
+
 /* a thread with its own malloc arena and a guard page below its stack */
 static sem_t go, done;
 static char *guard, *blocks[BLOCKS];
@@ -188,7 +218,8 @@ int main(int argc, char **argv)
     int secs = argc > 1 ? atoi(argv[1]) : 30, rwx_home, p[2], n;
     struct sigaction sa = { .sa_handler = on_segv };
     char *ro, *none, *rw, *rx, *noexec, *reserve, *to_ro, *to_none, *to_rw, *fresh;
-    char why[160];
+    char why[160], *gkeep = NULL, *gdrop = NULL, *gnew = NULL;
+    int guards;
     pthread_t t;
     long r;
 
@@ -204,6 +235,19 @@ int main(int argc, char **argv)
     to_ro = page('g', PROT_READ | PROT_WRITE);
     to_none = page('h', PROT_READ | PROT_WRITE);
     to_rw = page('i', PROT_READ);
+    {
+        char *probe = three(0);
+
+        guards = !madvise(probe + PG, PG, MADV_GUARD_INSTALL);
+        munmap(probe, 3 * PG);
+    }
+    if (guards) {
+        gkeep = three(1);
+        gdrop = three(1);
+        gnew = three(0);
+    } else {
+        printf("SKIP  this kernel has no guard regions, their steps are left out\n");
+    }
     sem_init(&go, 0, 0);
     sem_init(&done, 0, 0);
     if (pthread_create(&t, NULL, arena_thread, NULL))
@@ -232,6 +276,17 @@ int main(int argc, char **argv)
     r = syscall(SYS_fstatfs, p[0], ro) < 0 ? -errno : 0;
     snprintf(why, sizeof(why), "%ld", r);
     verdict("away: a system call cannot write into a read-only page", r == -EFAULT, why);
+
+    if (guards) {
+        expect_guard("away: a guard region set at home", gkeep);
+        n = !madvise(gdrop + PG, PG, MADV_GUARD_REMOVE) && can_write(gdrop + PG + 100);
+        if (n)
+            gdrop[PG + 100] = 'R';
+        verdict("away: a guard region can be removed", n, "the page still faults");
+        r = madvise(gnew + PG, PG, MADV_GUARD_INSTALL) ? -errno : 0;
+        snprintf(why, sizeof(why), "madvise %ld", r);
+        verdict("away: a new guard region works", !r && !can_read(gnew + PG + 100, NULL), why);
+    }
 
     /* changes made away */
     n = !mprotect(reserve, PG, PROT_READ | PROT_WRITE);
@@ -271,6 +326,16 @@ int main(int argc, char **argv)
     expect("home again: a page mapped away", fresh, "r--", 'j');
     snprintf(why, sizeof(why), "%d of %d good", blocks_good(), BLOCKS);
     verdict("home again: the data in the thread's malloc arena", blocks_good() == BLOCKS, why);
+    verdict("home again: the guard page of the thread stack faults", !can_read(guard, NULL), perms(guard));
+    if (guards) {
+        char c = 0;
+
+        expect_guard("home again: the guard region set at home", gkeep);
+        n = can_read(gdrop + PG + 100, &c);
+        snprintf(why, sizeof(why), "%s", n ? "wrong content" : "the page faults");
+        verdict("home again: the removed guard region stays removed, data kept", n && c == 'R', why);
+        expect_guard("home again: the guard region set away", gnew);
+    }
     n = rwx_mappings();
     snprintf(why, sizeof(why), "%d now, %d before", n, rwx_home);
     verdict("home again: no new writable + executable memory", n == rwx_home, why);

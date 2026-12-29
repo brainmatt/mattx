@@ -350,6 +350,7 @@ enum mattx_msg_type {
     MATTX_MSG_POLL_ARM,       // 0078: Surrogate -> home: watch a proxied file for bits not yet known
     MATTX_MSG_POLL_EVENT,     // 0078: home -> Surrogate: the watched file shows these bits
     MATTX_MSG_POLL_DISARM,    // 0078: Surrogate -> home: the proxy FD is gone
+    MATTX_MSG_GUARD_PAGE,     // 0113: a page of the migration that is a guard region (struct mattx_page_header, no data)
 };
 
 struct mattx_header {
@@ -2796,6 +2797,12 @@ typedef void (*mattx_set_dumpable_fn)(struct mm_struct *mm, int value);
 extern mattx_set_dumpable_fn real_set_dumpable;                  // 0108: not exported
 typedef long (*mattx_sys_mprotect_fn)(const struct pt_regs *regs);
 extern mattx_sys_mprotect_fn real_sys_mprotect;                  // 0111
+typedef long (*mattx_sys_madvise_fn)(const struct pt_regs *regs);
+extern mattx_sys_madvise_fn real_sys_madvise;                    // 0113
+#ifndef MADV_GUARD_INSTALL                                       // Linux 6.13+
+#define MADV_GUARD_INSTALL 102
+#define MADV_GUARD_REMOVE 103
+#endif
 
 typedef long (*mattx_sys_faccessat2_fn)(const struct pt_regs *regs);
 extern mattx_sys_faccessat2_fn real_sys_faccessat2;

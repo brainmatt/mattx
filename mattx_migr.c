@@ -83,6 +83,7 @@ mattx_sys_getcwd_fn real_sys_getcwd = NULL;
 mattx_update_rlimit_cpu_fn real_update_rlimit_cpu = NULL;
 mattx_set_dumpable_fn real_set_dumpable = NULL;
 mattx_sys_mprotect_fn real_sys_mprotect = NULL;
+mattx_sys_madvise_fn real_sys_madvise = NULL;
 mattx_sys_faccessat2_fn real_sys_faccessat2 = NULL;
 mattx_sys_readlink_fn real_sys_readlink = NULL;
 mattx_sys_readlinkat_fn real_sys_readlinkat = NULL;
@@ -268,6 +269,13 @@ static void mattx_resolve_hidden_symbols(void) {
     if (register_kprobe(&kp) == 0) { 
         real_sys_close = (mattx_sys_close_fn)kp.addr; 
         unregister_kprobe(&kp); 
+    }
+
+    memset(&kp, 0, sizeof(kp));
+    kp.symbol_name = "__x64_sys_madvise";
+    if (register_kprobe(&kp) == 0) {
+        real_sys_madvise = (mattx_sys_madvise_fn)kp.addr;
+        unregister_kprobe(&kp);
     }
 
     memset(&kp, 0, sizeof(kp));
@@ -2636,6 +2644,25 @@ static bool mattx_vma_unchanged(struct mm_struct *mm, const struct mattx_vma_inf
     return unchanged;
 }
 
+/*
+ * 0113: a guard region (MADV_GUARD_INSTALL, e.g. the stack guards of glibc 2.42+) is a mark in the page table, not a
+ * mapping of its own, and it cannot be read. So an unreadable page of a readable anonymous mapping is reported as one.
+ */
+static bool mattx_is_guard_page(struct mm_struct *mm, unsigned long addr)
+{
+    struct vm_area_struct *vma;
+    bool guard;
+
+    if (!mm)
+        return false;
+    mmap_read_lock(mm);
+    vma = find_vma(mm, addr);
+    guard = vma && vma->vm_start <= addr && !vma->vm_file && (vma->vm_flags & VM_READ) &&
+            !(vma->vm_flags & (VM_SPECIAL | VM_HUGETLB | VM_UFFD_MISSING));
+    mmap_read_unlock(mm);
+    return guard;
+}
+
 int mattx_send_vma_data(void) {
     int total_pages = 0;
     int sent_pages = 0;
@@ -2759,6 +2786,12 @@ int mattx_send_vma_data(void) {
                 } else {
                     skipped_pages++;
                     last_progress = jiffies;    // nothing to send there, not a network problem
+                    if (mattx_is_guard_page(migrating_task->mm, curr)) {                          // 0113 / 0114
+                        struct mattx_page_header guard = { .absolute_addr = curr, .length = chunk_size };
+
+                        if (mattx_comm_send(cluster_map[migrating_target_node], MATTX_MSG_GUARD_PAGE, &guard, sizeof(guard)) < (int)sizeof(guard))
+                            network_errors++;
+                    }
                 }
                 kfree(page_buf);
             } else {

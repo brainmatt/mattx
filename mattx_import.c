@@ -82,6 +82,10 @@ static inline void mattx_rseq_resync(struct task_struct *t, const char *why) { }
 // Local state for the import pipeline
 static int injected_pages_count = 0;
 static int skipped_prot_none_pages = 0;
+// 0113: the guard regions of the migration that is coming in, put in place once all pages and protections are there
+#define MATTX_MAX_GUARDS 1024
+static struct { unsigned long start, len; } incoming_guards[MATTX_MAX_GUARDS];
+static int incoming_guard_count = 0;
 static char *stub_argv[] = { "/usr/local/bin/mattx-stub", NULL };
 static char *stub_envp[] = { "HOME=/", "PATH=/sbin:/bin:/usr/sbin:/usr/bin", NULL };
 
@@ -163,6 +167,7 @@ static void do_handle_migrate_req(struct mattx_link *link, struct mattx_header *
         pending_source_node = hdr->sender_id;
         injected_pages_count = 0;
         skipped_prot_none_pages = 0;
+        incoming_guard_count = 0;
 
         mattx_dbg("[IMPORT] Received Blueprint for PID %u. Saving to pending...\n", req->orig_pid);
         if (pending_migration) kvfree(pending_migration);
@@ -376,6 +381,40 @@ static void mattx_apply_protections(struct task_struct *task, const struct mattx
     mattx_dbg("[IMPORT] Memory protections of PID %d restored\n", task->pid);
 }
 
+static long mattx_madvise_mm(struct mm_struct *mm, unsigned long start, unsigned long len, int advice)
+{
+    struct pt_regs regs = {};
+    long ret;
+
+    if (!real_sys_madvise)
+        return -ENOSYS;
+    regs.di = start;
+    regs.si = len;
+    regs.dx = advice;
+    kthread_use_mm(mm);
+    ret = real_sys_madvise(&regs);
+    kthread_unuse_mm(mm);
+    return ret;
+}
+
+/* after the protections: a kernel without guard regions gets PROT_NONE, which faults the same way */
+static void mattx_apply_guards(struct task_struct *task)
+{
+    int i;
+
+    for (i = 0; task->mm && i < incoming_guard_count; i++) {
+        long ret = mattx_madvise_mm(task->mm, incoming_guards[i].start, incoming_guards[i].len, MADV_GUARD_INSTALL);
+
+        if (ret) {
+            mattx_dbg("[IMPORT] madvise(GUARD_INSTALL) at 0x%lx: %ld, using PROT_NONE\n", incoming_guards[i].start, ret);
+            mattx_mprotect_mm(task->mm, incoming_guards[i].start, incoming_guards[i].len, 0);
+        }
+    }
+    if (incoming_guard_count)
+        mattx_dbg("[IMPORT] %d guard regions restored for PID %d\n", incoming_guard_count, task->pid);
+    incoming_guard_count = 0;
+}
+
 /*
  * 0112: the recall. The Deputy still has the protections it had when it left. Before the pages come back (final = false)
  * its private mappings are opened for writing, so nothing is dropped on a PROT_NONE area; afterwards (final = true) they
@@ -398,6 +437,7 @@ static void mattx_deputy_protect(struct task_struct *deputy, const struct mattx_
         while (addr < v->vm_end) {
             unsigned long start, end, flags, want;
             struct vm_area_struct *vma;
+            bool anon;
 
             mmap_read_lock(mm);
             vma = find_vma(mm, addr);
@@ -408,7 +448,12 @@ static void mattx_deputy_protect(struct task_struct *deputy, const struct mattx_
             start = max(addr, vma->vm_start);
             end = min_t(unsigned long, v->vm_end, vma->vm_end);
             flags = vma->vm_flags;
+            anon = !vma->vm_file;
             mmap_read_unlock(mm);
+
+            // 0114: the Deputy's guard regions are from before it left: drop them, the Surrogate reports the current ones
+            if (!final && anon && !(flags & (VM_SHARED | VM_SPECIAL)))
+                mattx_madvise_mm(mm, start, end - start, MADV_GUARD_REMOVE);    // -EINVAL: no guard regions here
 
             want = final ? (v->vm_flags & rwx) : ((flags & rwx) | VM_READ | VM_WRITE);
             if (!(flags & (VM_SHARED | VM_SPECIAL)) && (flags & rwx) != want)
@@ -416,6 +461,25 @@ static void mattx_deputy_protect(struct task_struct *deputy, const struct mattx_
             addr = end;
         }
         cond_resched();
+    }
+}
+
+static void handle_guard_page(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_page_header *ph = payload;
+
+    if (!payload || hdr->length < sizeof(*ph) || !pending_migration || !hijacked_stub_task)
+        return;
+    if (incoming_guard_count &&
+        incoming_guards[incoming_guard_count - 1].start + incoming_guards[incoming_guard_count - 1].len == ph->absolute_addr) {
+        incoming_guards[incoming_guard_count - 1].len += ph->length;
+    } else if (incoming_guard_count < MATTX_MAX_GUARDS) {
+        incoming_guards[incoming_guard_count].start = ph->absolute_addr;
+        incoming_guards[incoming_guard_count].len = ph->length;
+        incoming_guard_count++;
+    } else {
+        printk_ratelimited(KERN_WARNING "MattX:[IMPORT] WARNING: more than %d guard regions, 0x%lx is NOT guarded\n",
+                           MATTX_MAX_GUARDS, (unsigned long)ph->absolute_addr);
     }
 }
 
@@ -620,6 +684,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
             hijacked_stub_task->mm->brk = pending_migration->brk;
         }
         mattx_apply_protections(hijacked_stub_task, pending_migration);   // 0111: all pages are in, no thread runs yet
+        mattx_apply_guards(hijacked_stub_task);                           // 0113
         
         // 0065: a current mattx-stub has already done setresgid()/setresuid() itself (kernel set_user + ucounts +
         // commit_creds). Then the cred is right and is left alone; the swap below only runs for an old stub or when
@@ -998,6 +1063,7 @@ static void do_handle_return_blueprint(struct mattx_link *link, struct mattx_hea
         pending_source_node = hdr->sender_id;
         injected_pages_count = 0;
         skipped_prot_none_pages = 0;        
+        incoming_guard_count = 0;
 
         if (pending_migration) kvfree(pending_migration);
         
@@ -1306,6 +1372,7 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
     }
 
     mattx_deputy_protect(hijacked_stub_task, pending_migration, true);   // 0112: all pages are back
+    mattx_apply_guards(hijacked_stub_task);                              // 0114
 
     // 0062: the Deputy's files go to the fd numbers the application uses (before anything looks at an fd number)
     // 0084: the epoll instances that moved away are rebuilt with the lists that came back, at the restored numbers
@@ -1520,6 +1587,7 @@ void mattx_import_init_handlers(void) {
         printk(KERN_WARNING "MattX: no workqueue for incoming migrations, they will not be serialised\n");
     mattx_register_handler(MATTX_MSG_MIGRATE_REQ, handle_migrate_req);
     mattx_register_handler(MATTX_MSG_PAGE_TRANSFER, handle_page_transfer);
+    mattx_register_handler(MATTX_MSG_GUARD_PAGE, handle_guard_page);
     mattx_register_handler(MATTX_MSG_MIGRATE_DONE, handle_migrate_done);
     mattx_register_handler(MATTX_MSG_RETURN_BLUEPRINT, handle_return_blueprint);
     mattx_register_handler(MATTX_MSG_RETURN_DONE, handle_return_done);
