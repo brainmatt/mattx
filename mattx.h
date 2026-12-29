@@ -1972,6 +1972,15 @@ struct mattx_own_range {
     unsigned long end;
 };
 
+// 0115: a file mapping the stub made for the forward blueprint: the Deputy still has exactly this one
+struct mattx_file_range {
+    unsigned long start;
+    unsigned long end;
+    unsigned long pgoff;
+    dev_t dev;
+    unsigned long ino;
+};
+
 struct mattx_guest_info {
     pid_t local_pid;
     u32 orig_pid;
@@ -1995,6 +2004,11 @@ struct mattx_guest_info {
     // remove_guest_process(). They are the ranges the return blueprint must NOT carry: they are not the app's memory.
     struct mattx_own_range *own_ranges;
     int own_count;
+
+    // 0115: the file mappings the stub made at import (kmalloc'd), freed in remove_guest_process(). Only these may be
+    // left out of the return pump: a file mapped later, on this node, is not known to the Deputy.
+    struct mattx_file_range *file_ranges;
+    int file_range_count;
 
     // The real wait status of the Surrogate: the raw status word do_group_exit() takes ((code & 0xff) << 8 for
     // exit_group(), the signal number (| 0x80: core) for a death by signal), recorded by the do_group_exit kprobe
@@ -2956,6 +2970,8 @@ int mattx_own_ranges_collect(struct task_struct *stub, const struct mattx_migrat
                              struct mattx_own_range *out, int cap);
 void mattx_guest_set_own_ranges(pid_t local_pid, struct mattx_own_range *ranges, int n);
 int mattx_guest_copy_own_ranges(pid_t local_pid, struct mattx_own_range *dst, int cap);
+void mattx_guest_record_file_maps(struct task_struct *stub, const struct mattx_migration_req *bp);
+bool mattx_guest_has_file_map(pid_t local_pid, const struct vm_area_struct *vma);
 
 // DSM mapping tables of a Surrogate (mattx_guest.c): sized by the segment, freed outside the spinlocks
 int mattx_dsm_map_init(struct mattx_dsm_mapping *m, unsigned long base, u32 shmid, unsigned long size);

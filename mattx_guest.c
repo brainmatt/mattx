@@ -485,6 +485,90 @@ int mattx_guest_copy_own_ranges(pid_t local_pid, struct mattx_own_range *dst, in
     return n;
 }
 
+/* 0115: called right after the stub has built the blueprint, before the app runs */
+void mattx_guest_record_file_maps(struct task_struct *stub, const struct mattx_migration_req *bp)
+{
+    struct mattx_file_range *r, *old = NULL;
+    struct mm_struct *mm;
+    int i, n = 0, want = 0;
+
+    for (i = 0; i < bp->vma_count; i++)
+        want += !!bp->vmas[i].is_file;
+    if (!want)
+        return;
+    r = kmalloc_array(want, sizeof(*r), GFP_KERNEL);
+    mm = r ? get_task_mm(stub) : NULL;
+    if (!mm) {
+        // not fatal: without the list the return pump sends these mappings too
+        printk(KERN_WARNING "MattX:[IMPORT] the file mappings of PID %d are not recorded\n", stub->pid);
+        kfree(r);
+        return;
+    }
+    mmap_read_lock(mm);
+    for (i = 0; i < bp->vma_count && n < want; i++) {
+        unsigned long start = bp->vmas[i].vm_start;
+        struct vm_area_struct *vma;
+
+        if (!bp->vmas[i].is_file)
+            continue;
+        vma = find_vma(mm, start);
+        if (!vma || vma->vm_start > start || !vma->vm_file)
+            continue;
+        r[n].start = start;
+        r[n].end = bp->vmas[i].vm_end;
+        r[n].pgoff = vma->vm_pgoff + ((start - vma->vm_start) >> PAGE_SHIFT);
+        r[n].dev = file_inode(vma->vm_file)->i_sb->s_dev;
+        r[n].ino = file_inode(vma->vm_file)->i_ino;
+        n++;
+    }
+    mmap_read_unlock(mm);
+    mmput(mm);
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == stub->pid) {
+            old = guest_registry[i].file_ranges;
+            guest_registry[i].file_ranges = r;
+            guest_registry[i].file_range_count = n;
+            r = NULL;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+    kfree(old);
+    kfree(r);
+    mattx_dbg("[IMPORT] 0115: %d file mappings of PID %d recorded\n", n, stub->pid);
+}
+
+/* 0115: is this whole VMA made of file mappings the stub created (same file, same offsets)? */
+bool mattx_guest_has_file_map(pid_t local_pid, const struct vm_area_struct *vma)
+{
+    unsigned long at = vma->vm_start;
+    dev_t dev = file_inode(vma->vm_file)->i_sb->s_dev;
+    unsigned long ino = file_inode(vma->vm_file)->i_ino;
+    int i, k;
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid != local_pid)
+            continue;
+        for (k = 0; at < vma->vm_end && k < guest_registry[i].file_range_count; ) {
+            const struct mattx_file_range *r = &guest_registry[i].file_ranges[k];
+
+            if (r->start <= at && at < r->end && r->dev == dev && r->ino == ino &&
+                r->pgoff + ((at - r->start) >> PAGE_SHIFT) == vma->vm_pgoff + ((at - vma->vm_start) >> PAGE_SHIFT)) {
+                at = r->end;    // covered up to here: look for what follows
+                k = 0;
+                continue;
+            }
+            k++;
+        }
+        break;
+    }
+    spin_unlock(&guest_lock);
+    return at >= vma->vm_end;
+}
+
 void add_guest_process(pid_t local_pid, u32 orig_pid, int home_node) {
     spin_lock(&guest_lock);
     if (guest_count < MAX_GUESTS) {
@@ -500,6 +584,8 @@ void add_guest_process(pid_t local_pid, u32 orig_pid, int home_node) {
         guest_registry[guest_count].zombie_since = 0;
         guest_registry[guest_count].own_ranges = NULL;      // 0046b: recorded by mattx_guest_set_own_ranges()
         guest_registry[guest_count].own_count = 0;
+        guest_registry[guest_count].file_ranges = NULL;     // 0115: recorded by mattx_guest_record_file_maps()
+        guest_registry[guest_count].file_range_count = 0;
         guest_registry[guest_count].rpc_wq = NULL;
         guest_registry[guest_count].rpc_done = false;
         guest_registry[guest_count].rpc_read_buf = NULL;
@@ -530,6 +616,7 @@ void remove_guest_process(int index) {
         mattx_dsm_map_put(&guest_registry[index].dsm_map[d]);
     kfree(guest_registry[index].dsm_map);
     kfree(guest_registry[index].own_ranges);        // 0046b
+    kfree(guest_registry[index].file_ranges);       // 0115
     mattx_ep_forget(guest_registry[index].orig_pid, guest_registry[index].home_node);   // 0084
 
     guest_registry[index] = guest_registry[guest_count - 1];

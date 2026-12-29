@@ -876,6 +876,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
         }
 
         add_guest_process(hijacked_stub_task->pid, pending_migration->orig_pid, pending_source_node);
+        mattx_guest_record_file_maps(hijacked_stub_task, pending_migration);    // 0115
 
         // --- 0046b (issue #85): THE STUB OWNS ITS MAPPINGS ---
         // Everything mapped in the stub that the blueprint did not carve (its libc, ld.so, libnl, heap, stack, dummy
@@ -1176,48 +1177,43 @@ static void do_handle_return_blueprint(struct mattx_link *link, struct mattx_hea
 
 
                     // --- THE DYNAMIC BRAIN CARVER (The Hole Carver Edition) ---
-                    bool needs_mapping = false;
-                    unsigned long carve_start = start;
-                    unsigned long carve_size = size;
+                    // 0116: one VMA of the Surrogate can span several of the Deputy (e.g. [vvar] + [vvar_vclock], one
+                    // anonymous area there). Map the gaps between them, never over one of them.
+                    unsigned long at = start, end = start + size;
 
-                    // The Hole Carver: Only carve exactly what is missing!
-                    mmap_read_lock(deputy->mm);
-                    struct vm_area_struct *vma = find_vma(deputy->mm, start);
+                    while (at < end) {
+                        unsigned long carve_start, carve_end;
 
-                    if (!vma || vma->vm_start >= start + size) {
-                        // Completely missing (e.g., new thread stack from VM2)
-                        needs_mapping = true;
-                    } else if (vma->vm_start > start) {
-                        // Missing at the beginning (e.g., stack grew down)
-                        needs_mapping = true;
-                        carve_size = vma->vm_start - start;
-                    } else if (vma->vm_end < start + size) {
-                        // Missing at the end (e.g., heap grew up)
-                        needs_mapping = true;
-                        carve_start = vma->vm_end;
-                        carve_size = (start + size) - vma->vm_end;
-                    }
-                    mmap_read_unlock(deputy->mm);
+                        mmap_read_lock(deputy->mm);
+                        struct vm_area_struct *vma = find_vma(deputy->mm, at);
+                        if (vma && vma->vm_start <= at) {       // the Deputy has this part
+                            at = vma->vm_end;
+                            mmap_read_unlock(deputy->mm);
+                            continue;
+                        }
+                        carve_start = at;
+                        carve_end = vma ? min(vma->vm_start, end) : end;
+                        mmap_read_unlock(deputy->mm);
+                        at = carve_end;
 
-                    if (needs_mapping) {
-                        mattx_dbg("[RECALL] Carving missing memory hole: 0x%lx (Size: %lu)\n", carve_start, carve_size);
-                        
+                        mattx_dbg("[RECALL] Carving missing memory hole: 0x%lx (Size: %lu)\n", carve_start, carve_end - carve_start);
+
                         kthread_use_mm(deputy->mm);
-                        
+
                         // Dynamically translate VM_FLAGS to PROT_FLAGS to allow VMA merging!
                         unsigned long prot = 0;
                         if (flags & 0x00000001) prot |= PROT_READ;  // VM_READ
                         if (flags & 0x00000002) prot |= PROT_WRITE; // VM_WRITE
                         if (flags & 0x00000004) prot |= PROT_EXEC;  // VM_EXEC
-                        
+
                         unsigned long map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
                         if (flags & 0x0100) map_flags |= MAP_GROWSDOWN; // Stack protector
-                        
-                        unsigned long ret = vm_mmap(NULL, carve_start, carve_size, prot, map_flags, 0);
+
+                        unsigned long ret = vm_mmap(NULL, carve_start, carve_end - carve_start, prot, map_flags, 0);
                         if (IS_ERR_VALUE(ret)) {
                             printk(KERN_ERR "MattX:[RECALL] FATAL: Failed to carve memory at 0x%lx (err: %ld)\n", carve_start, ret);
                         }
-                        
+
                         kthread_unuse_mm(deputy->mm);
                     }
                 }

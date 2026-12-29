@@ -2627,9 +2627,11 @@ static void mattx_do_capture_and_return_state(struct task_struct *task, u32 orig
 }
 
 
-// 0112: true if a VMA of the Surrogate that is read-only now cannot hold anything the Deputy does not have
-static bool mattx_vma_unchanged(struct mm_struct *mm, const struct mattx_vma_info *v)
+// 0112 / 0115: true if a VMA of the Surrogate that is read-only now cannot hold anything the Deputy does not have:
+// an untouched file mapping that came with the process. A file mapped on this node (a dlopen()ed library) did not.
+static bool mattx_vma_unchanged(struct task_struct *task, const struct mattx_vma_info *v)
 {
+    struct mm_struct *mm = task->mm;
     struct vm_area_struct *vma;
     bool unchanged;
 
@@ -2639,7 +2641,8 @@ static bool mattx_vma_unchanged(struct mm_struct *mm, const struct mattx_vma_inf
         return false;
     mmap_read_lock(mm);
     vma = find_vma(mm, v->vm_start);
-    unchanged = vma && vma->vm_start <= v->vm_start && vma->vm_file && !vma->anon_vma;
+    unchanged = vma && vma->vm_start <= v->vm_start && vma->vm_file && !vma->anon_vma &&
+                mattx_guest_has_file_map(task->pid, vma);
     mmap_read_unlock(mm);
     return unchanged;
 }
@@ -2706,9 +2709,10 @@ int mattx_send_vma_data(void) {
         // first use. Only truly-inert regions (no write, no exec -- e.g.
         // relocated .rodata/GOT/PLT) are safe to assume unchanged.
         // 0112: the protections are real now, so "read-only" says nothing about what happened before: an anonymous area
-        // may have been written and then locked. Only an untouched file mapping (and a DSM segment) stays here.
+        // may have been written and then locked. Only an untouched file mapping that came with the process (0115) and a
+        // DSM segment stay here.
         if (is_returning && !(vma_flags & (VM_WRITE | VM_EXEC)) &&
-            mattx_vma_unchanged(migrating_task->mm, &local_migration_req->vmas[i])) {
+            mattx_vma_unchanged(migrating_task, &local_migration_req->vmas[i])) {
             mattx_dbg("[MIGRATE] -> Skipping VMA %d (Read-Only, non-exec during Return)\n", i);
             continue;
         }
