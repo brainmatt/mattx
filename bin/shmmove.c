@@ -1,5 +1,5 @@
 /*
- * shmmove: shmget(), shmat(), shmctl() and shmdt() of a migrated process (MattX 0130 - 0133).
+ * shmmove: shmget(), shmat(), shmctl() and shmdt() of a migrated process (MattX 0130 - 0134).
  *
  *   bin/shmmove [seconds=30]   migrate the printed PID during the first countdown, recall it during the second
  *
@@ -396,6 +396,26 @@ int main(int argc, char **argv)
     }
     verdict("attach, IPC_RMID, both sides still see each other's writes", ok);
     verdict("after the last detach the removed segment is gone", id2 >= 0 && shmctl(id2, IPC_STAT, &ds) == -1);
+
+    /* the same with the removal before the first data access */
+    id2 = new_segment(IPC_PRIVATE, SIZE, IPC_CREAT | 0600);
+    q = id2 < 0 ? (void *)-1 : attach(id2, NULL, 0);
+    ok = q != (void *)-1;
+    if (ok) {
+        ok = ask(CMD_ATTACH, id2, NULL, NULL) && succeeds(shmctl(id2, IPC_RMID, NULL));
+        if (ok) {
+            strcpy(q, "first write");
+            ok = ask(CMD_SWAP, id2, "first write", "first answer") && reads(q + 4096, "first answer");
+            strcpy(q, "second write");
+            ok = ok && ask(CMD_SWAP, id2, "second write", "second answer") && reads(q + 4096, "second answer");
+            if (!ok)
+                snprintf(detail, sizeof(detail), "home and away see different data");
+        }
+        ask(CMD_DETACH, id2, NULL, NULL);
+        shmdt(q);
+    }
+    verdict("IPC_RMID before the first access, both sides see each other's writes",
+            ok && shmctl(id2, IPC_STAT, &ds) == -1);
 
     /* threads and speed */
     long bad = 0;

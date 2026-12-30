@@ -11581,23 +11581,6 @@ static int ret_handler_shmctl(struct kretprobe_instance *ri, struct pt_regs *reg
     int home_node;
     u32 orig_pid;
 
-    // --- NEW: THE GARBAGE COLLECTOR (VM1) ---
-    // If ANY process (native, Kworker, or guest) successfully destroys a shared memory segment,
-    // we must remove it from the Global Directory to keep the Matrix Monitor clean!
-    if (regs->ax == 0 && data->cmd == IPC_RMID) {
-        spin_lock(&mattx_dsm_lock);
-        for (int d = 0; d < mattx_dsm_dir_cap; d++) {
-            if (mattx_global_dsm_dir[d].in_use && mattx_global_dsm_dir[d].shmid == data->shmid) {
-                // Only in_use is cleared here: this handler must not sleep, the sweeper thread frees the tables
-                mattx_global_dsm_dir[d].in_use = false;
-                mattx_dbg("[MESI_VM1] Garbage Collector: SHMID %d destroyed. Directory slot %d freed.\n", data->shmid, d);
-                break;
-            }
-        }
-        spin_unlock(&mattx_dsm_lock);
-    }
-    // ----------------------------------------
-
     if (!data->armed)
         return 0;
     task_pt_regs(current)->di = data->di;       // on every path: a restart needs the id

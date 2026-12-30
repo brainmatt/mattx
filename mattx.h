@@ -2098,6 +2098,7 @@ struct mattx_dsm_master_dir {
     // The tables have one entry per page of the segment (npages): there is no limit on the size of a segment
     unsigned long npages;               // DIV_ROUND_UP(segment size, PAGE_SIZE)
     unsigned long sweep_pos;            // where the native sweeper continues (it shoots down a few pages per round)
+    struct file *file;                  // a SYSV file of the segment (referenced): the entry lives while somebody maps it
     u8 *page_state;                     // Global state of the page
     u32 *page_owner_pid;                // PID of the EXCLUSIVE owner
 
@@ -2537,7 +2538,7 @@ struct mattx_dsm_master_dir *mattx_dsm_dir_lookup(u32 shmid, unsigned long page_
 u64 *mattx_dsm_mask(struct mattx_dsm_master_dir *dir, unsigned long page_idx);        // the sharers of a page; NULL: nobody
 u64 *mattx_dsm_mask_get(struct mattx_dsm_master_dir *dir, unsigned long page_idx);    // creates the mask; NULL: out of memory
 void mattx_dsm_mask_clear(struct mattx_dsm_master_dir *dir, unsigned long page_idx);  // nobody shares the page any more
-int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages);            // may sleep: NO lock held
+int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages, struct file *file); // may sleep: NO lock held
 void mattx_dsm_dir_reap(void);                                                        // may sleep: NO lock held
 void mattx_dsm_dir_exit(void);                                                        // module unload
 

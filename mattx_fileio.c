@@ -170,8 +170,11 @@ DEFINE_SPINLOCK(mattx_dsm_lock);
  */
 #define MATTX_DSM_MASK_WORDS (MAX_NODES / 64)
 
-// The tables of a segment; an entry that is not in_use may still hold some until the reaper frees them
+static bool mattx_dsm_pin_owner_exported(u32 pid);
+
+// The tables of a segment and its file reference, as taken out of a directory entry
 struct mattx_dsm_dir_tabs {
+    struct file *file;
     u8 *state;
     u32 *owner;
     struct xarray *masks;
@@ -191,6 +194,8 @@ static void mattx_dsm_tabs_release(struct mattx_dsm_dir_tabs *t)
     }
     kvfree(t->state);
     kvfree(t->owner);
+    if (t->file)
+        fput(t->file);
     memset(t, 0, sizeof(*t));
 }
 
@@ -200,6 +205,8 @@ static void mattx_dsm_dir_detach_tabs(struct mattx_dsm_master_dir *dir, struct m
     t->state = dir->page_state;
     t->owner = dir->page_owner_pid;
     t->masks = dir->page_shared_mask;
+    t->file = dir->file;
+    dir->file = NULL;
     dir->page_state = NULL;
     dir->page_owner_pid = NULL;
     dir->page_shared_mask = NULL;
@@ -251,15 +258,16 @@ void mattx_dsm_mask_clear(struct mattx_dsm_master_dir *dir, unsigned long page_i
     kfree(xa_erase(dir->page_shared_mask, page_idx));
 }
 
-// Registers a segment in the directory unless it is there already. May sleep: call it without any lock.
-int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages)
+// Registers a segment in the directory unless it is there already. @file is a SYSV file of the segment, the entry
+// takes its own reference. May sleep: call it without any lock.
+int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages, struct file *file)
 {
-    struct mattx_dsm_dir_tabs mine = { 0 }, stale = { 0 };
+    struct mattx_dsm_dir_tabs mine = { 0 };
     struct mattx_dsm_master_dir *grown = NULL, *old = NULL;
     int grown_cap = 0, slot = -1, ret = 0, d;
     bool known = false;
 
-    if (!npages)
+    if (!npages || !file)
         return -EINVAL;
 
     spin_lock(&mattx_dsm_lock);
@@ -282,6 +290,7 @@ int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages)
         goto out;
     }
     xa_init(mine.masks);
+    mine.file = get_file(file);
 
     for (;;) {
         int need = 0;
@@ -314,12 +323,12 @@ int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages)
         if (slot >= 0) {
             struct mattx_dsm_master_dir *dir = &mattx_global_dsm_dir[slot];
 
-            mattx_dsm_dir_detach_tabs(dir, &stale);     // a reaped-later leftover of the entry
             dir->in_use = true;
             dir->shmid = shmid;
             dir->home_pid = home_pid;
             dir->npages = npages;
             dir->sweep_pos = 0;
+            dir->file = mine.file;
             dir->page_state = mine.state;
             dir->page_owner_pid = mine.owner;
             dir->page_shared_mask = mine.masks;
@@ -348,35 +357,71 @@ int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages)
 out:
     kvfree(old);
     kvfree(grown);
-    mattx_dsm_tabs_release(&stale);
     mattx_dsm_tabs_release(&mine);      // unused if the segment was known or something failed
     return ret;
 }
 
-// Frees the tables of the entries that are not in use any more (a destroyed segment): the garbage collector of
-// the shmctl(IPC_RMID) kprobe only clears in_use, because it must not sleep. Called by the sweeper thread.
+// Does a remote process still own a page of the segment? Its Funeral Flush may be on the way. Under mattx_dsm_lock.
+static bool mattx_dsm_dir_remote_owner(struct mattx_dsm_master_dir *dir)
+{
+    unsigned long p;
+
+    for (p = 0; p < dir->npages; p++) {
+        // lock order: mattx_dsm_lock, then export_lock (nobody takes them the other way round)
+        if (dir->page_state[p] == MATTX_PAGE_EXCLUSIVE && dir->page_owner_pid[p] != 0 &&
+            mattx_dsm_pin_owner_exported(dir->page_owner_pid[p]))
+            return true;
+    }
+    return false;
+}
+
+/*
+ * THE GARBAGE COLLECTOR (VM1): frees the entries of the segments nobody maps any more. Called by the sweeper thread.
+ * shmctl(IPC_RMID) does not end a segment that is still attached, so the call itself says nothing: the mappings do.
+ * A remote process that has a segment attached has it attached through its Deputy, which therefore maps it.
+ * i_mmap_lock_read keeps a new mapping (and with it a new fetch) out between the look and the removal.
+ */
 void mattx_dsm_dir_reap(void)
 {
-    int rounds;
+    int d;
 
-    for (rounds = 0; rounds < 8; rounds++) {
+    for (d = 0; ; d++) {
         struct mattx_dsm_dir_tabs dead = { 0 };
-        int d;
+        struct file *f = NULL;
+        u32 shmid = 0;
 
         spin_lock(&mattx_dsm_lock);
-        for (d = 0; d < mattx_dsm_dir_cap; d++) {
-            struct mattx_dsm_master_dir *dir = &mattx_global_dsm_dir[d];
-
-            if (!dir->in_use && dir->page_state) {
-                mattx_dsm_dir_detach_tabs(dir, &dead);
-                break;
-            }
+        if (d >= mattx_dsm_dir_cap) {
+            spin_unlock(&mattx_dsm_lock);
+            return;
+        }
+        if (mattx_global_dsm_dir[d].in_use) {
+            f = get_file(mattx_global_dsm_dir[d].file);
+            shmid = mattx_global_dsm_dir[d].shmid;
         }
         spin_unlock(&mattx_dsm_lock);
+        if (!f)
+            continue;
 
-        if (!dead.state)
-            return;
-        mattx_dsm_tabs_release(&dead);
+        i_mmap_lock_read(f->f_mapping);
+        if (!mapping_mapped(f->f_mapping)) {
+            struct mattx_dsm_master_dir *dir;
+
+            spin_lock(&mattx_dsm_lock);
+            dir = &mattx_global_dsm_dir[d];
+            if (dir->in_use && dir->shmid == shmid && dir->file == f && !mattx_dsm_dir_remote_owner(dir)) {
+                dir->in_use = false;
+                mattx_dsm_dir_detach_tabs(dir, &dead);
+            }
+            spin_unlock(&mattx_dsm_lock);
+        }
+        i_mmap_unlock_read(f->f_mapping);
+        fput(f);
+
+        if (dead.state) {
+            mattx_dbg("[MESI_VM1] Garbage Collector: nobody maps SHMID %u any more. Directory slot %d freed.\n", shmid, d);
+            mattx_dsm_tabs_release(&dead);
+        }
     }
 }
 
@@ -10238,11 +10283,8 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
         mmap_read_unlock(deputy->mm); // DROP THE LOCK IMMEDIATELY!
 
         // THE PIN: the Data Bombs of the Funeral Flush must not depend on the mapping of the Deputy (see above)
-        if (seg_file) {
+        if (seg_file)
             mattx_dsm_pin_file(ctx->req.shmid, ctx->req.orig_pid, seg_file);
-            fput(seg_file);
-            seg_file = NULL;
-        }
 
         // 2. THE MESI SYNC & PUMP (Completely Lock-Free!)
         if (target_addr != 0) {
@@ -10358,7 +10400,7 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
                 struct mattx_dsm_master_dir *adir;
                 u64 *amask = NULL;
 
-                if (mattx_dsm_dir_register(ctx->req.shmid, ctx->req.orig_pid, seg_npages) != 0)
+                if (mattx_dsm_dir_register(ctx->req.shmid, ctx->req.orig_pid, seg_npages, seg_file) != 0)
                     mattx_dbg("[MESI_VM1] Could not register SHMID %u in the Global Directory\n", ctx->req.shmid);
 
                 spin_lock(&mattx_dsm_lock);
@@ -10419,7 +10461,7 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
                     u64 *mask = NULL;
 
                     // The directory of a segment is sized by the segment: registered once, outside the spinlock
-                    if (mattx_dsm_dir_register(ctx->req.shmid, ctx->req.orig_pid, seg_npages) != 0)
+                    if (mattx_dsm_dir_register(ctx->req.shmid, ctx->req.orig_pid, seg_npages, seg_file) != 0)
                         mattx_dbg("[MESI_VM1] Could not register SHMID %u in the Global Directory\n", ctx->req.shmid);
 
                     spin_lock(&mattx_dsm_lock);
@@ -10447,6 +10489,8 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
         }
         put_task_struct(deputy);
     }
+    if (seg_file)
+        fput(seg_file);
 
     reply->error = ret;
     mattx_dsm_chaos_delay(dsm_chaos_fetch_ms);
@@ -10772,7 +10816,7 @@ int mattx_dsm_sweeper_loop(void *data) {
 
         }
         
-        // Free the tables of the segments that were destroyed (the shmctl kprobe must not sleep: it only clears in_use)
+        // Free the directory entries of the segments nobody maps any more
         mattx_dsm_dir_reap();
 
         // Let go of the segment pins whose owner came home or died
