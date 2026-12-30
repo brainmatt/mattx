@@ -1749,15 +1749,18 @@ struct mattx_sys_readlinkat_reply {
     char data[]; 
 };
 
-struct mattx_sys_getdents64_req { 
-    u32 orig_pid; 
-    int fd; u32 count; 
+struct mattx_sys_getdents64_req {       // 0117
+    u32 orig_pid;
+    u32 req_id;
+    int fd; u32 count;
 };
 
-struct mattx_sys_getdents64_reply { 
-    u32 orig_pid; 
-    int error; 
-    char data[]; 
+struct mattx_sys_getdents64_reply {
+    u32 orig_pid;
+    u32 req_id;
+    int error;                          // bytes in data[] (linux_dirent64 records), or -errno
+    u32 pad;
+    char data[];
 };
 
 struct mattx_sys_pipe2_req { 
@@ -1917,11 +1920,6 @@ struct mattx_rpc_work {
     char meta_path[256];
     void __user *meta_buf_ptr;
 
-    // For GETDENTS64
-    bool is_getdents64;
-    int getdents64_fd;
-    u32 getdents64_count;
-    void __user *getdents64_dirp;
 
     // For PIPE2
     bool is_pipe2;

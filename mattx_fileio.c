@@ -37,6 +37,7 @@
 #include <linux/un.h>                 // 0093: struct sockaddr_un
 #include <linux/highmem.h> // Required for kmap_local_page
 #include <linux/pagemap.h> // Required for read_mapping_page
+#include <linux/dirent.h>  // 0117: struct linux_dirent64
 #include <linux/moduleparam.h>
 #include <linux/random.h>
 #include <asm/syscall.h>
@@ -8355,53 +8356,127 @@ static void handle_sys_readlinkat_reply(struct mattx_link *link, struct mattx_he
 
 
 
-// --- GETDENTS64 ---
+// --- GETDENTS64 (0117) ---
+// The directory is read with the kernel's iterate_dir() into a kernel buffer, with the Deputy's credentials: no syscall,
+// and nothing of the Deputy's memory is used (the old way wrote up to 32 KB over the frozen Deputy's stack).
 struct mattx_getdents64_kworker_ctx { struct work_struct work; struct mattx_sys_getdents64_req req; int target_node; };
+
+struct mattx_dents_ctx {
+    struct dir_context ctx;
+    char *buf;
+    u32 size;
+    u32 used;
+    struct linux_dirent64 *last;
+    int error;
+};
+
+// the records and d_off exactly as the native filldir64() makes them
+static bool mattx_dents_filldir(struct dir_context *ctx, const char *name, int namlen, loff_t offset, u64 ino,
+                                unsigned int d_type)
+{
+    struct mattx_dents_ctx *d = container_of(ctx, struct mattx_dents_ctx, ctx);
+    u32 reclen = ALIGN(offsetof(struct linux_dirent64, d_name) + namlen + 1, sizeof(u64));
+    struct linux_dirent64 *e;
+
+    if (namlen <= 0 || memchr(name, '/', namlen)) {
+        d->error = -EIO;
+        return false;
+    }
+    d->error = -EINVAL;         // only used if nothing fits
+    if (reclen > d->size - d->used)
+        return false;
+    if (d->last)
+        d->last->d_off = offset;
+    e = (struct linux_dirent64 *)(d->buf + d->used);
+    e->d_ino = ino;
+    e->d_reclen = reclen;
+    e->d_type = d_type & 0x0f;
+    memcpy(e->d_name, name, namlen);
+    e->d_name[namlen] = 0;
+    d->used += reclen;
+    d->last = e;
+    return true;
+}
+
 static void mattx_getdents64_kworker(struct work_struct *work) {
     struct mattx_getdents64_kworker_ctx *ctx = container_of(work, struct mattx_getdents64_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    int ret = -ENOSYS; 
-    size_t bufsiz = min_t(size_t, ctx->req.count, 32768);
-    void *out_buf = kmalloc(bufsiz, GFP_KERNEL);
-    struct task_struct *deputy = NULL;
+    u32 count = min_t(u32, ctx->req.count, 32768);
+    struct mattx_sys_getdents64_reply *reply;
+    struct mattx_dents_ctx d = { .ctx.actor = mattx_dents_filldir, .size = count };
+    struct task_struct *deputy;
+    struct file *file;
+    int ret = -ESRCH;
+    size_t len;
 
-    regs.di = ctx->req.fd; regs.dx = bufsiz;
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (real_sys_getdents64) ret = mattx_execute_as_deputy(deputy, real_sys_getdents64, &regs, NULL, 0, out_buf, bufsiz, 2, ctx->req.fd, 1);
+    reply = kvzalloc(sizeof(*reply) + count, GFP_KERNEL);       // zeroed: the padding of the records goes to the wire
+    if (!reply) {
+        struct mattx_sys_getdents64_reply nomem = { .orig_pid = ctx->req.orig_pid, .req_id = ctx->req.req_id, .error = -ENOMEM };
+
+        if (cluster_map[ctx->target_node])
+            mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_GETDENTS64_REPLY, &nomem, sizeof(nomem));
+        kfree(ctx);
+        return;
+    }
+    d.buf = reply->data;
+
+    deputy = mattx_deputy_get(ctx->req.orig_pid);
+    if (deputy && !(READ_ONCE(deputy->flags) & PF_EXITING)) {
+        ret = -EBADF;
+        file = mattx_get_remote_file(ctx->req.orig_pid, ctx->req.fd);
+        if (file) {
+            const struct cred *cred = get_task_cred(deputy);
+            const struct cred *old = override_creds(cred);
+
+            mutex_lock(&file->f_pos_lock);      // as fdget_pos(): threads share the position
+            ret = iterate_dir(file, &d.ctx);
+            if (ret >= 0)
+                ret = d.error;
+            if (d.last) {
+                d.last->d_off = d.ctx.pos;
+                ret = d.used;
+            }
+            mutex_unlock(&file->f_pos_lock);
+            revert_creds(old);
+            put_cred(cred);
+            fput(file);
+        }
+    }
     if (deputy) put_task_struct(deputy);
 
-    size_t copy_len = (ret > 0) ? ret : 0;
-    size_t reply_size = sizeof(struct mattx_sys_getdents64_reply) + copy_len;
-    struct mattx_sys_getdents64_reply *reply = kzalloc(reply_size, GFP_KERNEL);
-    if (reply) {
-        reply->orig_pid = ctx->req.orig_pid; reply->error = ret;
-        if (copy_len > 0 && out_buf) memcpy(reply->data, out_buf, copy_len);
-        if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_GETDENTS64_REPLY, reply, reply_size);
-        kfree(reply);
-    }
-    if (out_buf) kfree(out_buf); 
+    reply->orig_pid = ctx->req.orig_pid;
+    reply->req_id = ctx->req.req_id;
+    reply->error = ret;
+    len = sizeof(*reply) + (ret > 0 ? ret : 0);
+    mattx_dbg("[WORMHOLE] getdents64(fd %d, %u) for PID %u: %d\n", ctx->req.fd, count, ctx->req.orig_pid, ret);
+    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_GETDENTS64_REPLY, reply, len);
+    kvfree(reply);
     kfree(ctx);
 }
 
 static void handle_sys_getdents64_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_getdents64_req *req = payload; struct mattx_getdents64_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_getdents64_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
+    struct mattx_sys_getdents64_req *req = payload;
+    struct mattx_getdents64_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
+    if (!ctx) return;
+    INIT_WORK(&ctx->work, mattx_getdents64_kworker);
+    memcpy(&ctx->req, req, sizeof(*req));
+    ctx->target_node = hdr->sender_id;
+    schedule_work(&ctx->work);
 }
 
 static void handle_sys_getdents64_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_getdents64_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error; guest_registry[i].rpc_lseek_res = (reply->error > 0) ? reply->error : 0;
-            if (reply->error > 0) { 
-                guest_registry[i].rpc_read_buf = kmalloc(reply->error, GFP_ATOMIC); 
-                if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, reply->data, reply->error); 
-            }
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
-        }
-    }
-    spin_unlock(&guest_lock);
+    size_t len;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    len = hdr->length - sizeof(*reply);
+    if (reply->error > 0 && len != reply->error)
+        mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, -EIO, NULL, 0);
+    else
+        mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error,
+                              reply->error > 0 ? reply->data : NULL, reply->error > 0 ? len : 0);
 }
 
 

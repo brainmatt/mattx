@@ -342,9 +342,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
         struct mattx_sys_readlinkat_req req = { .orig_pid = rpc->orig_pid, .dfd = rpc->meta_dfd, .bufsiz = rpc->meta_bufsiz }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_READLINKAT_REQ, &req, sizeof(req));
 
-    } else if (rpc->is_getdents64) {
-        struct mattx_sys_getdents64_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->getdents64_fd, .count = min_t(u32, rpc->getdents64_count, 32768) };
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_GETDENTS64_REQ, &req, sizeof(req));
     } else if (rpc->is_pipe2) {
         struct mattx_sys_pipe2_req req = { .orig_pid = rpc->orig_pid, .flags = rpc->pipe2_flags, .req_id = 0 };   // 0066: req_id 0 = legacy
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_PIPE2_REQ, &req, sizeof(req));
@@ -825,27 +822,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 if (read_buf) kfree(read_buf);
                 if (regs) regs->ax = error;
 
-
-            // --- GETDENTS64 AWAKENING ---
-            } else if (rpc->is_getdents64) {
-                struct pt_regs *regs = task_pt_regs(surrogate); int error = -EINTR; void *read_buf = NULL; size_t datalen = 0;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) { error = guest_registry[i].rpc_fsync_res; datalen = guest_registry[i].rpc_lseek_res; read_buf = guest_registry[i].rpc_read_buf; }
-                        guest_registry[i].rpc_read_buf = NULL; break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                if (error >= 0 && read_buf && datalen > 0 && rpc->getdents64_dirp) {
-                    if (access_process_vm(surrogate, (unsigned long)rpc->getdents64_dirp, read_buf, datalen, FOLL_WRITE | FOLL_FORCE) != datalen) error = -EFAULT;
-                }
-                if (read_buf) {
-                    kfree(read_buf);
-                }
-                if (regs) {
-                    regs->ax = error;
-                }
 
             // --- PIPE2 AWAKENING (THE TWIN INJECTOR) ---
             } else if (rpc->is_pipe2) {
@@ -10042,43 +10018,129 @@ static int ret_handler_readlinkat(struct kretprobe_instance *ri, struct pt_regs 
 }
 
 
-// --- BATCH 2.3: GETDENTS64 ---
-struct getdents64_kretprobe_data { int fd; void __user *dirp; u32 count; bool is_ghost; int remote_fd; };
+/*
+ * getdents64() (0117): a directory that was open before the migration is a Ghost FD, only the Deputy's file knows its
+ * position. The call moves that position, so it is never restarted after the request has left: the thread waits for the
+ * real answer, and only a fatal signal ends the wait. The buffer is tested before the home node is asked.
+ */
+#define MATTX_GETDENTS_MAX 32768u
+struct getdents64_kretprobe_data { unsigned long di; unsigned long dirp; u32 count; int remote_fd; bool is_ghost; };
 static struct kretprobe getdents64_kprobe;
 
-static int entry_handler_getdents64(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct getdents64_kretprobe_data *data = (struct getdents64_kretprobe_data *)ri->data;
-        struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-        data->fd = (int)sys_regs->di; data->dirp = (void __user *)sys_regs->si; data->count = (u32)sys_regs->dx;
-        data->is_ghost = false;
-        if (data->fd >= 0) data->is_ghost = is_wormhole_fd(data->fd, &data->remote_fd);
-        if (data->is_ghost) sys_regs->di = -1; // Sabotage!
+struct mattx_getdents64_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int remote_fd;
+    u32 count;
+    void __user *dirp;
+};
+
+static void mattx_getdents64_tw_fn(struct callback_head *cb)
+{
+    struct mattx_getdents64_tw *tw = container_of(cb, struct mattx_getdents64_tw, cb);
+    struct pt_regs *regs = task_pt_regs(current);
+    struct mattx_sys_getdents64_req req = {};
+    struct mattx_ticket *t;
+    struct mattx_link *link;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current) || tw->home_node < 0 || tw->home_node >= MAX_NODES)
+        goto out;
+    link = READ_ONCE(cluster_map[tw->home_node]);
+    if (!link) {
+        ret = -EIO;
+        goto out;
     }
+    if (tw->count && fault_in_writeable((char __user *)tw->dirp, tw->count) == tw->count) {
+        ret = -EFAULT;          // nothing was asked, the directory position did not move
+        goto out;
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, tw->count);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req.orig_pid = tw->orig_pid;
+    req.req_id = t->req_id;
+    req.fd = tw->remote_fd;
+    req.count = tw->count;
+
+    mattx_dbg("[RPC] Thread %d: getdents64(remote fd %d, %u) as req %u, waiting...\n", current->pid, tw->remote_fd, tw->count, t->req_id);
+    if (mattx_comm_send(link, MATTX_MSG_SYS_GETDENTS64_REQ, &req, sizeof(req)) < 0) {
+        ret = -EIO;
+    } else if (mattx_ticket_wait_killable(t) == 0) {
+        ret = t->retval;
+        if (ret > 0) {
+            if (!t->data || t->data_len != ret)
+                ret = -EIO;
+            else if (copy_to_user(tw->dirp, t->data, ret))
+                ret = -EFAULT;
+        }
+    }
+    mattx_ticket_del(t);
+    mattx_dbg("[RPC] getdents64(remote fd %d) returned %ld (thread %d)\n", tw->remote_fd, ret, current->pid);
+out:
+    regs->ax = ret;
+    kfree(tw);
+}
+
+static int entry_handler_getdents64(struct kretprobe_instance *ri, struct pt_regs *regs) {
+    struct getdents64_kretprobe_data *data = (struct getdents64_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int local_fd = (int)sys_regs->di;
+
+    data->is_ghost = false;
+    if (!real_task_work_add || !is_guest_process(current->tgid))
+        return 0;
+    if (local_fd >= 0) data->is_ghost = is_wormhole_fd(local_fd, &data->remote_fd);
+    if (!data->is_ghost)
+        return 0;
+    mattx_dbg("[HOOK] getdents64: Intercepted Ghost FD %d (Remote: %d). Tunneling to VM1...\n", local_fd, data->remote_fd);
+    data->di = sys_regs->di;
+    data->dirp = sys_regs->si;
+    data->count = min_t(u32, (u32)sys_regs->dx, MATTX_GETDENTS_MAX);
+    sys_regs->di = -1; // Sabotage
     return 0;
 }
 
 static int ret_handler_getdents64(struct kretprobe_instance *ri, struct pt_regs *regs) {
     struct getdents64_kretprobe_data *data = (struct getdents64_kretprobe_data *)ri->data;
-    if (!is_guest_process(current->tgid) || !data->is_ghost) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
+    struct mattx_getdents64_tw *tw;
+    int home_node = -1; u32 orig_pid = 0; int i;
 
-    int home_node = -1; u32 orig_pid = 0;
+    if (!data->is_ghost)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // the fd register survives a syscall
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
+
     spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) { home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid; guest_registry[i].rpc_done = false; break; }
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == current->tgid) {
+            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
+            break;
+        }
     }
     spin_unlock(&guest_lock);
+    if (home_node == -1)
+        return 0;
 
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_getdents64 = true; rpc->getdents64_fd = data->remote_fd; 
-            rpc->getdents64_dirp = data->dirp; rpc->getdents64_count = data->count;
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_getdents64_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->remote_fd = data->remote_fd;
+    tw->count = data->count;
+    tw->dirp = (void __user *)data->dirp;
+    regs->ax = -EINTR;          // the task_work overwrites it with the real result
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
