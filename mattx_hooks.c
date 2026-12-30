@@ -55,13 +55,7 @@ static void mattx_rpc_worker(struct work_struct *work) {
     int i;
     int remote_fd = -1;
     
-    // STATX WORKER ---
-    if (rpc->is_statx) {
-        // req_id 0 (0063): legacy request, answered through the per-guest slot
-        struct mattx_sys_statx_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->remote_fd, .mask = rpc->mask, .flags = rpc->flags };
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_STATX_REQ, &req, sizeof(req));
-        
-    } else if (rpc->is_unlink) {
+    if (rpc->is_unlink) {
         struct mattx_sys_unlink_req req;
         memset(&req, 0, sizeof(req));
         req.orig_pid = rpc->orig_pid;
@@ -310,26 +304,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
         }
 
 
-    } else if (rpc->is_statfs) {
-        struct mattx_sys_statfs_req req = { .orig_pid = rpc->orig_pid }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_STATFS_REQ, &req, sizeof(req));
-    
-    } else if (rpc->is_newfstatat) {
-        struct mattx_sys_newfstatat_req req = { .orig_pid = rpc->orig_pid, .dfd = rpc->meta_dfd, .flags = rpc->meta_flags }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_NEWFSTATAT_REQ, &req, sizeof(req));
-    
-    } else if (rpc->is_faccessat2) {
-        struct mattx_sys_faccessat2_req req = { .orig_pid = rpc->orig_pid, .dfd = rpc->meta_dfd, .mode = rpc->meta_mode, .flags = rpc->meta_flags }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_FACCESSAT2_REQ, &req, sizeof(req));
-    
-    } else if (rpc->is_readlink) {
-        struct mattx_sys_readlink_req req = { .orig_pid = rpc->orig_pid, .bufsiz = rpc->meta_bufsiz }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_READLINK_REQ, &req, sizeof(req));
-    
-    } else if (rpc->is_readlinkat) {
-        struct mattx_sys_readlinkat_req req = { .orig_pid = rpc->orig_pid, .dfd = rpc->meta_dfd, .bufsiz = rpc->meta_bufsiz }; strscpy_pad(req.path, rpc->meta_path, sizeof(req.path));
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_READLINKAT_REQ, &req, sizeof(req));
-
     } else if (rpc->is_pipe2) {
         struct mattx_sys_pipe2_req req = { .orig_pid = rpc->orig_pid, .flags = rpc->pipe2_flags, .req_id = 0 };   // 0066: req_id 0 = legacy
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_PIPE2_REQ, &req, sizeof(req));
@@ -474,33 +448,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 mattx_dbg("[RPC] Migration initiated! Aborted RPC for Surrogate %d\n", rpc->local_pid);
 
             // NOW it is safe to apply the Illusion!
-            // --- STATX AWAKENING ---
-            } else if (rpc->is_statx) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR;
-                void *read_buf = NULL;
-
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) {
-                            error = guest_registry[i].rpc_fsync_res; 
-                            read_buf = guest_registry[i].rpc_statx_buf; 
-                        }
-                        guest_registry[i].rpc_statx_buf = NULL;
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                if (error == 0 && read_buf) {
-                    if (access_process_vm(surrogate, (unsigned long)rpc->statx_buffer, read_buf, sizeof(struct statx), FOLL_WRITE | FOLL_FORCE) != sizeof(struct statx)) {
-                        error = -EFAULT;
-                    }
-                }
-                if (read_buf) kfree(read_buf);
-                if (regs) regs->ax = error;
-
             // --- Group ALL FD-Operating Syscalls together! ---
             } else if (rpc->is_unlink || rpc->is_connect || rpc->is_bind || rpc->is_listen || rpc->is_sendto) {
                 struct pt_regs *regs = task_pt_regs(surrogate);
@@ -760,29 +707,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 
 
             // --- META AWAKENING ---
-            } else if (rpc->is_statfs || rpc->is_newfstatat || rpc->is_faccessat2 || rpc->is_readlink || rpc->is_readlinkat) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR; void *read_buf = NULL; size_t datalen = 0;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) { 
-                            error = guest_registry[i].rpc_fsync_res; 
-                            datalen = guest_registry[i].rpc_lseek_res; // Reused for datalen
-                            read_buf = guest_registry[i].rpc_read_buf; 
-                        }
-                        guest_registry[i].rpc_read_buf = NULL; break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                
-                if (error >= 0 && read_buf && datalen > 0 && rpc->meta_buf_ptr) {
-                    if (access_process_vm(surrogate, (unsigned long)rpc->meta_buf_ptr, read_buf, datalen, FOLL_WRITE | FOLL_FORCE) != datalen) error = -EFAULT;
-                }
-                if (read_buf) kfree(read_buf);
-                if (regs) regs->ax = error;
-
-
             // --- PIPE2 AWAKENING (THE TWIN INJECTOR) ---
             } else if (rpc->is_pipe2) {
                 struct pt_regs *regs = task_pt_regs(surrogate); int error = -EINTR; void *read_buf = NULL;
@@ -5750,46 +5674,10 @@ static int ret_handler_accept(struct kretprobe_instance *ri, struct pt_regs *reg
 }
 
 // --- FILE I/O KPROBES: LSEEK, FSYNC, STATX ---
-struct fileio_kretprobe_data { 
-    int fd; 
-    bool is_wormhole; 
-    loff_t offset; 
-    int whence; 
-    loff_t start; 
-    loff_t end; 
-    int datasync; 
-    u32 mask; 
-    int flags; 
-    void __user *buf; 
-};
-
 static struct kretprobe lseek_kprobe;
 static struct kretprobe fsync_kprobe;
 static struct kretprobe statx_kprobe;
 
-static int entry_handler_fileio(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    struct fileio_kretprobe_data *data = (struct fileio_kretprobe_data *)ri->data;
-    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-    data->is_wormhole = false;
-
-    // statx() of a Ghost fd (lseek and fsync have their own handlers below, 0124)
-    if (is_guest_process(current->tgid)) {
-        data->fd = (int)sys_regs->di;
-        if (data->fd >= 0) {
-            struct file *f = fget(data->fd);
-            if (f) {
-                if (f->f_op == &mattx_fops && !config_mattxfs_enabled) data->is_wormhole = true;
-                fput(f);        // 0083: local files and closed numbers are this kernel's business
-            }
-        }
-
-        if (data->is_wormhole) {
-            data->flags = (int)sys_regs->dx; data->mask = (u32)sys_regs->r10; data->buf = (void __user *)sys_regs->r8;
-            sys_regs->di = -1; // Sabotage!
-        }
-    }
-    return 0;
-}
 
 /*
  * fsync() (issue #67, P2): the sabotaged call ends in a task_work that runs when the syscall returns to user
@@ -5821,42 +5709,6 @@ out:
     regs->ax = ret;
     kfree(tw);
 }
-
-static int ret_handler_fileio(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    struct fileio_kretprobe_data *data = (struct fileio_kretprobe_data *)ri->data;
-    int home_node = -1; u32 orig_pid = 0;
-
-    if (!data->is_wormhole) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0; // THE ATOMIC SHIELD!
-
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) {
-            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false;
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
-
-    // statx: the old way, freeze the whole group and let the rpc worker poll the per-guest slot
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node; rpc->remote_fd = data->fd;
-            rpc->is_statx = true; rpc->mask = data->mask; rpc->flags = data->flags; rpc->statx_buffer = data->buf;
-
-            regs->ax = -EINTR;
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
-        }
-    }
-    return 0;
-}
-
-
-
 
 // --- LSEEK / FSYNC HOOKS (0124) ---
 /*
@@ -9656,61 +9508,212 @@ static int ret_handler_ioctl(struct kretprobe_instance *ri, struct pt_regs *regs
 // 4096 bytes (#74, #79).
 
 // --- BATCH 2.2: DEDICATED METADATA FETCHERS ---
+static struct kretprobe access_kprobe, faccessat_kprobe;
 static struct kretprobe statfs_kprobe, fstatfs_kprobe, newfstatat_kprobe, faccessat2_kprobe, readlink_kprobe, readlinkat_kprobe;
 
 
-struct statfs_kretprobe_data { const char __user *path; void __user *buf; bool is_hpc_fastpath; };
+// --- THE PATH CALLS OF KPROBE MODE (0125 - 0128): what their hooks share ---
+/*
+ * Recipe: the entry handler decides and sabotages the path (1: no pointer any kernel accepts, so the native call ends in
+ * EFAULT and touches nothing), the return handler restores the register and queues a task_work, which reads the path in
+ * full (PATH_MAX), sends one request on the thread's own ticket and writes the result.
+ */
+#define MATTX_SABOTAGED_PATH 1UL
 
-static int entry_handler_statfs(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct statfs_kretprobe_data *data = (struct statfs_kretprobe_data *)ri->data;
-        if (config_mattxfs_enabled) {   // MattXFS mode: the native syscall runs against the VFS (lookup/getattr/get_link), no second RPC through the old path
-            data->is_hpc_fastpath = true;   // bypass: nothing to do in the ret handler
-            return 0;
-        }
-        data->path = (const char __user *)SYSCALL_REGS(regs)->di; 
-        data->buf = (void __user *)SYSCALL_REGS(regs)->si;
-        
-        data->is_hpc_fastpath = false;
-        if (config_hpc_local_libs && data->path) {
-            char tmp_path[256] = {0};
-            if (strncpy_from_user(tmp_path, data->path, sizeof(tmp_path) - 1) > 0) {
-                if (is_hpc_local_lib(tmp_path)) data->is_hpc_fastpath = true;
-            }
-        }
-        if (!data->is_hpc_fastpath) SYSCALL_REGS(regs)->di = 0; // Sabotage
+/*
+ * Is this call the home node's? *dfd: in the caller's, out AT_FDCWD or the home number of a Ghost directory. A relative
+ * path below a directory of this node stays here, as do the local libraries (LOCAL_LIBS) and, with AT_EMPTY_PATH, a call
+ * on a descriptor itself (the file operations of a Ghost file answer it).
+ */
+static bool mattx_kpath_wanted(const char __user *upath, int *dfd, bool empty_ok, const char *call)
+{
+    char tmp[256] = {0};
+    long n = 0;
+    struct file *f;
+    bool ghost = false;
+
+    if (config_mattxfs_enabled || !real_task_work_add || !config_migrate_file_io || !is_guest_process(current->tgid))
+        return false;
+    if (!upath && !empty_ok)
+        return false;
+    if (upath) {
+        pagefault_disable();
+        n = strncpy_from_user(tmp, upath, sizeof(tmp) - 1);
+        pagefault_enable();
+        if (n < 0)
+            mattx_dbg("[HOOK] Warning: Failed to read path for %s!\n", call);
     }
+    if (n > 0 && config_hpc_local_libs && is_hpc_local_lib(tmp)) {
+        mattx_dbg("[HOOK] HPC Fast-Path: Executing %s('%s') locally.\n", call, tmp);
+        return false;
+    }
+    if (n > 0 && tmp[0] == '/') {       // absolute: the directory does not matter
+        *dfd = AT_FDCWD;
+        return true;
+    }
+    if (n == 0 && !empty_ok)
+        return false;                   // "": the kernel's ENOENT
+    if (*dfd == AT_FDCWD)
+        return true;
+    if (n == 0 && upath)
+        return false;                   // the descriptor itself
+    if (!upath)
+        return false;
+    f = *dfd >= 0 ? fget(*dfd) : NULL;
+    if (f) {
+        if (f->f_op == &mattx_fops && f->private_data) {
+            *dfd = ((struct mattx_fake_fd_info *)f->private_data)->remote_fd;
+            ghost = true;
+        }
+        fput(f);
+    }
+    return ghost;
+}
+
+static bool mattx_kpath_guest(u32 *orig_pid, int *home_node)
+{
+    bool found = false;
+    int i;
+
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid == current->tgid) {
+            *home_node = guest_registry[i].home_node;
+            *orig_pid = guest_registry[i].orig_pid;
+            found = true;
+            break;
+        }
+    }
+    spin_unlock(&guest_lock);
+    return found;
+}
+
+// The path into the request (in the task_work). Returns its length with the NUL or -errno
+static long mattx_kpath_copy(char *dst, const char __user *upath, bool empty_ok)
+{
+    long n;
+
+    if (!upath) {
+        dst[0] = '\0';
+        return empty_ok ? 1 : -EFAULT;
+    }
+    n = strncpy_from_user(dst, upath, PATH_MAX);
+    if (n < 0)
+        return n;
+    if (n == 0 && !empty_ok)
+        return -ENOENT;
+    if (n >= PATH_MAX)
+        return -ENAMETOOLONG;
+    return n + 1;
+}
+
+// Send the request and sleep on the ticket; returns what the system call returns
+static long mattx_kpath_call(struct mattx_ticket *t, int home_node, u32 type, void *req, size_t len)
+{
+    struct mattx_link *link = home_node >= 0 && home_node < MAX_NODES ? READ_ONCE(cluster_map[home_node]) : NULL;
+
+    if (!link || mattx_comm_send(link, type, req, len) < 0)
+        return -EIO;
+    if (mattx_ticket_wait(t, MAX_SCHEDULE_TIMEOUT))
+        return mattx_ticket_errno(-EINTR);
+    return mattx_ticket_errno(t->retval);
+}
+
+// --- STATFS HOOKS (0125) ---
+struct statfs_kretprobe_data { unsigned long di; void __user *buf; bool armed; };
+
+struct mattx_statfs_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    const char __user *path;
+    void __user *buf;
+};
+
+static void mattx_statfs_tw_fn(struct callback_head *cb)
+{
+    struct mattx_statfs_tw *tw = container_of(cb, struct mattx_statfs_tw, cb);
+    struct mattx_sys_statfs_req *req = NULL;
+    struct mattx_ticket *t = NULL;
+    long ret = -EINTR, n;
+
+    if (fatal_signal_pending(current))
+        goto out;
+    req = kzalloc(sizeof(*req) + PATH_MAX, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    n = mattx_kpath_copy(req->path, tw->path, false);
+    if (n < 0) {
+        ret = n;
+        goto out;
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, sizeof(struct statfs));
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->req_id = t->req_id;
+    req->pathlen = n;
+    mattx_dbg("[RPC] Thread %d: statfs('%s') as req %u...\n", current->pid, req->path, t->req_id);
+    ret = mattx_kpath_call(t, tw->home_node, MATTX_MSG_SYS_STATFS_REQ, req, sizeof(*req) + n);
+    if (!ret) {
+        if (!t->data || t->data_len < sizeof(struct statfs))
+            ret = -EIO;
+        else if (copy_to_user(tw->buf, t->data, sizeof(struct statfs)))
+            ret = -EFAULT;
+    }
+    mattx_dbg("[RPC] Thread %d: statfs('%s') returned %ld\n", current->pid, req->path, ret);
+out:
+    mattx_ticket_del(t);
+    task_pt_regs(current)->ax = ret;
+    kfree(req);
+    kfree(tw);
+}
+
+static int entry_handler_statfs(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct statfs_kretprobe_data *data = (struct statfs_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int dfd = AT_FDCWD;
+
+    data->armed = mattx_kpath_wanted((const char __user *)sys_regs->di, &dfd, false, "statfs");
+    if (!data->armed)
+        return 0;
+    data->di = sys_regs->di;
+    data->buf = (void __user *)sys_regs->si;
+    sys_regs->di = MATTX_SABOTAGED_PATH;
     return 0;
 }
 
-static int ret_handler_statfs(struct kretprobe_instance *ri, struct pt_regs *regs) {
+static int ret_handler_statfs(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
     struct statfs_kretprobe_data *data = (struct statfs_kretprobe_data *)ri->data;
-    if (!is_guest_process(current->tgid)) return 0;
-    if (data->is_hpc_fastpath) return 0; // BYPASS
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-    int home_node = -1; u32 orig_pid = 0;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) { home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid; guest_registry[i].rpc_done = false; break; }
+    struct mattx_statfs_tw *tw;
+    int home_node;
+    u32 orig_pid;
+
+    if (!data->armed)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the path
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING) || !mattx_kpath_guest(&orig_pid, &home_node))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
     }
-    spin_unlock(&guest_lock);
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_statfs = true; rpc->meta_buf_ptr = data->buf;
-            if (data->path) {
-                if (strncpy_from_user(rpc->meta_path, data->path, sizeof(rpc->meta_path) - 1) < 0) {
-                    mattx_dbg("[HOOK] Warning: Failed to read path for statfs!\n");
-                } else if (config_hpc_local_libs && is_hpc_local_lib(rpc->meta_path)) {
-                    mattx_dbg("[HOOK] HPC Fast-Path: Executing statfs('%s') locally.\n", rpc->meta_path);
-                    kfree(rpc);
-                    return 0;
-                }
-            }
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    init_task_work(&tw->cb, mattx_statfs_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->path = (const char __user *)data->di;
+    tw->buf = data->buf;
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
@@ -9956,274 +9959,585 @@ static int ret_handler_fstatfs(struct kretprobe_instance *ri, struct pt_regs *re
     return 0;
 }
 
-struct newfstatat_kretprobe_data { int dfd; const char __user *path; void __user *buf; int flags; bool is_ghost; bool is_hpc_fastpath; };
+// --- NEWFSTATAT HOOKS (0126): stat(), lstat(), fstatat() ---
+struct newfstatat_kretprobe_data { unsigned long si; void __user *buf; int dfd; int flags; bool armed; };
 
-static int entry_handler_newfstatat(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct newfstatat_kretprobe_data *data = (struct newfstatat_kretprobe_data *)ri->data;
-        if (config_mattxfs_enabled) {   // MattXFS mode: the native syscall runs against the VFS (lookup/getattr/get_link), no second RPC through the old path
-            data->is_ghost = false; data->is_hpc_fastpath = false;
-            return 0;
-        }
-        int local_dfd = (int)SYSCALL_REGS(regs)->di;
-        data->dfd = local_dfd;
-        data->is_ghost = false;
-        data->is_hpc_fastpath = false;
-        data->path = (const char __user *)SYSCALL_REGS(regs)->si;
-        data->buf = (void __user *)SYSCALL_REGS(regs)->dx; 
-        data->flags = (int)SYSCALL_REGS(regs)->r10;
+struct mattx_newfstatat_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int dfd;
+    int flags;
+    const char __user *path;
+    void __user *buf;
+};
 
-        if (config_hpc_local_libs && data->path) {
-            char tmp_path[256] = {0};
-            if (strncpy_from_user(tmp_path, data->path, sizeof(tmp_path) - 1) > 0) {
-                if (is_hpc_local_lib(tmp_path)) data->is_hpc_fastpath = true;
-            }
-        }
+static void mattx_newfstatat_tw_fn(struct callback_head *cb)
+{
+    struct mattx_newfstatat_tw *tw = container_of(cb, struct mattx_newfstatat_tw, cb);
+    struct mattx_sys_newfstatat_req *req = NULL;
+    struct mattx_ticket *t = NULL;
+    long ret = -EINTR, n;
 
-        if (!data->is_hpc_fastpath) {
-            if (local_dfd == AT_FDCWD) data->is_ghost = true;
-            else if (local_dfd >= 0) data->is_ghost = is_wormhole_fd(local_dfd, &data->dfd);
-
-            if (data->is_ghost) {
-                SYSCALL_REGS(regs)->di = -1; // Sabotage
-            }
-        }
+    if (fatal_signal_pending(current))
+        goto out;
+    req = kzalloc(sizeof(*req) + PATH_MAX, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out;
     }
-    return 0;
+    n = mattx_kpath_copy(req->path, tw->path, tw->flags & AT_EMPTY_PATH);
+    if (n < 0) {
+        ret = n;
+        goto out;
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, sizeof(struct stat));
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->req_id = t->req_id;
+    req->dfd = tw->dfd;
+    req->flags = tw->flags;
+    req->pathlen = n;
+    mattx_dbg("[RPC] Thread %d: fstatat(%d, '%s') as req %u...\n", current->pid, req->dfd, req->path, t->req_id);
+    ret = mattx_kpath_call(t, tw->home_node, MATTX_MSG_SYS_NEWFSTATAT_REQ, req, sizeof(*req) + n);
+    if (!ret) {
+        if (!t->data || t->data_len < sizeof(struct stat))
+            ret = -EIO;
+        else if (copy_to_user(tw->buf, t->data, sizeof(struct stat)))
+            ret = -EFAULT;
+    }
+    mattx_dbg("[RPC] Thread %d: fstatat('%s') returned %ld\n", current->pid, req->path, ret);
+out:
+    mattx_ticket_del(t);
+    task_pt_regs(current)->ax = ret;
+    kfree(req);
+    kfree(tw);
 }
 
-static int ret_handler_newfstatat(struct kretprobe_instance *ri, struct pt_regs *regs) {
+static int entry_handler_newfstatat(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
     struct newfstatat_kretprobe_data *data = (struct newfstatat_kretprobe_data *)ri->data;
-    if (!is_guest_process(current->tgid)) return 0;
-    if (data->is_hpc_fastpath) return 0; // BYPASS
-    if (!data->is_ghost) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-    int home_node = -1; u32 orig_pid = 0;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) { home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid; guest_registry[i].rpc_done = false; break; }
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int dfd = (int)sys_regs->di;
+    int flags = (int)sys_regs->r10;
+
+    data->armed = mattx_kpath_wanted((const char __user *)sys_regs->si, &dfd, flags & AT_EMPTY_PATH, "newfstatat");
+    if (!data->armed)
+        return 0;
+    data->si = sys_regs->si;
+    data->buf = (void __user *)sys_regs->dx;
+    data->dfd = dfd;
+    data->flags = flags;
+    sys_regs->si = MATTX_SABOTAGED_PATH;
+    return 0;
+}
+
+static int ret_handler_newfstatat(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct newfstatat_kretprobe_data *data = (struct newfstatat_kretprobe_data *)ri->data;
+    struct mattx_newfstatat_tw *tw;
+    int home_node;
+    u32 orig_pid;
+
+    if (!data->armed)
+        return 0;
+    task_pt_regs(current)->si = data->si;       // on every path: a restart needs the path
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING) || !mattx_kpath_guest(&orig_pid, &home_node))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
     }
-    spin_unlock(&guest_lock);
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_newfstatat = true; rpc->meta_dfd = data->dfd; rpc->meta_flags = data->flags; rpc->meta_buf_ptr = data->buf;
-            if (data->path) {
-                if (strncpy_from_user(rpc->meta_path, data->path, sizeof(rpc->meta_path) - 1) < 0) {
-                    mattx_dbg("[HOOK] Warning: Failed to read path for newfstatat!\n");
-                } else if (config_hpc_local_libs && is_hpc_local_lib(rpc->meta_path)) {
-                    mattx_dbg("[HOOK] HPC Fast-Path: Executing newfstatat('%s') locally.\n", rpc->meta_path);
-                    kfree(rpc);
-                    return 0;
-                }
-            }
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    init_task_work(&tw->cb, mattx_newfstatat_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->dfd = data->dfd;
+    tw->flags = data->flags;
+    tw->path = (const char __user *)data->si;
+    tw->buf = data->buf;
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
 
+// --- STATX HOOKS (0126): statx() by path. statx() of a descriptor itself stays native (the Ghost file's getattr) ---
+struct statx_kretprobe_data { unsigned long si; void __user *buf; int dfd; int flags; u32 mask; bool armed; };
 
+struct mattx_statx_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int dfd;
+    int flags;
+    u32 mask;
+    const char __user *path;
+    void __user *buf;
+};
 
-struct faccessat2_kretprobe_data { int dfd; const char __user *path; int mode; int flags; bool is_ghost; bool is_hpc_fastpath; };
+static void mattx_statx_tw_fn(struct callback_head *cb)
+{
+    struct mattx_statx_tw *tw = container_of(cb, struct mattx_statx_tw, cb);
+    struct mattx_sys_statxat_req *req = NULL;
+    struct mattx_ticket *t = NULL;
+    long ret = -EINTR, n;
 
-static int entry_handler_faccessat2(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct faccessat2_kretprobe_data *data = (struct faccessat2_kretprobe_data *)ri->data;
-        if (config_mattxfs_enabled) {   // MattXFS mode: the native syscall runs against the VFS (lookup/getattr/get_link), no second RPC through the old path
-            data->is_ghost = false; data->is_hpc_fastpath = false;
-            return 0;
-        }
-        int local_dfd = (int)SYSCALL_REGS(regs)->di;
-        data->dfd = local_dfd;
-        data->is_ghost = false;
-        data->is_hpc_fastpath = false;
-        data->path = (const char __user *)SYSCALL_REGS(regs)->si;
-        data->mode = (int)SYSCALL_REGS(regs)->dx; 
-        data->flags = (int)SYSCALL_REGS(regs)->r10;
+    if (fatal_signal_pending(current))
+        goto out;
+    req = kzalloc(sizeof(*req) + PATH_MAX, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    n = mattx_kpath_copy(req->path, tw->path, tw->flags & AT_EMPTY_PATH);
+    if (n < 0) {
+        ret = n;
+        goto out;
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, sizeof(struct statx));
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->req_id = t->req_id;
+    req->dfd = tw->dfd;
+    req->flags = tw->flags;
+    req->mask = tw->mask;
+    req->pathlen = n;
+    mattx_dbg("[RPC] Thread %d: statx(%d, '%s') as req %u...\n", current->pid, req->dfd, req->path, t->req_id);
+    ret = mattx_kpath_call(t, tw->home_node, MATTX_MSG_SYS_STATXAT_REQ, req, sizeof(*req) + n);
+    if (!ret) {
+        if (!t->data || t->data_len < sizeof(struct statx))
+            ret = -EIO;
+        else if (copy_to_user(tw->buf, t->data, sizeof(struct statx)))
+            ret = -EFAULT;
+    }
+    mattx_dbg("[RPC] Thread %d: statx('%s') returned %ld\n", current->pid, req->path, ret);
+out:
+    mattx_ticket_del(t);
+    task_pt_regs(current)->ax = ret;
+    kfree(req);
+    kfree(tw);
+}
 
-        if (config_hpc_local_libs && data->path) {
-            char tmp_path[256] = {0};
-            if (strncpy_from_user(tmp_path, data->path, sizeof(tmp_path) - 1) > 0) {
-                if (is_hpc_local_lib(tmp_path)) data->is_hpc_fastpath = true;
-            }
-        }
+static int entry_handler_statx(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct statx_kretprobe_data *data = (struct statx_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int dfd = (int)sys_regs->di;
+    int flags = (int)sys_regs->dx;
 
-        if (!data->is_hpc_fastpath) {
-            if (local_dfd == AT_FDCWD) data->is_ghost = true;
-            else if (local_dfd >= 0) data->is_ghost = is_wormhole_fd(local_dfd, &data->dfd);
+    data->armed = mattx_kpath_wanted((const char __user *)sys_regs->si, &dfd, flags & AT_EMPTY_PATH, "statx");
+    if (!data->armed)
+        return 0;
+    data->si = sys_regs->si;
+    data->buf = (void __user *)sys_regs->r8;
+    data->mask = (u32)sys_regs->r10;
+    data->dfd = dfd;
+    data->flags = flags;
+    sys_regs->si = MATTX_SABOTAGED_PATH;
+    return 0;
+}
 
-            if (data->is_ghost) {
-                SYSCALL_REGS(regs)->di = -1; // Sabotage
-            }
-        }
+static int ret_handler_statx(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct statx_kretprobe_data *data = (struct statx_kretprobe_data *)ri->data;
+    struct mattx_statx_tw *tw;
+    int home_node;
+    u32 orig_pid;
+
+    if (!data->armed)
+        return 0;
+    task_pt_regs(current)->si = data->si;       // on every path: a restart needs the path
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING) || !mattx_kpath_guest(&orig_pid, &home_node))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_statx_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->dfd = data->dfd;
+    tw->flags = data->flags;
+    tw->mask = data->mask;
+    tw->path = (const char __user *)data->si;
+    tw->buf = data->buf;
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
 
-static int ret_handler_faccessat2(struct kretprobe_instance *ri, struct pt_regs *regs) {
+// --- ACCESS HOOKS (0127): access(), faccessat(), faccessat2() ---
+struct faccessat2_kretprobe_data { unsigned long path_value; int dfd; int mode; int flags; bool armed; bool path_in_di; };
+
+struct mattx_faccessat2_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int dfd;
+    int mode;
+    int flags;
+    const char __user *path;
+};
+
+static void mattx_faccessat2_tw_fn(struct callback_head *cb)
+{
+    struct mattx_faccessat2_tw *tw = container_of(cb, struct mattx_faccessat2_tw, cb);
+    struct mattx_sys_faccessat2_req *req = NULL;
+    struct mattx_ticket *t = NULL;
+    long ret = -EINTR, n;
+
+    if (fatal_signal_pending(current))
+        goto out;
+    req = kzalloc(sizeof(*req) + PATH_MAX, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    n = mattx_kpath_copy(req->path, tw->path, tw->flags & AT_EMPTY_PATH);
+    if (n < 0) {
+        ret = n;
+        goto out;
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->req_id = t->req_id;
+    req->dfd = tw->dfd;
+    req->mode = tw->mode;
+    req->flags = tw->flags;
+    req->pathlen = n;
+    mattx_dbg("[RPC] Thread %d: faccessat(%d, '%s') as req %u...\n", current->pid, req->dfd, req->path, t->req_id);
+    ret = mattx_kpath_call(t, tw->home_node, MATTX_MSG_SYS_FACCESSAT2_REQ, req, sizeof(*req) + n);
+    mattx_dbg("[RPC] Thread %d: faccessat('%s') returned %ld\n", current->pid, req->path, ret);
+out:
+    mattx_ticket_del(t);
+    task_pt_regs(current)->ax = ret;
+    kfree(req);
+    kfree(tw);
+}
+
+static int entry_handler_access(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
     struct faccessat2_kretprobe_data *data = (struct faccessat2_kretprobe_data *)ri->data;
-    if (!is_guest_process(current->tgid)) return 0;
-    if (data->is_hpc_fastpath) return 0; // BYPASS
-    if (!data->is_ghost) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-    int home_node = -1; u32 orig_pid = 0;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) { home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid; guest_registry[i].rpc_done = false; break; }
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int dfd = AT_FDCWD;
+
+    data->armed = mattx_kpath_wanted((const char __user *)sys_regs->di, &dfd, false, "access");
+    if (!data->armed)
+        return 0;
+    data->path_value = sys_regs->di;
+    data->path_in_di = true;
+    data->dfd = dfd;
+    data->mode = (int)sys_regs->si;
+    data->flags = 0;
+    sys_regs->di = MATTX_SABOTAGED_PATH;
+    return 0;
+}
+
+static int entry_handler_faccessat(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct faccessat2_kretprobe_data *data = (struct faccessat2_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int dfd = (int)sys_regs->di;
+
+    data->armed = mattx_kpath_wanted((const char __user *)sys_regs->si, &dfd, false, "faccessat");
+    if (!data->armed)
+        return 0;
+    data->path_value = sys_regs->si;
+    data->path_in_di = false;
+    data->dfd = dfd;
+    data->mode = (int)sys_regs->dx;
+    data->flags = 0;                    // this system call has no flags: r10 is not an argument
+    sys_regs->si = MATTX_SABOTAGED_PATH;
+    return 0;
+}
+
+static int entry_handler_faccessat2(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct faccessat2_kretprobe_data *data = (struct faccessat2_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int dfd = (int)sys_regs->di;
+    int flags = (int)sys_regs->r10;
+
+    data->armed = mattx_kpath_wanted((const char __user *)sys_regs->si, &dfd, flags & AT_EMPTY_PATH, "faccessat2");
+    if (!data->armed)
+        return 0;
+    data->path_value = sys_regs->si;
+    data->path_in_di = false;
+    data->dfd = dfd;
+    data->mode = (int)sys_regs->dx;
+    data->flags = flags;
+    sys_regs->si = MATTX_SABOTAGED_PATH;
+    return 0;
+}
+
+// One return handler for the three: they send the same message
+static int ret_handler_faccessat2(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct faccessat2_kretprobe_data *data = (struct faccessat2_kretprobe_data *)ri->data;
+    struct mattx_faccessat2_tw *tw;
+    int home_node;
+    u32 orig_pid;
+
+    if (!data->armed)
+        return 0;
+    if (data->path_in_di)                       // on every path: a restart needs the path
+        task_pt_regs(current)->di = data->path_value;
+    else
+        task_pt_regs(current)->si = data->path_value;
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING) || !mattx_kpath_guest(&orig_pid, &home_node))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
     }
-    spin_unlock(&guest_lock);
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_faccessat2 = true; rpc->meta_dfd = data->dfd; rpc->meta_mode = data->mode; rpc->meta_flags = data->flags;
-            if (data->path) {
-                if (strncpy_from_user(rpc->meta_path, data->path, sizeof(rpc->meta_path) - 1) < 0) {
-                    mattx_dbg("[HOOK] Warning: Failed to read path for faccessat2!\n");
-                } else if (config_hpc_local_libs && is_hpc_local_lib(rpc->meta_path)) {
-                    mattx_dbg("[HOOK] HPC Fast-Path: Executing faccessat2('%s') locally.\n", rpc->meta_path);
-                    kfree(rpc);
-                    return 0;
-                }
-            }
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    init_task_work(&tw->cb, mattx_faccessat2_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->dfd = data->dfd;
+    tw->mode = data->mode;
+    tw->flags = data->flags;
+    tw->path = (const char __user *)data->path_value;
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
 
+// --- READLINK / READLINKAT HOOKS (0128) ---
+struct readlink_kretprobe_data { unsigned long di; void __user *buf; int bufsiz; int dfd; bool armed; };
+struct readlinkat_kretprobe_data { unsigned long si; void __user *buf; int bufsiz; int dfd; bool armed; };
 
+struct mattx_readlink_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    const char __user *path;
+    void __user *buf;
+    int bufsiz;
+};
 
-struct readlink_kretprobe_data { const char __user *path; void __user *buf; size_t bufsiz; bool is_hpc_fastpath; };
+struct mattx_readlinkat_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int dfd;
+    const char __user *path;
+    void __user *buf;
+    int bufsiz;
+};
 
-static int entry_handler_readlink(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct readlink_kretprobe_data *data = (struct readlink_kretprobe_data *)ri->data;
-        if (config_mattxfs_enabled) {   // MattXFS mode: the native syscall runs against the VFS (lookup/getattr/get_link), no second RPC through the old path
-            data->is_hpc_fastpath = true;   // bypass: nothing to do in the ret handler
-            return 0;
-        }
-        data->path = (const char __user *)SYSCALL_REGS(regs)->di; 
-        data->buf = (void __user *)SYSCALL_REGS(regs)->si;
-        data->bufsiz = (size_t)SYSCALL_REGS(regs)->dx;
-        data->is_hpc_fastpath = false;
+static void mattx_readlink_tw_fn(struct callback_head *cb)
+{
+    struct mattx_readlink_tw *tw = container_of(cb, struct mattx_readlink_tw, cb);
+    struct mattx_sys_readlink_req *req = NULL;
+    struct mattx_ticket *t = NULL;
+    long ret = -EINTR, n;
+    u32 size = min_t(u32, tw->bufsiz, PATH_MAX);
 
-        if (config_hpc_local_libs && data->path) {
-            char tmp_path[256] = {0};
-            if (strncpy_from_user(tmp_path, data->path, sizeof(tmp_path) - 1) > 0) {
-                if (is_hpc_local_lib(tmp_path)) data->is_hpc_fastpath = true;
-            }
-        }
-
-        if (!data->is_hpc_fastpath) SYSCALL_REGS(regs)->di = 0; // Sabotage
+    if (fatal_signal_pending(current))
+        goto out;
+    req = kzalloc(sizeof(*req) + PATH_MAX, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out;
     }
-    return 0;
+    n = mattx_kpath_copy(req->path, tw->path, false);
+    if (n < 0) {
+        ret = n;
+        goto out;
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, size);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->req_id = t->req_id;
+    req->bufsiz = size;
+    req->pathlen = n;
+    mattx_dbg("[RPC] Thread %d: readlink('%s') as req %u...\n", current->pid, req->path, t->req_id);
+    ret = mattx_kpath_call(t, tw->home_node, MATTX_MSG_SYS_READLINK_REQ, req, sizeof(*req) + n);
+    if (ret > 0) {
+        if (!t->data || (size_t)ret > t->data_len || ret > size)
+            ret = -EIO;
+        else if (copy_to_user(tw->buf, t->data, ret))
+            ret = -EFAULT;
+    }
+    mattx_dbg("[RPC] Thread %d: readlink('%s') returned %ld\n", current->pid, req->path, ret);
+out:
+    mattx_ticket_del(t);
+    task_pt_regs(current)->ax = ret;
+    kfree(req);
+    kfree(tw);
 }
 
-static int ret_handler_readlink(struct kretprobe_instance *ri, struct pt_regs *regs) {
+static void mattx_readlinkat_tw_fn(struct callback_head *cb)
+{
+    struct mattx_readlinkat_tw *tw = container_of(cb, struct mattx_readlinkat_tw, cb);
+    struct mattx_sys_readlinkat_req *req = NULL;
+    struct mattx_ticket *t = NULL;
+    long ret = -EINTR, n;
+    u32 size = min_t(u32, tw->bufsiz, PATH_MAX);
+
+    if (fatal_signal_pending(current))
+        goto out;
+    req = kzalloc(sizeof(*req) + PATH_MAX, GFP_KERNEL);
+    if (!req) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    n = mattx_kpath_copy(req->path, tw->path, false);
+    if (n < 0) {
+        ret = n;
+        goto out;
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, size);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req->orig_pid = tw->orig_pid;
+    req->req_id = t->req_id;
+    req->dfd = tw->dfd;
+    req->bufsiz = size;
+    req->pathlen = n;
+    mattx_dbg("[RPC] Thread %d: readlinkat(%d, '%s') as req %u...\n", current->pid, req->dfd, req->path, t->req_id);
+    ret = mattx_kpath_call(t, tw->home_node, MATTX_MSG_SYS_READLINKAT_REQ, req, sizeof(*req) + n);
+    if (ret > 0) {
+        if (!t->data || (size_t)ret > t->data_len || ret > size)
+            ret = -EIO;
+        else if (copy_to_user(tw->buf, t->data, ret))
+            ret = -EFAULT;
+    }
+    mattx_dbg("[RPC] Thread %d: readlinkat('%s') returned %ld\n", current->pid, req->path, ret);
+out:
+    mattx_ticket_del(t);
+    task_pt_regs(current)->ax = ret;
+    kfree(req);
+    kfree(tw);
+}
+
+static int entry_handler_readlink(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
     struct readlink_kretprobe_data *data = (struct readlink_kretprobe_data *)ri->data;
-    if (!is_guest_process(current->tgid)) return 0;
-    if (data->is_hpc_fastpath) return 0; // BYPASS
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-    int home_node = -1; u32 orig_pid = 0;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) { home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid; guest_registry[i].rpc_done = false; break; }
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int dfd = AT_FDCWD;
+    int bufsiz = (int)sys_regs->dx;
+
+    data->armed = bufsiz > 0 &&         // else the kernel's EINVAL
+                  mattx_kpath_wanted((const char __user *)sys_regs->di, &dfd, false, "readlink");
+    if (!data->armed)
+        return 0;
+    data->di = sys_regs->di;
+    data->buf = (void __user *)sys_regs->si;
+    data->bufsiz = bufsiz;
+    sys_regs->di = MATTX_SABOTAGED_PATH;
+    return 0;
+}
+
+static int ret_handler_readlink(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct readlink_kretprobe_data *data = (struct readlink_kretprobe_data *)ri->data;
+    struct mattx_readlink_tw *tw;
+    int home_node;
+    u32 orig_pid;
+
+    if (!data->armed)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the path
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING) || !mattx_kpath_guest(&orig_pid, &home_node))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
     }
-    spin_unlock(&guest_lock);
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_readlink = true; rpc->meta_bufsiz = data->bufsiz; rpc->meta_buf_ptr = data->buf;
-            if (data->path) {
-                if (strncpy_from_user(rpc->meta_path, data->path, sizeof(rpc->meta_path) - 1) < 0) {
-                    mattx_dbg("[HOOK] Warning: Failed to read path for readlink!\n");
-                } else if (config_hpc_local_libs && is_hpc_local_lib(rpc->meta_path)) {
-                    mattx_dbg("[HOOK] HPC Fast-Path: Executing readlink('%s') locally.\n", rpc->meta_path);
-                    kfree(rpc);
-                    return 0;
-                }
-            }
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    init_task_work(&tw->cb, mattx_readlink_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->path = (const char __user *)data->di;
+    tw->buf = data->buf;
+    tw->bufsiz = data->bufsiz;
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
 
-
-
-struct readlinkat_kretprobe_data { int dfd; const char __user *path; void __user *buf; size_t bufsiz; bool is_ghost; bool is_hpc_fastpath; };
-
-static int entry_handler_readlinkat(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct readlinkat_kretprobe_data *data = (struct readlinkat_kretprobe_data *)ri->data;
-        if (config_mattxfs_enabled) {   // MattXFS mode: the native syscall runs against the VFS (lookup/getattr/get_link), no second RPC through the old path
-            data->is_ghost = false; data->is_hpc_fastpath = false;
-            return 0;
-        }
-        int local_dfd = (int)SYSCALL_REGS(regs)->di;
-        data->dfd = local_dfd;
-        data->is_ghost = false;
-        data->is_hpc_fastpath = false;
-        data->path = (const char __user *)SYSCALL_REGS(regs)->si;
-        data->buf = (void __user *)SYSCALL_REGS(regs)->dx; 
-        data->bufsiz = (size_t)SYSCALL_REGS(regs)->r10;
-
-        if (config_hpc_local_libs && data->path) {
-            char tmp_path[256] = {0};
-            if (strncpy_from_user(tmp_path, data->path, sizeof(tmp_path) - 1) > 0) {
-                if (is_hpc_local_lib(tmp_path)) data->is_hpc_fastpath = true;
-            }
-        }
-
-        if (!data->is_hpc_fastpath) {
-            if (local_dfd == AT_FDCWD) data->is_ghost = true;
-            else if (local_dfd >= 0) data->is_ghost = is_wormhole_fd(local_dfd, &data->dfd);
-
-            if (data->is_ghost) SYSCALL_REGS(regs)->di = -1; // Sabotage
-        }
-    }
-    return 0;
-}
-
-static int ret_handler_readlinkat(struct kretprobe_instance *ri, struct pt_regs *regs) {
+static int entry_handler_readlinkat(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
     struct readlinkat_kretprobe_data *data = (struct readlinkat_kretprobe_data *)ri->data;
-    if (!is_guest_process(current->tgid)) return 0;
-    if (data->is_hpc_fastpath) return 0; // BYPASS
-    if (!data->is_ghost) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-    int home_node = -1; u32 orig_pid = 0;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) { home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid; guest_registry[i].rpc_done = false; break; }
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int dfd = (int)sys_regs->di;
+    int bufsiz = (int)sys_regs->r10;
+
+    data->armed = bufsiz > 0 &&
+                  mattx_kpath_wanted((const char __user *)sys_regs->si, &dfd, false, "readlinkat");
+    if (!data->armed)
+        return 0;
+    data->si = sys_regs->si;
+    data->buf = (void __user *)sys_regs->dx;
+    data->bufsiz = bufsiz;
+    data->dfd = dfd;
+    sys_regs->si = MATTX_SABOTAGED_PATH;
+    return 0;
+}
+
+static int ret_handler_readlinkat(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct readlinkat_kretprobe_data *data = (struct readlinkat_kretprobe_data *)ri->data;
+    struct mattx_readlinkat_tw *tw;
+    int home_node;
+    u32 orig_pid;
+
+    if (!data->armed)
+        return 0;
+    task_pt_regs(current)->si = data->si;       // on every path: a restart needs the path
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING) || !mattx_kpath_guest(&orig_pid, &home_node))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
     }
-    spin_unlock(&guest_lock);
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_readlinkat = true; rpc->meta_dfd = data->dfd; rpc->meta_bufsiz = data->bufsiz; rpc->meta_buf_ptr = data->buf;
-            if (data->path) {
-                if (strncpy_from_user(rpc->meta_path, data->path, sizeof(rpc->meta_path) - 1) < 0) {
-                    mattx_dbg("[HOOK] Warning: Failed to read path for readlinkat!\n");
-                } else if (config_hpc_local_libs && is_hpc_local_lib(rpc->meta_path)) {
-                    mattx_dbg("[HOOK] HPC Fast-Path: Executing readlinkat('%s') locally.\n", rpc->meta_path);
-                    kfree(rpc);
-                    return 0;
-                }
-            }
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    init_task_work(&tw->cb, mattx_readlinkat_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->dfd = data->dfd;
+    tw->path = (const char __user *)data->si;
+    tw->buf = data->buf;
+    tw->bufsiz = data->bufsiz;
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
+
+
 
 
 /*
@@ -12526,9 +12840,9 @@ int mattx_hooks_init(void) {
 
     memset(&statx_kprobe, 0, sizeof(statx_kprobe));
     statx_kprobe.kp.symbol_name = "__x64_sys_statx";
-    statx_kprobe.entry_handler = entry_handler_fileio; // Use the unified handler!
-    statx_kprobe.handler = ret_handler_fileio;         // Use the unified handler!
-    statx_kprobe.data_size = sizeof(struct fileio_kretprobe_data);
+    statx_kprobe.entry_handler = entry_handler_statx;
+    statx_kprobe.handler = ret_handler_statx;
+    statx_kprobe.data_size = sizeof(struct statx_kretprobe_data);
     statx_kprobe.maxactive = 64;
     ret = mattx_register_kretprobe(&statx_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for statx, returned %d\n", ret);
@@ -12740,6 +13054,24 @@ int mattx_hooks_init(void) {
     newfstatat_kprobe.maxactive = 64; 
     ret = mattx_register_kretprobe(&newfstatat_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for newfstatat, returned %d\n", ret);
+
+    memset(&access_kprobe, 0, sizeof(access_kprobe));
+    access_kprobe.kp.symbol_name = "__x64_sys_access";
+    access_kprobe.entry_handler = entry_handler_access;
+    access_kprobe.handler = ret_handler_faccessat2;
+    access_kprobe.data_size = sizeof(struct faccessat2_kretprobe_data);
+    access_kprobe.maxactive = 64;
+    ret = mattx_register_kretprobe(&access_kprobe);
+    if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for access, returned %d\n", ret);
+
+    memset(&faccessat_kprobe, 0, sizeof(faccessat_kprobe));
+    faccessat_kprobe.kp.symbol_name = "__x64_sys_faccessat";
+    faccessat_kprobe.entry_handler = entry_handler_faccessat;
+    faccessat_kprobe.handler = ret_handler_faccessat2;
+    faccessat_kprobe.data_size = sizeof(struct faccessat2_kretprobe_data);
+    faccessat_kprobe.maxactive = 64;
+    ret = mattx_register_kretprobe(&faccessat_kprobe);
+    if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for faccessat, returned %d\n", ret);
 
     memset(&faccessat2_kprobe, 0, sizeof(faccessat2_kprobe)); 
     faccessat2_kprobe.kp.symbol_name = "__x64_sys_faccessat2"; 

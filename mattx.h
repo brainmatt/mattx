@@ -351,6 +351,8 @@ enum mattx_msg_type {
     MATTX_MSG_POLL_EVENT,     // 0078: home -> Surrogate: the watched file shows these bits
     MATTX_MSG_POLL_DISARM,    // 0078: Surrogate -> home: the proxy FD is gone
     MATTX_MSG_GUARD_PAGE,     // 0113: a page of the migration that is a guard region (struct mattx_page_header, no data)
+    MATTX_MSG_SYS_STATXAT_REQ,   // 0126: statx() by path of a Surrogate (kprobe mode), ticket based
+    MATTX_MSG_SYS_STATXAT_REPLY,
 };
 
 struct mattx_header {
@@ -1680,15 +1682,21 @@ struct mattx_sys_ioctl_reply {
 };
 
 
-struct mattx_sys_statfs_req { 
-    u32 orig_pid; 
-    char path[256]; 
+// statfs() (0125, kprobe mode): ticket based, the path is the tail of the request (PATH_MAX, with the NUL)
+struct mattx_sys_statfs_req {
+    u32 orig_pid;
+    u32 req_id;
+    u32 pathlen;
+    u32 pad;
+    char path[];                // must stay the LAST member
 };
 
-struct mattx_sys_statfs_reply { 
-    u32 orig_pid; 
-    int error; 
-    struct statfs buf; 
+struct mattx_sys_statfs_reply {
+    u32 orig_pid;
+    int error;
+    u32 req_id;
+    u32 pad;
+    struct statfs buf;
 };
 
 struct mattx_sys_fstatfs_req {          // 0110
@@ -1704,51 +1712,95 @@ struct mattx_sys_fstatfs_reply {
     struct statfs buf;
 };
 
-struct mattx_sys_newfstatat_req { 
-    u32 orig_pid; 
-    int dfd; 
-    int flags; 
-    char path[256]; 
-};
-struct mattx_sys_newfstatat_reply { 
-    u32 orig_pid; 
-    int error; 
-    struct stat buf; 
-};
-
-struct mattx_sys_faccessat2_req { 
-    u32 orig_pid; 
-    int dfd; 
-    int mode; 
-    int flags; 
-    char path[256]; 
-};
-struct mattx_sys_faccessat2_reply { 
-    u32 orig_pid; 
-    int error; 
+// stat() / lstat() / fstatat() by path (0126, kprobe mode): ticket based, the path is the tail (PATH_MAX, with the NUL)
+struct mattx_sys_newfstatat_req {
+    u32 orig_pid;
+    u32 req_id;
+    s32 dfd;                    // the Deputy's directory or AT_FDCWD
+    s32 flags;
+    u32 pathlen;
+    u32 pad;
+    char path[];                // must stay the LAST member
 };
 
-struct mattx_sys_readlink_req { 
-    u32 orig_pid; 
-    size_t bufsiz; 
-    char path[256]; 
-};
-struct mattx_sys_readlink_reply { 
-    u32 orig_pid; 
-    int error; 
-    char data[]; 
+struct mattx_sys_newfstatat_reply {
+    u32 orig_pid;
+    int error;
+    u32 req_id;
+    u32 pad;
+    struct stat buf;
 };
 
-struct mattx_sys_readlinkat_req { 
-    u32 orig_pid; 
-    int dfd; 
-    size_t bufsiz; 
-    char path[256]; 
+// statx() by path (0126). statx() of a Ghost descriptor itself is MATTX_MSG_SYS_STATX_REQ, sent by its getattr()
+struct mattx_sys_statxat_req {
+    u32 orig_pid;
+    u32 req_id;
+    s32 dfd;
+    s32 flags;
+    u32 mask;
+    u32 pathlen;
+    char path[];                // must stay the LAST member
 };
-struct mattx_sys_readlinkat_reply { 
-    u32 orig_pid; 
-    int error; 
-    char data[]; 
+
+struct mattx_sys_statxat_reply {
+    u32 orig_pid;
+    int error;
+    u32 req_id;
+    u32 pad;
+    struct statx buf;
+};
+
+// access() / faccessat() / faccessat2() (0127, kprobe mode): ticket based, the path is the tail (PATH_MAX, with the NUL)
+struct mattx_sys_faccessat2_req {
+    u32 orig_pid;
+    u32 req_id;
+    s32 dfd;                    // the Deputy's directory or AT_FDCWD
+    s32 mode;
+    s32 flags;                  // access() and faccessat() have none
+    u32 pathlen;
+    char path[];                // must stay the LAST member
+};
+
+struct mattx_sys_faccessat2_reply {
+    u32 orig_pid;
+    int error;
+    u32 req_id;
+    u32 pad;
+};
+
+// readlink() / readlinkat() (0128, kprobe mode): ticket based, the path is the tail (PATH_MAX, with the NUL)
+struct mattx_sys_readlink_req {
+    u32 orig_pid;
+    u32 req_id;
+    u32 bufsiz;
+    u32 pathlen;
+    char path[];                // must stay the LAST member
+};
+
+struct mattx_sys_readlink_reply {
+    u32 orig_pid;
+    int error;                  // the length of data[], or -errno
+    u32 req_id;
+    u32 pad;
+    char data[];
+};
+
+struct mattx_sys_readlinkat_req {
+    u32 orig_pid;
+    u32 req_id;
+    s32 dfd;                    // the Deputy's directory or AT_FDCWD
+    u32 bufsiz;
+    u32 pathlen;
+    u32 pad;
+    char path[];                // must stay the LAST member
+};
+
+struct mattx_sys_readlinkat_reply {
+    u32 orig_pid;
+    int error;
+    u32 req_id;
+    u32 pad;
+    char data[];
 };
 
 struct mattx_sys_getdents64_req {       // 0117

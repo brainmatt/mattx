@@ -38,6 +38,7 @@
 #include <linux/highmem.h> // Required for kmap_local_page
 #include <linux/pagemap.h> // Required for read_mapping_page
 #include <linux/dirent.h>  // 0117: struct linux_dirent64
+#include <linux/securebits.h> // 0127: issecure()
 #include <linux/moduleparam.h>
 #include <linux/random.h>
 #include <asm/syscall.h>
@@ -3343,6 +3344,34 @@ static void mattx_statx_reply_send(int node, struct mattx_sys_statx_reply *reply
         mattx_comm_send(link, MATTX_MSG_SYS_STATX_REPLY, reply, sizeof(*reply));
 }
 
+// struct kstat as the struct statx of the wire (zeroed by the caller)
+static void mattx_fill_statx(struct statx *s, const struct kstat *k)
+{
+    s->stx_mask = k->result_mask;
+    s->stx_blksize = k->blksize;
+    s->stx_attributes = k->attributes;
+    s->stx_attributes_mask = k->attributes_mask;
+    s->stx_nlink = k->nlink;
+    s->stx_uid = from_kuid_munged(&init_user_ns, k->uid);
+    s->stx_gid = from_kgid_munged(&init_user_ns, k->gid);
+    s->stx_mode = k->mode;
+    s->stx_ino = k->ino;
+    s->stx_size = k->size;
+    s->stx_blocks = k->blocks;
+    s->stx_atime.tv_sec = k->atime.tv_sec;
+    s->stx_atime.tv_nsec = k->atime.tv_nsec;
+    s->stx_btime.tv_sec = k->btime.tv_sec;
+    s->stx_btime.tv_nsec = k->btime.tv_nsec;
+    s->stx_ctime.tv_sec = k->ctime.tv_sec;
+    s->stx_ctime.tv_nsec = k->ctime.tv_nsec;
+    s->stx_mtime.tv_sec = k->mtime.tv_sec;
+    s->stx_mtime.tv_nsec = k->mtime.tv_nsec;
+    s->stx_rdev_major = MAJOR(k->rdev);
+    s->stx_rdev_minor = MINOR(k->rdev);
+    s->stx_dev_major = MAJOR(k->dev);
+    s->stx_dev_minor = MINOR(k->dev);
+}
+
 static void mattx_statx_kworker(struct work_struct *work) {
     struct mattx_statx_kworker_ctx *ctx = container_of(work, struct mattx_statx_kworker_ctx, work);
     struct mattx_sys_statx_req *req = &ctx->req;
@@ -3369,32 +3398,8 @@ static void mattx_statx_kworker(struct work_struct *work) {
         if (file) {
             struct kstat stat;
             ret = vfs_getattr(&file->f_path, &stat, req->mask, req->flags & AT_STATX_SYNC_TYPE);
-            if (ret == 0) {
-                reply->statx_buf.stx_mask = stat.result_mask;
-                reply->statx_buf.stx_blksize = stat.blksize;
-                reply->statx_buf.stx_attributes = stat.attributes;
-                reply->statx_buf.stx_nlink = stat.nlink;
-                reply->statx_buf.stx_uid = from_kuid_munged(&init_user_ns, stat.uid);
-                reply->statx_buf.stx_gid = from_kgid_munged(&init_user_ns, stat.gid);
-                reply->statx_buf.stx_mode = stat.mode;
-                reply->statx_buf.stx_ino = stat.ino;
-                reply->statx_buf.stx_size = stat.size;
-                reply->statx_buf.stx_blocks = stat.blocks;
-                // 0121: these were left zero, so fstat() of every proxy showed no times and device 0
-                reply->statx_buf.stx_attributes_mask = stat.attributes_mask;
-                reply->statx_buf.stx_atime.tv_sec = stat.atime.tv_sec;
-                reply->statx_buf.stx_atime.tv_nsec = stat.atime.tv_nsec;
-                reply->statx_buf.stx_btime.tv_sec = stat.btime.tv_sec;
-                reply->statx_buf.stx_btime.tv_nsec = stat.btime.tv_nsec;
-                reply->statx_buf.stx_ctime.tv_sec = stat.ctime.tv_sec;
-                reply->statx_buf.stx_ctime.tv_nsec = stat.ctime.tv_nsec;
-                reply->statx_buf.stx_mtime.tv_sec = stat.mtime.tv_sec;
-                reply->statx_buf.stx_mtime.tv_nsec = stat.mtime.tv_nsec;
-                reply->statx_buf.stx_rdev_major = MAJOR(stat.rdev);
-                reply->statx_buf.stx_rdev_minor = MINOR(stat.rdev);
-                reply->statx_buf.stx_dev_major = MAJOR(stat.dev);
-                reply->statx_buf.stx_dev_minor = MINOR(stat.dev);
-            }
+            if (ret == 0)
+                mattx_fill_statx(&reply->statx_buf, &stat);
             fput(file);
         }
 
@@ -8107,42 +8112,214 @@ static void handle_sys_ioctl_reply(struct mattx_link *link, struct mattx_header 
     mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, &reply->ifc_len, sizeof(int) + n);
 }
 
-// --- STATFS ---
-struct mattx_statfs_kworker_ctx { struct work_struct work; struct mattx_sys_statfs_req req; int target_node; };
-static void mattx_statfs_kworker(struct work_struct *work) {
-    struct mattx_statfs_kworker_ctx *ctx = container_of(work, struct mattx_statfs_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    int ret = -ENOSYS; void *out_buf = kmalloc(sizeof(struct statfs), GFP_KERNEL);
-    struct task_struct *deputy = NULL;
+// --- THE PATH CALLS OF KPROBE MODE (0125 - 0128): what their kworkers share ---
+/*
+ * The kworker becomes the Deputy for one path operation: its credentials, its root and working directory. No syscall,
+ * and none of the Deputy's memory or fd table is used.
+ */
+struct mattx_as_deputy {
+    struct task_struct *deputy;
+    const struct cred *cred;
+    const struct cred *old_cred;
+    struct fs_struct *old_fs;
+};
 
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (real_sys_statfs) {
-        ret = mattx_execute_as_deputy(deputy, real_sys_statfs, &regs, ctx->req.path, 1, out_buf, sizeof(struct statfs), 2, -1, 0);
-    }    
-    if (deputy) put_task_struct(deputy);
-
-    struct mattx_sys_statfs_reply reply = { .orig_pid = ctx->req.orig_pid, .error = ret };
-    if (ret == 0 && out_buf) memcpy(&reply.buf, out_buf, sizeof(struct statfs));
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_STATFS_REPLY, &reply, sizeof(reply));
-    if (out_buf) kfree(out_buf); 
-        kfree(ctx);
+static int mattx_as_deputy_begin(struct mattx_as_deputy *as, u32 orig_pid)
+{
+    as->deputy = mattx_deputy_get(orig_pid);
+    if (!as->deputy)
+        return -ESRCH;
+    if (READ_ONCE(as->deputy->flags) & PF_EXITING)
+        goto gone;
+    as->cred = get_task_cred(as->deputy);
+    as->old_cred = override_creds(as->cred);
+    as->old_fs = mattx_cwd_borrow(as->deputy);
+    if (as->old_fs)
+        return 0;
+    revert_creds(as->old_cred);
+    put_cred(as->cred);
+gone:
+    put_task_struct(as->deputy);
+    return -ESRCH;
 }
-static void handle_sys_statfs_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_statfs_req *req = payload; struct mattx_statfs_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_statfs_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
+
+static void mattx_as_deputy_end(struct mattx_as_deputy *as)
+{
+    mattx_cwd_return(as->old_fs);
+    revert_creds(as->old_cred);
+    put_cred(as->cred);
+    put_task_struct(as->deputy);
 }
 
-static void handle_sys_statfs_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_statfs_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error; guest_registry[i].rpc_lseek_res = sizeof(struct statfs);
-            if (reply->error == 0) { guest_registry[i].rpc_read_buf = kmalloc(sizeof(struct statfs), GFP_ATOMIC); if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, &reply->buf, sizeof(struct statfs)); }
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
+/*
+ * Look a path up as the Deputy (call between mattx_as_deputy_begin() and _end()). dfd is AT_FDCWD or the number of a
+ * directory the Deputy has open. "/proc/self/..." means the Deputy, not this kworker.
+ */
+static int mattx_deputy_lookup(u32 orig_pid, int dfd, const char *name, unsigned int flags, bool empty_ok, struct path *p)
+{
+    char *self = NULL, *page, *dir, *joined;
+    struct file *file;
+    int err;
+
+    if (!name[0]) {
+        if (!empty_ok)
+            return -ENOENT;
+        if (dfd == AT_FDCWD)
+            return kern_path(".", flags, p);
+        file = mattx_get_remote_file(orig_pid, dfd);
+        if (!file)
+            return -EBADF;
+        *p = file->f_path;
+        path_get(p);
+        fput(file);
+        return 0;
+    }
+    if (str_has_prefix(name, "/proc/self/")) {
+        self = kasprintf(GFP_KERNEL, "/proc/%u/%s", orig_pid, name + strlen("/proc/self/"));
+        if (!self)
+            return -ENOMEM;
+        name = self;
+    }
+    if (name[0] == '/' || dfd == AT_FDCWD) {
+        err = kern_path(name, flags, p);
+        kfree(self);
+        return err;
+    }
+
+    file = mattx_get_remote_file(orig_pid, dfd);
+    if (!file) {
+        err = -EBADF;
+    } else if (!S_ISDIR(file_inode(file)->i_mode)) {
+        err = -ENOTDIR;
+    } else if (d_unlinked(file->f_path.dentry)) {
+        err = -ENOENT;
+    } else {
+        page = (char *)__get_free_page(GFP_KERNEL);
+        err = -ENOMEM;
+        if (page) {
+            dir = d_path(&file->f_path, page, PAGE_SIZE);
+            if (IS_ERR(dir)) {
+                err = PTR_ERR(dir);
+            } else {
+                joined = kasprintf(GFP_KERNEL, "%s/%s", dir, name);
+                if (joined) {
+                    err = kern_path(joined, flags, p);
+                    kfree(joined);
+                }
+            }
+            free_page((unsigned long)page);
         }
     }
-    spin_unlock(&guest_lock);
+    if (file)
+        fput(file);
+    return err;
+}
+
+// Is the path tail of a request whole and terminated?
+static bool mattx_path_tail_ok(u32 length, size_t base, const char *path, u32 pathlen)
+{
+    return pathlen >= 1 && pathlen <= PATH_MAX && length >= base + (size_t)pathlen && path[pathlen - 1] == '\0';
+}
+
+// 0: run the request; -EINTR: the Surrogate cancelled it; 1: nobody left to answer
+static int mattx_path_work_begin(int node, u32 orig_pid, u32 req_id)
+{
+    if (mattx_req_take_cancelled(node, orig_pid, req_id))
+        return -EINTR;
+    if (READ_ONCE(mattx_cancellable_stopping) || !READ_ONCE(cluster_map[node]))
+        return 1;
+    return 0;
+}
+
+static void mattx_path_reply(int node, u32 type, void *reply, size_t len)
+{
+    struct mattx_link *link = READ_ONCE(cluster_map[node]);
+
+    if (link)
+        mattx_comm_send(link, type, reply, len);
+}
+
+// --- STATFS (0125) ---
+struct mattx_statfs_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_statfs_req req; };
+
+static void mattx_statfs_kworker(struct work_struct *work)
+{
+    struct mattx_statfs_kworker_ctx *ctx = container_of(work, struct mattx_statfs_kworker_ctx, work);
+    struct mattx_sys_statfs_req *req = &ctx->req;
+    struct mattx_sys_statfs_reply reply;
+    struct mattx_as_deputy as;
+    struct kstatfs st = {};
+    struct path p;
+    int begin = mattx_path_work_begin(ctx->target_node, req->orig_pid, req->req_id);
+
+    memset(&reply, 0, sizeof(reply));
+    reply.orig_pid = req->orig_pid;
+    reply.req_id = req->req_id;
+    reply.error = begin;
+
+    if (!begin) {
+        reply.error = mattx_as_deputy_begin(&as, req->orig_pid);
+        if (!reply.error) {
+            reply.error = mattx_deputy_lookup(req->orig_pid, AT_FDCWD, req->path, LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT, false, &p);
+            if (!reply.error) {
+                reply.error = vfs_statfs(&p, &st);
+                path_put(&p);
+            }
+            mattx_as_deputy_end(&as);
+        }
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);     // too late to be of use
+    }
+    if (!reply.error) {
+        reply.buf.f_type = st.f_type;
+        reply.buf.f_bsize = st.f_bsize;
+        reply.buf.f_blocks = st.f_blocks;
+        reply.buf.f_bfree = st.f_bfree;
+        reply.buf.f_bavail = st.f_bavail;
+        reply.buf.f_files = st.f_files;
+        reply.buf.f_ffree = st.f_ffree;
+        reply.buf.f_fsid = st.f_fsid;
+        reply.buf.f_namelen = st.f_namelen;
+        reply.buf.f_frsize = st.f_frsize;
+        reply.buf.f_flags = st.f_flags;
+    }
+    mattx_dbg("[WORMHOLE] statfs('%s') for PID %u: %d\n", req->path, req->orig_pid, reply.error);
+    if (begin != 1)
+        mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_STATFS_REPLY, &reply, sizeof(reply));
+    kfree(ctx);
+    atomic_dec(&mattx_cancellable_inflight);
+}
+
+static void handle_sys_statfs_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_statfs_req *req = payload;
+    struct mattx_statfs_kworker_ctx *ctx = NULL;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    if (mattx_path_tail_ok(hdr->length, sizeof(*req), req->path, req->pathlen))
+        ctx = kmalloc(sizeof(*ctx) + req->pathlen, GFP_ATOMIC);
+    if (!ctx) {
+        // Still answer: the Surrogate thread sleeps on this ticket
+        struct mattx_sys_statfs_reply bad = { .orig_pid = req->orig_pid, .req_id = req->req_id, .error = -ENOMEM };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_STATFS_REPLY, &bad, sizeof(bad));
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_statfs_kworker);
+    memcpy(&ctx->req, req, sizeof(*req) + req->pathlen);
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
+}
+
+static void handle_sys_statfs_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_statfs_reply *reply = payload;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error,
+                          reply->error ? NULL : &reply->buf, reply->error ? 0 : sizeof(reply->buf));
 }
 
 // --- FSTATFS (0110) ---
@@ -8216,159 +8393,499 @@ static void handle_sys_fstatfs_reply(struct mattx_link *link, struct mattx_heade
                           reply->error ? NULL : &reply->buf, reply->error ? 0 : sizeof(reply->buf));
 }
 
-// --- NEWFSTATAT ---
-struct mattx_newfstatat_kworker_ctx { struct work_struct work; struct mattx_sys_newfstatat_req req; int target_node; };
-static void mattx_newfstatat_kworker(struct work_struct *work) {
+// --- NEWFSTATAT (0126) ---
+struct mattx_newfstatat_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_newfstatat_req req; };
+
+static void mattx_newfstatat_kworker(struct work_struct *work)
+{
     struct mattx_newfstatat_kworker_ctx *ctx = container_of(work, struct mattx_newfstatat_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    int ret = -ENOSYS; void *out_buf = kmalloc(sizeof(struct stat), GFP_KERNEL);
-    struct task_struct *deputy = NULL;
+    struct mattx_sys_newfstatat_req *req = &ctx->req;
+    struct mattx_sys_newfstatat_reply reply;
+    struct mattx_as_deputy as;
+    struct kstat st;
+    struct path p;
+    int begin = mattx_path_work_begin(ctx->target_node, req->orig_pid, req->req_id);
 
-    regs.di = ctx->req.dfd; regs.r10 = ctx->req.flags;
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (real_sys_newfstatat) {
-        ret = mattx_execute_as_deputy(deputy, real_sys_newfstatat, &regs, ctx->req.path, 2, out_buf, sizeof(struct stat), 3, ctx->req.dfd, 1);
-    } 
-    if (deputy) put_task_struct(deputy);
+    memset(&reply, 0, sizeof(reply));
+    reply.orig_pid = req->orig_pid;
+    reply.req_id = req->req_id;
+    reply.error = begin;
 
-    struct mattx_sys_newfstatat_reply reply = { .orig_pid = ctx->req.orig_pid, .error = ret };
-    if (ret == 0 && out_buf) memcpy(&reply.buf, out_buf, sizeof(struct stat));
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_NEWFSTATAT_REPLY, &reply, sizeof(reply));
-    if (out_buf) kfree(out_buf); 
-        kfree(ctx);
-}
-static void handle_sys_newfstatat_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_newfstatat_req *req = payload; struct mattx_newfstatat_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_newfstatat_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
-}
+    if (!begin) {
+        if (req->flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE))
+            reply.error = -EINVAL;
+        else
+            reply.error = mattx_as_deputy_begin(&as, req->orig_pid);
+        if (!reply.error) {
+            unsigned int look = (req->flags & AT_SYMLINK_NOFOLLOW ? 0 : LOOKUP_FOLLOW) |
+                                (req->flags & AT_NO_AUTOMOUNT ? 0 : LOOKUP_AUTOMOUNT);
 
-static void handle_sys_newfstatat_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_newfstatat_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error; guest_registry[i].rpc_lseek_res = sizeof(struct stat);
-            if (reply->error == 0) { guest_registry[i].rpc_read_buf = kmalloc(sizeof(struct stat), GFP_ATOMIC); if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, &reply->buf, sizeof(struct stat)); }
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
+            reply.error = mattx_deputy_lookup(req->orig_pid, req->dfd, req->path, look, req->flags & AT_EMPTY_PATH, &p);
+            if (!reply.error) {
+                reply.error = vfs_getattr(&p, &st, STATX_BASIC_STATS, req->flags & AT_STATX_SYNC_TYPE);
+                path_put(&p);
+            }
+            mattx_as_deputy_end(&as);
         }
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);
     }
-    spin_unlock(&guest_lock);
-}
-
-// --- FACCESSAT2 ---
-struct mattx_faccessat2_kworker_ctx { struct work_struct work; struct mattx_sys_faccessat2_req req; int target_node; };
-static void mattx_faccessat2_kworker(struct work_struct *work) {
-    struct mattx_faccessat2_kworker_ctx *ctx = container_of(work, struct mattx_faccessat2_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    int ret = -ENOSYS; struct task_struct *deputy = NULL;
-
-    regs.di = ctx->req.dfd; regs.dx = ctx->req.mode; regs.r10 = ctx->req.flags;
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (real_sys_faccessat2) {
-        ret = mattx_execute_as_deputy(deputy, real_sys_faccessat2, &regs, ctx->req.path, 2, NULL, 0, 0, ctx->req.dfd, 1);
+    if (!reply.error) {
+        reply.buf.st_dev = new_encode_dev(st.dev);
+        reply.buf.st_ino = st.ino;
+        reply.buf.st_nlink = st.nlink;
+        reply.buf.st_mode = st.mode;
+        reply.buf.st_uid = from_kuid_munged(&init_user_ns, st.uid);
+        reply.buf.st_gid = from_kgid_munged(&init_user_ns, st.gid);
+        reply.buf.st_rdev = new_encode_dev(st.rdev);
+        reply.buf.st_size = st.size;
+        reply.buf.st_blksize = st.blksize;
+        reply.buf.st_blocks = st.blocks;
+        reply.buf.st_atime = st.atime.tv_sec;
+        reply.buf.st_atime_nsec = st.atime.tv_nsec;
+        reply.buf.st_mtime = st.mtime.tv_sec;
+        reply.buf.st_mtime_nsec = st.mtime.tv_nsec;
+        reply.buf.st_ctime = st.ctime.tv_sec;
+        reply.buf.st_ctime_nsec = st.ctime.tv_nsec;
     }
-    if (deputy) put_task_struct(deputy);
-
-    struct mattx_sys_faccessat2_reply reply = { .orig_pid = ctx->req.orig_pid, .error = ret };
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_FACCESSAT2_REPLY, &reply, sizeof(reply));
+    mattx_dbg("[WORMHOLE] fstatat(%d, '%s') for PID %u: %d\n", req->dfd, req->path, req->orig_pid, reply.error);
+    if (begin != 1)
+        mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_NEWFSTATAT_REPLY, &reply, sizeof(reply));
     kfree(ctx);
-}
-static void handle_sys_faccessat2_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_faccessat2_req *req = payload; struct mattx_faccessat2_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_faccessat2_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
+    atomic_dec(&mattx_cancellable_inflight);
 }
 
-// --- READLINK ---
-struct mattx_readlink_kworker_ctx { struct work_struct work; struct mattx_sys_readlink_req req; int target_node; };
-static void mattx_readlink_kworker(struct work_struct *work) {
+static void handle_sys_newfstatat_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_newfstatat_req *req = payload;
+    struct mattx_newfstatat_kworker_ctx *ctx = NULL;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    if (mattx_path_tail_ok(hdr->length, sizeof(*req), req->path, req->pathlen))
+        ctx = kmalloc(sizeof(*ctx) + req->pathlen, GFP_ATOMIC);
+    if (!ctx) {
+        struct mattx_sys_newfstatat_reply bad = { .orig_pid = req->orig_pid, .req_id = req->req_id, .error = -ENOMEM };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_NEWFSTATAT_REPLY, &bad, sizeof(bad));
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_newfstatat_kworker);
+    memcpy(&ctx->req, req, sizeof(*req) + req->pathlen);
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
+}
+
+static void handle_sys_newfstatat_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_newfstatat_reply *reply = payload;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error,
+                          reply->error ? NULL : &reply->buf, reply->error ? 0 : sizeof(reply->buf));
+}
+
+// --- STATX BY PATH (0126) ---
+struct mattx_statxat_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_statxat_req req; };
+
+static void mattx_statxat_kworker(struct work_struct *work)
+{
+    struct mattx_statxat_kworker_ctx *ctx = container_of(work, struct mattx_statxat_kworker_ctx, work);
+    struct mattx_sys_statxat_req *req = &ctx->req;
+    struct mattx_sys_statxat_reply reply;
+    struct mattx_as_deputy as;
+    struct kstat st;
+    struct path p;
+    int begin = mattx_path_work_begin(ctx->target_node, req->orig_pid, req->req_id);
+
+    memset(&reply, 0, sizeof(reply));
+    reply.orig_pid = req->orig_pid;
+    reply.req_id = req->req_id;
+    reply.error = begin;
+
+    if (!begin) {
+        if ((req->mask & STATX__RESERVED) || (req->flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE ||
+            (req->flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)))
+            reply.error = -EINVAL;
+        else
+            reply.error = mattx_as_deputy_begin(&as, req->orig_pid);
+        if (!reply.error) {
+            unsigned int look = (req->flags & AT_SYMLINK_NOFOLLOW ? 0 : LOOKUP_FOLLOW) |
+                                (req->flags & AT_NO_AUTOMOUNT ? 0 : LOOKUP_AUTOMOUNT);
+
+            reply.error = mattx_deputy_lookup(req->orig_pid, req->dfd, req->path, look, req->flags & AT_EMPTY_PATH, &p);
+            if (!reply.error) {
+                reply.error = vfs_getattr(&p, &st, req->mask, req->flags & AT_STATX_SYNC_TYPE);
+                if (!reply.error)
+                    mattx_fill_statx(&reply.buf, &st);
+                path_put(&p);
+            }
+            mattx_as_deputy_end(&as);
+        }
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);
+    }
+    mattx_dbg("[WORMHOLE] statx(%d, '%s') for PID %u: %d\n", req->dfd, req->path, req->orig_pid, reply.error);
+    if (begin != 1)
+        mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_STATXAT_REPLY, &reply, sizeof(reply));
+    kfree(ctx);
+    atomic_dec(&mattx_cancellable_inflight);
+}
+
+static void handle_sys_statxat_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_statxat_req *req = payload;
+    struct mattx_statxat_kworker_ctx *ctx = NULL;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    if (mattx_path_tail_ok(hdr->length, sizeof(*req), req->path, req->pathlen))
+        ctx = kmalloc(sizeof(*ctx) + req->pathlen, GFP_ATOMIC);
+    if (!ctx) {
+        struct mattx_sys_statxat_reply bad = { .orig_pid = req->orig_pid, .req_id = req->req_id, .error = -ENOMEM };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_STATXAT_REPLY, &bad, sizeof(bad));
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_statxat_kworker);
+    memcpy(&ctx->req, req, sizeof(*req) + req->pathlen);
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
+}
+
+static void handle_sys_statxat_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_statxat_reply *reply = payload;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error,
+                          reply->error ? NULL : &reply->buf, reply->error ? 0 : sizeof(reply->buf));
+}
+
+// --- FACCESSAT2 (0127) ---
+struct mattx_faccessat2_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_faccessat2_req req; };
+
+/*
+ * What the kernel's faccessat() does, with the identity of the Deputy already worn: without AT_EACCESS the REAL user and
+ * group ids decide, and a real uid that is not root has no capabilities for this check.
+ */
+static int mattx_deputy_access(const struct mattx_sys_faccessat2_req *req)
+{
+    const struct cred *real_old = NULL;
+    struct cred *real = NULL;
+    struct path p;
+    struct inode *inode;
+    int mode = req->mode, err;
+
+    if (mode & ~S_IRWXO)
+        return -EINVAL;
+    if (req->flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
+        return -EINVAL;
+
+    if (!(req->flags & AT_EACCESS)) {
+        real = prepare_creds();         // a copy of the Deputy's: they are the current ones
+        if (!real)
+            return -ENOMEM;
+        real->fsuid = real->uid;
+        real->fsgid = real->gid;
+        if (!issecure(SECURE_NO_SETUID_FIXUP)) {
+            if (!uid_eq(real->uid, make_kuid(real->user_ns, 0)))
+                cap_clear(real->cap_effective);
+            else
+                real->cap_effective = real->cap_permitted;
+        }
+        real_old = override_creds(real);
+    }
+
+    err = mattx_deputy_lookup(req->orig_pid, req->dfd, req->path, req->flags & AT_SYMLINK_NOFOLLOW ? 0 : LOOKUP_FOLLOW,
+                              req->flags & AT_EMPTY_PATH, &p);
+    if (!err) {
+        inode = d_inode(p.dentry);
+        if ((mode & MAY_EXEC) && S_ISREG(inode->i_mode) &&
+            ((p.mnt->mnt_flags & MNT_NOEXEC) || (p.mnt->mnt_sb->s_iflags & SB_I_NOEXEC))) {
+            err = -EACCES;
+        } else {
+            err = inode_permission(mnt_idmap(p.mnt), inode, MAY_ACCESS | mode);
+            if (!err && (mode & MAY_WRITE) && !special_file(inode->i_mode) && __mnt_is_readonly(p.mnt))
+                err = -EROFS;
+        }
+        path_put(&p);
+    }
+
+    if (real) {
+        revert_creds(real_old);
+        put_cred(real);
+    }
+    return err;
+}
+
+static void mattx_faccessat2_kworker(struct work_struct *work)
+{
+    struct mattx_faccessat2_kworker_ctx *ctx = container_of(work, struct mattx_faccessat2_kworker_ctx, work);
+    struct mattx_sys_faccessat2_req *req = &ctx->req;
+    struct mattx_sys_faccessat2_reply reply;
+    struct mattx_as_deputy as;
+    int begin = mattx_path_work_begin(ctx->target_node, req->orig_pid, req->req_id);
+
+    memset(&reply, 0, sizeof(reply));
+    reply.orig_pid = req->orig_pid;
+    reply.req_id = req->req_id;
+    reply.error = begin;
+
+    if (!begin) {
+        reply.error = mattx_as_deputy_begin(&as, req->orig_pid);
+        if (!reply.error) {
+            reply.error = mattx_deputy_access(req);
+            mattx_as_deputy_end(&as);
+        }
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);
+    }
+    mattx_dbg("[WORMHOLE] faccessat(%d, '%s', %d, 0x%x) for PID %u: %d\n", req->dfd, req->path, req->mode, req->flags,
+              req->orig_pid, reply.error);
+    if (begin != 1)
+        mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_FACCESSAT2_REPLY, &reply, sizeof(reply));
+    kfree(ctx);
+    atomic_dec(&mattx_cancellable_inflight);
+}
+
+static void handle_sys_faccessat2_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_faccessat2_req *req = payload;
+    struct mattx_faccessat2_kworker_ctx *ctx = NULL;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    if (mattx_path_tail_ok(hdr->length, sizeof(*req), req->path, req->pathlen))
+        ctx = kmalloc(sizeof(*ctx) + req->pathlen, GFP_ATOMIC);
+    if (!ctx) {
+        struct mattx_sys_faccessat2_reply bad = { .orig_pid = req->orig_pid, .req_id = req->req_id, .error = -ENOMEM };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_FACCESSAT2_REPLY, &bad, sizeof(bad));
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_faccessat2_kworker);
+    memcpy(&ctx->req, req, sizeof(*req) + req->pathlen);
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
+}
+
+static void handle_sys_faccessat2_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_faccessat2_reply *reply = payload;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0);
+}
+
+// --- READLINK (0128) ---
+/*
+ * readlink() with the identity of the Deputy already worn: up to @size bytes of the target into @out, returns the number.
+ * A link of /proc (exe, cwd, fd/N) names no text to copy: it is followed and the path of what it stands for is returned,
+ * which is what the kernel's own readlink() of it does.
+ */
+static int mattx_deputy_readlink(u32 orig_pid, int dfd, const char *name, char *out, u32 size)
+{
+    DEFINE_DELAYED_CALL(done);
+    struct path p, target;
+    const char *link;
+    char *page = NULL;
+    char self[16];
+    int err, len;
+
+    if (!size)
+        return -EINVAL;
+    if (!strcmp(name, "/proc/self")) {
+        len = min_t(u32, scnprintf(self, sizeof(self), "%u", orig_pid), size);
+        memcpy(out, self, len);
+        return len;
+    }
+    err = mattx_deputy_lookup(orig_pid, dfd, name, 0, false, &p);
+    if (err)
+        return err;
+    if (!d_is_symlink(p.dentry)) {
+        err = -EINVAL;
+    } else if (d_inode(p.dentry)->i_op->readlink) {
+        err = mattx_deputy_lookup(orig_pid, dfd, name, LOOKUP_FOLLOW, false, &target);
+        if (!err) {
+            page = (char *)__get_free_page(GFP_KERNEL);
+            link = page ? d_path(&target, page, PAGE_SIZE) : ERR_PTR(-ENOMEM);
+            if (IS_ERR(link)) {
+                err = PTR_ERR(link);
+            } else {
+                len = min_t(u32, strlen(link), size);
+                memcpy(out, link, len);
+                err = len;
+            }
+            free_page((unsigned long)page);
+            path_put(&target);
+        }
+    } else {
+        link = vfs_get_link(p.dentry, &done);
+        if (IS_ERR(link)) {
+            err = PTR_ERR(link);
+        } else {
+            len = min_t(u32, strlen(link), size);
+            memcpy(out, link, len);
+            err = len;
+            do_delayed_call(&done);
+        }
+    }
+    path_put(&p);
+    return err;
+}
+
+struct mattx_readlink_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_readlink_req req; };
+
+static void mattx_readlink_kworker(struct work_struct *work)
+{
     struct mattx_readlink_kworker_ctx *ctx = container_of(work, struct mattx_readlink_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    int ret = -ENOSYS; size_t bufsiz = min_t(size_t, ctx->req.bufsiz, 4096);
-    void *out_buf = kmalloc(bufsiz, GFP_KERNEL); struct task_struct *deputy = NULL;
+    struct mattx_sys_readlink_req *req = &ctx->req;
+    u32 size = min_t(u32, req->bufsiz, PATH_MAX);
+    struct mattx_sys_readlink_reply *reply, fail = { .orig_pid = req->orig_pid, .req_id = req->req_id };
+    struct mattx_as_deputy as;
+    int begin = mattx_path_work_begin(ctx->target_node, req->orig_pid, req->req_id);
+    int err = begin;
 
-    regs.dx = bufsiz;
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (real_sys_readlink) {
-        ret = mattx_execute_as_deputy(deputy, real_sys_readlink, &regs, ctx->req.path, 1, out_buf, bufsiz, 2, -1, 0);
+    reply = kzalloc(sizeof(*reply) + size, GFP_KERNEL);
+    if (!begin) {
+        err = -ENOMEM;
+        if (reply)
+            err = mattx_as_deputy_begin(&as, req->orig_pid);
+        if (!err) {
+            err = mattx_deputy_readlink(req->orig_pid, AT_FDCWD, req->path, reply->data, size);
+            mattx_as_deputy_end(&as);
+        }
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);
     }
-    if (deputy) put_task_struct(deputy);
-
-    size_t copy_len = (ret > 0) ? ret : 0;
-    size_t rsize = sizeof(struct mattx_sys_readlink_reply) + copy_len;
-    struct mattx_sys_readlink_reply *reply = kzalloc(rsize, GFP_KERNEL);
-    if (reply) {
-        reply->orig_pid = ctx->req.orig_pid; reply->error = ret;
-        if (copy_len > 0 && out_buf) memcpy(reply->data, out_buf, copy_len);
-        if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_READLINK_REPLY, reply, rsize);
-        kfree(reply);
+    mattx_dbg("[WORMHOLE] readlink('%s') for PID %u: %d\n", req->path, req->orig_pid, err);
+    if (begin != 1) {
+        if (reply) {
+            reply->orig_pid = req->orig_pid;
+            reply->req_id = req->req_id;
+            reply->error = err;
+            mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_READLINK_REPLY, reply, sizeof(*reply) + (err > 0 ? err : 0));
+        } else {
+            fail.error = err;
+            mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_READLINK_REPLY, &fail, sizeof(fail));
+        }
     }
-    if (out_buf) kfree(out_buf); 
-        kfree(ctx);
-}
-static void handle_sys_readlink_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_readlink_req *req = payload; struct mattx_readlink_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_readlink_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
+    kfree(reply);
+    kfree(ctx);
+    atomic_dec(&mattx_cancellable_inflight);
 }
 
-static void handle_sys_readlink_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+static void handle_sys_readlink_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_readlink_req *req = payload;
+    struct mattx_readlink_kworker_ctx *ctx = NULL;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    if (mattx_path_tail_ok(hdr->length, sizeof(*req), req->path, req->pathlen))
+        ctx = kmalloc(sizeof(*ctx) + req->pathlen, GFP_ATOMIC);
+    if (!ctx) {
+        struct mattx_sys_readlink_reply bad = { .orig_pid = req->orig_pid, .req_id = req->req_id, .error = -ENOMEM };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_READLINK_REPLY, &bad, sizeof(bad));
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_readlink_kworker);
+    memcpy(&ctx->req, req, sizeof(*req) + req->pathlen);
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
+}
+
+static void handle_sys_readlink_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
     struct mattx_sys_readlink_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error; guest_registry[i].rpc_lseek_res = (reply->error > 0) ? reply->error : 0;
-            if (reply->error > 0) { guest_registry[i].rpc_read_buf = kmalloc(reply->error, GFP_ATOMIC); if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, reply->data, reply->error); }
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
-        }
-    }
-    spin_unlock(&guest_lock);
+    size_t len;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    len = reply->error > 0 ? reply->error : 0;
+    if (len > hdr->length - sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, len ? reply->data : NULL, len);
 }
 
-// --- READLINKAT ---
-struct mattx_readlinkat_kworker_ctx { struct work_struct work; struct mattx_sys_readlinkat_req req; int target_node; };
-static void mattx_readlinkat_kworker(struct work_struct *work) {
+// --- READLINKAT (0128) ---
+struct mattx_readlinkat_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_readlinkat_req req; };
+
+static void mattx_readlinkat_kworker(struct work_struct *work)
+{
     struct mattx_readlinkat_kworker_ctx *ctx = container_of(work, struct mattx_readlinkat_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    int ret = -ENOSYS; size_t bufsiz = min_t(size_t, ctx->req.bufsiz, 4096);
-    void *out_buf = kmalloc(bufsiz, GFP_KERNEL); struct task_struct *deputy = NULL;
+    struct mattx_sys_readlinkat_req *req = &ctx->req;
+    u32 size = min_t(u32, req->bufsiz, PATH_MAX);
+    struct mattx_sys_readlinkat_reply *reply, fail = { .orig_pid = req->orig_pid, .req_id = req->req_id };
+    struct mattx_as_deputy as;
+    int begin = mattx_path_work_begin(ctx->target_node, req->orig_pid, req->req_id);
+    int err = begin;
 
-    regs.di = ctx->req.dfd; regs.r10 = bufsiz;
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (real_sys_readlinkat) {
-        ret = mattx_execute_as_deputy(deputy, real_sys_readlinkat, &regs, ctx->req.path, 2, out_buf, bufsiz, 3, ctx->req.dfd, 1);
+    reply = kzalloc(sizeof(*reply) + size, GFP_KERNEL);
+    if (!begin) {
+        err = -ENOMEM;
+        if (reply)
+            err = mattx_as_deputy_begin(&as, req->orig_pid);
+        if (!err) {
+            err = mattx_deputy_readlink(req->orig_pid, req->dfd, req->path, reply->data, size);
+            mattx_as_deputy_end(&as);
+        }
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);
     }
-    if (deputy) put_task_struct(deputy);
-
-    size_t copy_len = (ret > 0) ? ret : 0;
-    size_t rsize = sizeof(struct mattx_sys_readlinkat_reply) + copy_len;
-    struct mattx_sys_readlinkat_reply *reply = kzalloc(rsize, GFP_KERNEL);
-    if (reply) {
-        reply->orig_pid = ctx->req.orig_pid; reply->error = ret;
-        if (copy_len > 0 && out_buf) memcpy(reply->data, out_buf, copy_len);
-        if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_READLINKAT_REPLY, reply, rsize);
-        kfree(reply);
-    }
-    if (out_buf) kfree(out_buf); 
-        kfree(ctx);
-}
-static void handle_sys_readlinkat_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_readlinkat_req *req = payload; struct mattx_readlinkat_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_readlinkat_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
-}
-
-static void handle_sys_readlinkat_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_readlinkat_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error; guest_registry[i].rpc_lseek_res = (reply->error > 0) ? reply->error : 0;
-            if (reply->error > 0) { guest_registry[i].rpc_read_buf = kmalloc(reply->error, GFP_ATOMIC); if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, reply->data, reply->error); }
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
+    mattx_dbg("[WORMHOLE] readlinkat(%d, '%s') for PID %u: %d\n", req->dfd, req->path, req->orig_pid, err);
+    if (begin != 1) {
+        if (reply) {
+            reply->orig_pid = req->orig_pid;
+            reply->req_id = req->req_id;
+            reply->error = err;
+            mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_READLINKAT_REPLY, reply, sizeof(*reply) + (err > 0 ? err : 0));
+        } else {
+            fail.error = err;
+            mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_READLINKAT_REPLY, &fail, sizeof(fail));
         }
     }
-    spin_unlock(&guest_lock);
+    kfree(reply);
+    kfree(ctx);
+    atomic_dec(&mattx_cancellable_inflight);
 }
 
+static void handle_sys_readlinkat_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_readlinkat_req *req = payload;
+    struct mattx_readlinkat_kworker_ctx *ctx = NULL;
 
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    if (mattx_path_tail_ok(hdr->length, sizeof(*req), req->path, req->pathlen))
+        ctx = kmalloc(sizeof(*ctx) + req->pathlen, GFP_ATOMIC);
+    if (!ctx) {
+        struct mattx_sys_readlinkat_reply bad = { .orig_pid = req->orig_pid, .req_id = req->req_id, .error = -ENOMEM };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_READLINKAT_REPLY, &bad, sizeof(bad));
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_readlinkat_kworker);
+    memcpy(&ctx->req, req, sizeof(*req) + req->pathlen);
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
+}
+
+static void handle_sys_readlinkat_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_readlinkat_reply *reply = payload;
+    size_t len;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    len = reply->error > 0 ? reply->error : 0;
+    if (len > hdr->length - sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, len ? reply->data : NULL, len);
+}
 
 // --- GETDENTS64 (0117) ---
 // The directory is read with the kernel's iterate_dir() into a kernel buffer, with the Deputy's credentials: no syscall,
@@ -16820,8 +17337,10 @@ void mattx_fileio_init_handlers(void) {
     mattx_register_handler(MATTX_MSG_SYS_FSTATFS_REPLY, handle_sys_fstatfs_reply);
     mattx_register_handler(MATTX_MSG_SYS_NEWFSTATAT_REQ, handle_sys_newfstatat_req);
     mattx_register_handler(MATTX_MSG_SYS_NEWFSTATAT_REPLY, handle_sys_newfstatat_reply);
+    mattx_register_handler(MATTX_MSG_SYS_STATXAT_REQ, handle_sys_statxat_req);
+    mattx_register_handler(MATTX_MSG_SYS_STATXAT_REPLY, handle_sys_statxat_reply);
     mattx_register_handler(MATTX_MSG_SYS_FACCESSAT2_REQ, handle_sys_faccessat2_req);
-    mattx_register_handler(MATTX_MSG_SYS_FACCESSAT2_REPLY, handle_sys_generic_int_reply);   // Reusing the generic int reply for faccessat2!
+    mattx_register_handler(MATTX_MSG_SYS_FACCESSAT2_REPLY, handle_sys_faccessat2_reply);
     mattx_register_handler(MATTX_MSG_SYS_READLINK_REQ, handle_sys_readlink_req);
     mattx_register_handler(MATTX_MSG_SYS_READLINK_REPLY, handle_sys_readlink_reply);
     mattx_register_handler(MATTX_MSG_SYS_READLINKAT_REQ, handle_sys_readlinkat_req);
