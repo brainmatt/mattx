@@ -1,6 +1,6 @@
 /*
  * statmove: files, pipes and sockets that were open before the migration (MattX 0120): what fstat() says about them and
- * what can be set through them. Times and device number (0121), ftruncate() (0122).
+ * what can be set through them. Times and device number (0121), ftruncate() (0122), set-uid bit and size limit (0123).
  *
  *   bin/statmove [seconds=30]   migrate during the first countdown, recall during the second
  *
@@ -9,9 +9,11 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -38,6 +40,9 @@ static void countdown(const char *what, int seconds)
 }
 
 static char detail[200];
+static volatile sig_atomic_t xfsz;
+
+static void on_xfsz(int sig) { (void)sig; xfsz++; }
 
 /* fstat() of fd: a regular file, this inode, this size? */
 static int file_is(int fd, ino_t ino, off_t size)
@@ -151,6 +156,36 @@ int main(int argc, char **argv)
     rc = ftruncate(rw, -1);
     snprintf(detail, sizeof(detail), "returned %d, %s", rc, strerror(errno));
     verdict("ftruncate() to a negative size: EINVAL", rc == -1 && errno == EINVAL, detail);
+    /* a process without CAP_FSETID loses the set-uid bit when it shortens the file, root keeps it */
+    mode_t want = geteuid() ? 0 : S_ISUID;
+    rc = fchmod(rw, 04755);
+    if (!rc)
+        rc = ftruncate(rw, 100);
+    if (!rc)
+        rc = stat(name, &st);
+    snprintf(detail, sizeof(detail), "%s, mode %o", rc ? strerror(errno) : "wrong bit", rc ? 0 : st.st_mode & 07777);
+    verdict("ftruncate() of a set-uid file: the bit goes (stays for root)", !rc && (st.st_mode & S_ISUID) == want, detail);
+    if (fchmod(rw, 0600))
+        printf("      (fchmod back to 0600: %s)\n", strerror(errno));
+
+    struct rlimit old_limit, small_limit;
+    signal(SIGXFSZ, on_xfsz);
+    if (getrlimit(RLIMIT_FSIZE, &old_limit))
+        die("getrlimit");
+    small_limit = old_limit;
+    small_limit.rlim_cur = 4096;
+    if (setrlimit(RLIMIT_FSIZE, &small_limit))
+        die("setrlimit");
+    errno = 0;
+    rc = ftruncate(rw, 10000);
+    int err = errno;
+    int inside = ftruncate(rw, 4000);
+    if (setrlimit(RLIMIT_FSIZE, &old_limit))
+        die("setrlimit");
+    snprintf(detail, sizeof(detail), "returned %d, %s, %d signal(s)", rc, strerror(err), (int)xfsz);
+    verdict("ftruncate() past the file size limit: EFBIG and SIGXFSZ", rc == -1 && err == EFBIG && xfsz == 1, detail);
+    verdict("ftruncate() inside the limit still works", !inside && file_is(rw, before.st_ino, 4000), detail);
+
     rc = futimens(rw, when);
     if (!rc)
         rc = fstat(rw, &st);

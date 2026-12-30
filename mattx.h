@@ -2582,6 +2582,14 @@ extern mattx_task_work_add_fn real_task_work_add;
 // 0118: alloc_file_clone() is not exported
 typedef struct file *(*mattx_alloc_file_clone_fn)(struct file *base, int flags, const struct file_operations *fops);
 extern mattx_alloc_file_clone_fn real_alloc_file_clone;
+
+// 0123: ftruncate() of a proxy runs the kernel's own do_ftruncate() on the Deputy's file
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
+typedef int (*mattx_do_ftruncate_fn)(struct file *file, loff_t length, int small);
+#else
+typedef long (*mattx_do_ftruncate_fn)(struct file *file, loff_t length, int small);
+#endif
+extern mattx_do_ftruncate_fn real_do_ftruncate;
 bool mattx_path_in_dfsa(const char *p);
 
 typedef long (*mattx_sys_epoll_create1_fn)(const struct pt_regs *regs);

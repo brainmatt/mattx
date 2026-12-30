@@ -55,20 +55,8 @@ static void mattx_rpc_worker(struct work_struct *work) {
     int i;
     int remote_fd = -1;
     
-    // LSEEK WORKER ---
-    if (rpc->is_lseek) {
-        // req_id 0 (0063): legacy request, answered through the per-guest slot
-        struct mattx_sys_lseek_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->remote_fd, .offset = rpc->offset, .whence = rpc->whence };
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_LSEEK_REQ, &req, sizeof(req));
-
-    // FSYNC WORKER ---
-    } else if (rpc->is_fsync) {
-        // end = LLONG_MAX: the whole file (it was 0, so the home node only flushed byte 0). req_id 0: legacy request
-        struct mattx_sys_fsync_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->remote_fd, .end = LLONG_MAX, .datasync = rpc->datasync };
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_FSYNC_REQ, &req, sizeof(req));
-
     // STATX WORKER ---
-    } else if (rpc->is_statx) {
+    if (rpc->is_statx) {
         // req_id 0 (0063): legacy request, answered through the per-guest slot
         struct mattx_sys_statx_req req = { .orig_pid = rpc->orig_pid, .fd = rpc->remote_fd, .mask = rpc->mask, .flags = rpc->flags };
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_STATX_REQ, &req, sizeof(req));
@@ -486,34 +474,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 mattx_dbg("[RPC] Migration initiated! Aborted RPC for Surrogate %d\n", rpc->local_pid);
 
             // NOW it is safe to apply the Illusion!
-            // --- LSEEK AWAKENING ---
-            } else if (rpc->is_lseek) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                loff_t res = -EINTR;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) res = guest_registry[i].rpc_lseek_res; 
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                if (regs) regs->ax = res;
-
-            // --- FSYNC AWAKENING ---
-            } else if (rpc->is_fsync) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) error = guest_registry[i].rpc_fsync_res; 
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                if (regs) regs->ax = error;
-
             // --- STATX AWAKENING ---
             } else if (rpc->is_statx) {
                 struct pt_regs *regs = task_pt_regs(surrogate);
@@ -5812,21 +5772,19 @@ static int entry_handler_fileio(struct kretprobe_instance *ri, struct pt_regs *r
     struct pt_regs *sys_regs = SYSCALL_REGS(regs);
     data->is_wormhole = false;
 
+    // statx() of a Ghost fd (lseek and fsync have their own handlers below, 0124)
     if (is_guest_process(current->tgid)) {
         data->fd = (int)sys_regs->di;
         if (data->fd >= 0) {
             struct file *f = fget(data->fd);
             if (f) {
-                // fsync on a Ghost file needs no sabotage: ->fsync IS mattx_fake_fsync (ticket, process context)
-                if (f->f_op == &mattx_fops && !config_mattxfs_enabled && get_kretprobe(ri) != &fsync_kprobe) data->is_wormhole = true;
+                if (f->f_op == &mattx_fops && !config_mattxfs_enabled) data->is_wormhole = true;
                 fput(f);        // 0083: local files and closed numbers are this kernel's business
             }
         }
 
         if (data->is_wormhole) {
-            if (get_kretprobe(ri) == &lseek_kprobe) { data->offset = (loff_t)sys_regs->si; data->whence = (int)sys_regs->dx; }
-            else if (get_kretprobe(ri) == &fsync_kprobe) { data->datasync = 0; /* fsync(fd) has ONE argument: rsi was garbage */ }
-            else if (get_kretprobe(ri) == &statx_kprobe) { data->flags = (int)sys_regs->dx; data->mask = (u32)sys_regs->r10; data->buf = (void __user *)sys_regs->r8; }
+            data->flags = (int)sys_regs->dx; data->mask = (u32)sys_regs->r10; data->buf = (void __user *)sys_regs->r8;
             sys_regs->di = -1; // Sabotage!
         }
     }
@@ -5867,8 +5825,6 @@ out:
 static int ret_handler_fileio(struct kretprobe_instance *ri, struct pt_regs *regs) {
     struct fileio_kretprobe_data *data = (struct fileio_kretprobe_data *)ri->data;
     int home_node = -1; u32 orig_pid = 0;
-    // fsync waits on its own ticket (task_work): it must not touch the per-guest slot of the legacy calls
-    bool ticketed = get_kretprobe(ri) == &fsync_kprobe && real_task_work_add;
 
     if (!data->is_wormhole) return 0;
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0; // THE ATOMIC SHIELD!
@@ -5877,42 +5833,19 @@ static int ret_handler_fileio(struct kretprobe_instance *ri, struct pt_regs *reg
     for (int i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            if (!ticketed) guest_registry[i].rpc_done = false;
+            guest_registry[i].rpc_done = false;
             break;
         }
     }
     spin_unlock(&guest_lock);
 
-    if (home_node != -1 && ticketed) {
-        struct mattx_fsync_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
-        if (tw) {
-            init_task_work(&tw->cb, mattx_fsync_tw_fn);
-            tw->orig_pid = orig_pid;
-            tw->home_node = home_node;
-            tw->fd = data->fd;
-            tw->datasync = data->datasync;
-
-            mattx_dbg("[HOOK] Intercepted fsync(fd=%d). Thread %d waits on its own ticket...\n", data->fd, current->pid);
-            // The sabotaged call returns -EBADF; the task_work overwrites it with the real result.
-            regs->ax = -EINTR;
-
-            if (real_task_work_add(current, &tw->cb, TWA_RESUME))
-                kfree(tw);
-        }
-        return 0;
-    }
-
-    // Fallback (lseek, statx, or no task_work resolver): the old way, freeze the whole group and let the
-    // rpc worker poll the per-guest slot. The home node answers fsync with req_id 0 then.
+    // statx: the old way, freeze the whole group and let the rpc worker poll the per-guest slot
     if (home_node != -1) {
         struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
         if (rpc) {
             INIT_WORK(&rpc->work, mattx_rpc_worker);
             rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node; rpc->remote_fd = data->fd;
-            
-            if (get_kretprobe(ri) == &lseek_kprobe) { rpc->is_lseek = true; rpc->offset = data->offset; rpc->whence = data->whence; }
-            else if (get_kretprobe(ri) == &fsync_kprobe) { rpc->is_fsync = true; rpc->datasync = data->datasync; }
-            else if (get_kretprobe(ri) == &statx_kprobe) { rpc->is_statx = true; rpc->mask = data->mask; rpc->flags = data->flags; rpc->statx_buffer = data->buf; }
+            rpc->is_statx = true; rpc->mask = data->mask; rpc->flags = data->flags; rpc->statx_buffer = data->buf;
 
             regs->ax = -EINTR;
             send_sig(SIGSTOP, current, 0);
@@ -5924,6 +5857,158 @@ static int ret_handler_fileio(struct kretprobe_instance *ri, struct pt_regs *reg
 
 
 
+
+// --- LSEEK / FSYNC HOOKS (0124) ---
+/*
+ * lseek() and fsync() of a Ghost fd in kprobe mode. The file operations of the Ghost file already send both to the home node
+ * on the thread's own ticket, so these hooks only have to get the call there: the entry handler takes it (di = -1), the
+ * return handler restores the fd and queues a task_work that calls the operation on the file. No SIGSTOP, no per-guest
+ * slot. The remote fd comes from the file (the local number of a dup() is not the home node's number).
+ */
+struct lseek_kretprobe_data {
+    unsigned long di;
+    loff_t offset;
+    unsigned int whence;
+    bool armed;
+};
+
+struct fsync_kretprobe_data {
+    unsigned long di;
+    struct mattx_fake_fd_info fi;
+    bool armed;
+};
+
+struct mattx_lseek_tw {
+    struct callback_head cb;
+    int fd;
+    loff_t offset;
+    unsigned int whence;
+};
+
+// Is fd a Ghost file whose calls this mode forwards? *fi gets a copy of what it stands for
+static bool mattx_fileio_hook_wanted(int fd, struct mattx_fake_fd_info *fi)
+{
+    struct file *f;
+    bool wanted = false;
+
+    if (config_mattxfs_enabled || !real_task_work_add || fd < 0 || !is_guest_process(current->tgid))
+        return false;
+    f = fget(fd);
+    if (!f)
+        return false;               // 0083: closed numbers are this kernel's business
+    if (f->f_op == &mattx_fops && f->private_data) {
+        if (fi)
+            *fi = *(struct mattx_fake_fd_info *)f->private_data;
+        wanted = true;
+    }
+    fput(f);
+    return wanted;
+}
+
+static void mattx_lseek_tw_fn(struct callback_head *cb)
+{
+    struct mattx_lseek_tw *tw = container_of(cb, struct mattx_lseek_tw, cb);
+    long ret = -EINTR;
+
+    if (!fatal_signal_pending(current)) {
+        struct file *f = fget(tw->fd);
+
+        ret = -EBADF;
+        if (f) {
+            ret = tw->whence > SEEK_MAX ? -EINVAL : vfs_llseek(f, tw->offset, tw->whence);
+            fput(f);
+        }
+    }
+    mattx_dbg("[RPC] Thread %d: lseek(fd=%d) returned %ld\n", current->pid, tw->fd, ret);
+    task_pt_regs(current)->ax = ret;
+    kfree(tw);
+}
+
+static int entry_handler_lseek(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct lseek_kretprobe_data *data = (struct lseek_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    data->armed = false;
+    if (!mattx_fileio_hook_wanted((int)sys_regs->di, NULL))
+        return 0;
+    data->di = sys_regs->di;
+    data->offset = (loff_t)sys_regs->si;
+    data->whence = (unsigned int)sys_regs->dx;
+    data->armed = true;
+    sys_regs->di = -1;                  // Sabotage
+    return 0;
+}
+
+static int ret_handler_lseek(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct lseek_kretprobe_data *data = (struct lseek_kretprobe_data *)ri->data;
+    struct mattx_lseek_tw *tw;
+
+    if (!data->armed)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the fd
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_lseek_tw_fn);
+    tw->fd = (int)data->di;
+    tw->offset = data->offset;
+    tw->whence = data->whence;
+    regs->ax = -EINTR;                  // the task_work overwrites it with the real result
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
+    }
+    return 0;
+}
+
+static int entry_handler_fsync(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct fsync_kretprobe_data *data = (struct fsync_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    data->armed = mattx_fileio_hook_wanted((int)sys_regs->di, &data->fi);
+    if (!data->armed)
+        return 0;
+    data->di = sys_regs->di;
+    sys_regs->di = -1;                  // Sabotage
+    return 0;
+}
+
+static int ret_handler_fsync(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct fsync_kretprobe_data *data = (struct fsync_kretprobe_data *)ri->data;
+    struct mattx_fsync_tw *tw;
+
+    if (!data->armed)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the fd
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_fsync_tw_fn);
+    tw->orig_pid = data->fi.orig_pid;
+    tw->home_node = data->fi.home_node;
+    tw->fd = data->fi.remote_fd;
+    tw->datasync = 0;                   // fsync(fd) has ONE argument
+
+    mattx_dbg("[HOOK] Intercepted fsync(fd=%d). Thread %d waits on its own ticket...\n", (int)data->di, current->pid);
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
+    }
+    return 0;
+}
 
 static struct kretprobe epoll_ctl_kprobe;
 static struct kretprobe epoll_wait_kprobe;
@@ -9653,8 +9738,29 @@ static struct kretprobe ftruncate_kprobe;
 struct mattx_ftruncate_tw {
     struct callback_head cb;
     struct mattx_fake_fd_info fi;
+    int fd;
     long length;
 };
+
+// 0123: the size limit of this process (ulimit -f, carried with the migration) is checked here: the home node's worker has
+// none. Like the kernel, only a file that GROWS past it is refused, with SIGXFSZ and EFBIG.
+static bool mattx_ftruncate_over_limit(int fd, long length)
+{
+    unsigned long limit = rlimit(RLIMIT_FSIZE);
+    struct kstat st;
+    struct file *f;
+    bool over = false;
+
+    if (limit == RLIM_INFINITY || (unsigned long)length <= limit)
+        return false;
+    f = fget(fd);
+    if (!f)
+        return false;
+    if (f->f_op == &mattx_fops && !vfs_getattr(&f->f_path, &st, STATX_SIZE, AT_STATX_SYNC_AS_STAT))
+        over = S_ISREG(st.mode) && (f->f_mode & FMODE_WRITE) && length > st.size;
+    fput(f);
+    return over;
+}
 
 static void mattx_ftruncate_tw_fn(struct callback_head *cb)
 {
@@ -9662,8 +9768,15 @@ static void mattx_ftruncate_tw_fn(struct callback_head *cb)
     struct iattr attr = { .ia_valid = ATTR_SIZE | ATTR_MTIME | ATTR_CTIME, .ia_size = tw->length };
     long ret = -EINTR;
 
-    if (!fatal_signal_pending(current))
-        ret = mattx_wormhole_fsetattr(tw->fi.orig_pid, tw->fi.home_node, tw->fi.remote_fd, &attr);
+    if (!fatal_signal_pending(current)) {
+        if (mattx_ftruncate_over_limit(tw->fd, tw->length)) {
+            mattx_dbg("[RPC] Thread %d: ftruncate to %ld is over RLIMIT_FSIZE: SIGXFSZ\n", current->pid, tw->length);
+            send_sig(SIGXFSZ, current, 0);
+            ret = -EFBIG;
+        } else {
+            ret = mattx_wormhole_fsetattr(tw->fi.orig_pid, tw->fi.home_node, tw->fi.remote_fd, &attr);
+        }
+    }
 
     mattx_dbg("[RPC] Thread %d: ftruncate(remote fd %u, length %ld) woke up: %ld\n", current->pid, tw->fi.remote_fd,
               tw->length, ret);
@@ -9718,6 +9831,7 @@ static int ret_handler_ftruncate(struct kretprobe_instance *ri, struct pt_regs *
     }
     init_task_work(&tw->cb, mattx_ftruncate_tw_fn);
     tw->fi = data->fi;
+    tw->fd = (int)data->di;
     tw->length = data->length;
     regs->ax = -EINTR;                  // the task_work overwrites it with the real result
     if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
@@ -12394,18 +12508,18 @@ int mattx_hooks_init(void) {
 
     memset(&lseek_kprobe, 0, sizeof(lseek_kprobe));
     lseek_kprobe.kp.symbol_name = "__x64_sys_lseek";
-    lseek_kprobe.entry_handler = entry_handler_fileio; // Use the unified handler!
-    lseek_kprobe.handler = ret_handler_fileio;         // Use the unified handler!
-    lseek_kprobe.data_size = sizeof(struct fileio_kretprobe_data);
+    lseek_kprobe.entry_handler = entry_handler_lseek; // Use the unified handler!
+    lseek_kprobe.handler = ret_handler_lseek;         // Use the unified handler!
+    lseek_kprobe.data_size = sizeof(struct lseek_kretprobe_data);
     lseek_kprobe.maxactive = 64;
     ret = mattx_register_kretprobe(&lseek_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for lseek, returned %d\n", ret);
 
     memset(&fsync_kprobe, 0, sizeof(fsync_kprobe));
     fsync_kprobe.kp.symbol_name = "__x64_sys_fsync";
-    fsync_kprobe.entry_handler = entry_handler_fileio; // Use the unified handler!
-    fsync_kprobe.handler = ret_handler_fileio;         // Use the unified handler!
-    fsync_kprobe.data_size = sizeof(struct fileio_kretprobe_data);
+    fsync_kprobe.entry_handler = entry_handler_fsync; // Use the unified handler!
+    fsync_kprobe.handler = ret_handler_fsync;         // Use the unified handler!
+    fsync_kprobe.data_size = sizeof(struct fsync_kretprobe_data);
     fsync_kprobe.maxactive = 64;
     ret = mattx_register_kretprobe(&fsync_kprobe);
     if (ret < 0) printk(KERN_ERR "MattX: register_kretprobe failed for fsync, returned %d\n", ret);

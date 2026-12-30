@@ -13671,12 +13671,26 @@ static void mattx_sys_fsetattr_kworker(struct work_struct *work)
                   (long long)req->a.size, req->req_id, ctx->target_node);
 
         if (req->a.valid & MATTX_SETATTR_SIZE) {
-            if (S_ISDIR(file_inode(f)->i_mode))
-                err = -EISDIR;
-            else if (!S_ISREG(file_inode(f)->i_mode) || !(f->f_mode & FMODE_WRITE))
-                err = -EINVAL;
-            else
-                err = vfs_truncate(&f->f_path, req->a.size);
+            // 0123: ftruncate() as the Deputy. vfs_truncate() as root kept the set-uid / set-gid bits of a file that an
+            // unprivileged process shortened, and do_ftruncate() is what knows the rules of an open descriptor
+            // (regular file, open for writing, no permission check of the path).
+            const struct cred *cred = NULL, *old = NULL;
+            struct task_struct *deputy = mattx_deputy_get(req->orig_pid);
+
+            if (!deputy) {
+                err = -ESRCH;
+            } else if (!real_do_ftruncate) {
+                mattx_dbg("[WORMHOLE] FSETATTR: do_ftruncate not resolved\n");
+                err = -EOPNOTSUPP;
+            } else {
+                cred = get_task_cred(deputy);
+                old = override_creds(cred);
+                err = real_do_ftruncate(f, req->a.size, 0);
+                revert_creds(old);
+                put_cred(cred);
+            }
+            if (deputy)
+                put_task_struct(deputy);
         }
         if (!err && (req->a.valid & ~MATTX_SETATTR_SIZE)) {
             const struct cred *deputy_cred = NULL, *old_cred;

@@ -104,6 +104,7 @@ mattx_zap_vma_ptes_fn real_zap_vma_ptes = NULL;
 mattx_vmf_insert_pfn_prot_fn real_vmf_insert_pfn_prot = NULL;
 mattx_unmap_mapping_range_fn real_unmap_mapping_range = NULL;
 mattx_alloc_file_clone_fn real_alloc_file_clone = NULL;
+mattx_do_ftruncate_fn real_do_ftruncate = NULL;
 
 
 static void mattx_resolve_hidden_symbols(void) {
@@ -123,6 +124,14 @@ static void mattx_resolve_hidden_symbols(void) {
     kp.symbol_name = "alloc_file_clone";
     if (register_kprobe(&kp) == 0) {
         real_alloc_file_clone = (mattx_alloc_file_clone_fn)kp.addr;
+        unregister_kprobe(&kp);
+    }
+
+    // 0123: ftruncate() of a proxy
+    memset(&kp, 0, sizeof(kp));
+    kp.symbol_name = "do_ftruncate";
+    if (register_kprobe(&kp) == 0) {
+        real_do_ftruncate = (mattx_do_ftruncate_fn)kp.addr;
         unregister_kprobe(&kp);
     }
 
