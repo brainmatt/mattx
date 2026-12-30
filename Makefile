@@ -56,7 +56,7 @@ PWD := $(shell pwd)
 CFLAGS_USER := -fPIE -pie -Wall -O2 $(shell pkg-config --cflags libnl-3.0 libnl-genl-3.0)
 LDFLAGS_USER := $(shell pkg-config --libs libnl-3.0 libnl-genl-3.0)
 
-all: module daemon stub migtest migtest2 migtest3 migtest4 servertestpoll servertestselect dfsatest epolltest threadtest threadtest2 threadtest_nofork dsmtest dsmstresstest dsmstresstest-debug dsmimagetest dsmimagetest-v1 dsmreadwritetest pipestorm mmaptest preadtest rebindtest recvflagstest thrsocktest pollwormhole epollmove dupmove efdmove sockmove shmdtmove shmctlmove identmove cwdmove contmove namemove optmove ctlmove limmove prctlmove fstatfsmove protmove libmove dirmove statmove pathmove
+all: module daemon stub migtest migtest2 migtest3 migtest4 servertestpoll servertestselect dfsatest epolltest threadtest threadtest2 threadtest_nofork dsmtest dsmstresstest dsmstresstest-debug dsmimagetest dsmimagetest-v1 dsmreadwritetest pipestorm mmaptest preadtest rebindtest recvflagstest thrsocktest pollwormhole epollmove dupmove efdmove sockmove shmdtmove shmctlmove identmove cwdmove contmove namemove optmove ctlmove limmove prctlmove fstatfsmove protmove libmove dirmove statmove pathmove shmmove
 
 module:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
@@ -125,6 +125,9 @@ statmove: bin/statmove.c
 
 pathmove: bin/pathmove.c
 	gcc -O2 -Wall -Wextra -pthread -o bin/pathmove bin/pathmove.c
+
+shmmove: bin/shmmove.c
+	gcc -O2 -Wall -Wextra -pthread -o bin/shmmove bin/shmmove.c
 
 namemove: bin/namemove.c
 	gcc -O2 -Wall -Wextra -pthread -o bin/namemove bin/namemove.c
@@ -204,7 +207,7 @@ thrsocktest: bin/thrsocktest.c
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
-	rm -f bin/migtest bin/migtest2 bin/migtest3 bin/migtest4 bin/servertestpoll bin/servertestselect bin/mattx-stub sbin/mattx-discd bin/dfsatest bin/epolltest bin/threadtest bin/threadtest2 bin/threadtest_nofork bin/dsmtest bin/dsmstresstest bin/dsmstresstest-debug bin/dsmimagetest bin/dsmreadwritetest bin/dsmimagetest-v1 bin/pipestorm bin/mmaptest bin/preadtest bin/rebindtest bin/recvflagstest bin/thrsocktest bin/pollwormhole bin/epollmove bin/dupmove bin/efdmove bin/sockmove bin/shmdtmove bin/shmctlmove bin/identmove bin/cwdmove bin/contmove bin/namemove bin/optmove bin/ctlmove bin/limmove bin/prctlmove bin/fstatfsmove bin/protmove bin/libmove bin/dirmove bin/statmove bin/pathmove
+	rm -f bin/migtest bin/migtest2 bin/migtest3 bin/migtest4 bin/servertestpoll bin/servertestselect bin/mattx-stub sbin/mattx-discd bin/dfsatest bin/epolltest bin/threadtest bin/threadtest2 bin/threadtest_nofork bin/dsmtest bin/dsmstresstest bin/dsmstresstest-debug bin/dsmimagetest bin/dsmreadwritetest bin/dsmimagetest-v1 bin/pipestorm bin/mmaptest bin/preadtest bin/rebindtest bin/recvflagstest bin/thrsocktest bin/pollwormhole bin/epollmove bin/dupmove bin/efdmove bin/sockmove bin/shmdtmove bin/shmctlmove bin/identmove bin/cwdmove bin/contmove bin/namemove bin/optmove bin/ctlmove bin/limmove bin/prctlmove bin/fstatfsmove bin/protmove bin/libmove bin/dirmove bin/statmove bin/pathmove bin/shmmove
 	rm -f mattxfs/Module.symvers
 
 install:
@@ -252,6 +255,7 @@ install:
 	sudo rm -f /usr/local/bin/dirmove
 	sudo rm -f /usr/local/bin/statmove
 	sudo rm -f /usr/local/bin/pathmove
+	sudo rm -f /usr/local/bin/shmmove
 	sudo rm -f /usr/local/bin/shmdtmove
 	sudo rm -f /usr/local/bin/shmctlmove
 	sudo rm -f /etc/mattx.conf
@@ -293,6 +297,7 @@ install:
 	sudo cp -f bin/dirmove /usr/local/bin/dirmove
 	sudo cp -f bin/statmove /usr/local/bin/statmove
 	sudo cp -f bin/pathmove /usr/local/bin/pathmove
+	sudo cp -f bin/shmmove /usr/local/bin/shmmove
 	sudo cp -f bin/shmdtmove /usr/local/bin/shmdtmove
 	sudo cp -f bin/shmctlmove /usr/local/bin/shmctlmove
 	sudo cp -f bin/epolltest /usr/local/bin/epolltest
@@ -368,6 +373,7 @@ uninstall:
 	sudo rm -f /usr/local/bin/dirmove
 	sudo rm -f /usr/local/bin/statmove
 	sudo rm -f /usr/local/bin/pathmove
+	sudo rm -f /usr/local/bin/shmmove
 	sudo rm -f /usr/local/bin/shmdtmove
 	sudo rm -f /usr/local/bin/shmctlmove
 	sudo rm -f /usr/local/bin/mattx-stub

@@ -9791,35 +9791,103 @@ EXPORT_SYMBOL(mattx_dsm_vm_ops);
 // DSM CONTROL PLANE (VM1 NATIVE EXECUTION)
 // ============================================================================
 
-// --- SHMGET KWORKER ---
-struct mattx_shmget_kworker_ctx { struct work_struct work; struct mattx_sys_shmget_req req; int target_node; };
-static void mattx_shmget_kworker(struct work_struct *work) {
-    struct mattx_shmget_kworker_ctx *ctx = container_of(work, struct mattx_shmget_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    int ret = -ENOSYS; struct task_struct *deputy = NULL;
+// --- THE SysV CALLS (0130 - 0133): what their kworkers share ---
+/*
+ * The kworker becomes the Deputy for one SysV call: its IPC namespace and its credentials. The call itself is the real
+ * system call, so whatever hangs on it (the garbage collector of IPC_RMID) still sees it.
+ */
+struct mattx_shm_as {
+    struct task_struct *deputy;
+    struct nsproxy *old_ns;
+    const struct cred *cred;
+    const struct cred *old_cred;
+};
 
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy && real_sys_shmget) {
-        // THE SILENT NINJA: Steal the IPC Namespace!
-        struct nsproxy *old_ns = current->nsproxy;
-        current->nsproxy = deputy->nsproxy;
-        const struct cred *old_cred = override_creds(deputy->cred);
-
-        regs.di = ctx->req.key; regs.si = ctx->req.size; regs.dx = ctx->req.shmflg;
-        ret = real_sys_shmget(&regs);
-
-        revert_creds(old_cred);
-        current->nsproxy = old_ns;
-        put_task_struct(deputy);
+static int mattx_shm_as_begin(struct mattx_shm_as *as, u32 orig_pid)
+{
+    as->deputy = mattx_deputy_get(orig_pid);
+    if (!as->deputy)
+        return -ESRCH;
+    if (READ_ONCE(as->deputy->flags) & PF_EXITING) {
+        put_task_struct(as->deputy);
+        return -ESRCH;
     }
-
-    struct mattx_sys_shmget_reply reply = { .orig_pid = ctx->req.orig_pid, .shmid = ret, .error = (ret < 0) ? ret : 0 };
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_SHMGET_REPLY, &reply, sizeof(reply));
-    kfree(ctx);
+    as->old_ns = current->nsproxy;
+    current->nsproxy = as->deputy->nsproxy;
+    as->cred = get_task_cred(as->deputy);
+    as->old_cred = override_creds(as->cred);
+    return 0;
 }
-static void handle_sys_shmget_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_shmget_req *req = payload; struct mattx_shmget_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_shmget_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
+
+static void mattx_shm_as_end(struct mattx_shm_as *as)
+{
+    revert_creds(as->old_cred);
+    put_cred(as->cred);
+    current->nsproxy = as->old_ns;
+    put_task_struct(as->deputy);
+}
+
+// --- SHMGET (0130) ---
+struct mattx_shmget_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_shmget_req req; };
+
+static void mattx_shmget_kworker(struct work_struct *work)
+{
+    struct mattx_shmget_kworker_ctx *ctx = container_of(work, struct mattx_shmget_kworker_ctx, work);
+    struct mattx_sys_shmget_req *req = &ctx->req;
+    struct mattx_sys_shmget_reply reply = { .orig_pid = req->orig_pid, .req_id = req->req_id };
+    struct mattx_shm_as as;
+    struct pt_regs regs;
+    int begin = mattx_path_work_begin(ctx->target_node, req->orig_pid, req->req_id);
+
+    reply.error = begin;
+    if (!begin) {
+        reply.error = real_sys_shmget ? mattx_shm_as_begin(&as, req->orig_pid) : -ENOSYS;
+        if (!reply.error) {
+            memset(&regs, 0, sizeof(regs));
+            regs.di = req->key;
+            regs.si = req->size;
+            regs.dx = req->shmflg;
+            reply.error = real_sys_shmget(&regs);
+            mattx_shm_as_end(&as);
+        }
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);     // done: the real result goes back
+    }
+    mattx_dbg("[WORMHOLE] shmget(0x%x, %llu, 0%o) for PID %u: %d\n", req->key, req->size, req->shmflg, req->orig_pid,
+              reply.error);
+    if (begin != 1)
+        mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_SHMGET_REPLY, &reply, sizeof(reply));
+    kfree(ctx);
+    atomic_dec(&mattx_cancellable_inflight);
+}
+
+static void handle_sys_shmget_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_shmget_req *req = payload;
+    struct mattx_shmget_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
+    if (!ctx) {
+        struct mattx_sys_shmget_reply bad = { .orig_pid = req->orig_pid, .req_id = req->req_id, .error = -ENOMEM };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_SHMGET_REPLY, &bad, sizeof(bad));
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_shmget_kworker);
+    ctx->req = *req;
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
+}
+
+static void handle_sys_shmget_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_shmget_reply *reply = payload;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0);
 }
 
 // --- SHMCTL KWORKER ---
@@ -9913,18 +9981,6 @@ static void handle_sys_shmdt_req(struct mattx_link *link, struct mattx_header *h
 }
 
 // --- VM2 REPLY HANDLERS ---
-static void handle_sys_shmget_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_shmget_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = (reply->error < 0) ? reply->error : reply->shmid;
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
-        }
-    }
-    spin_unlock(&guest_lock);
-}
-
 static void handle_sys_shmctl_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_shmctl_reply *reply = payload;
     spin_lock(&guest_lock);

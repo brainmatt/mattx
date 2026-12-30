@@ -2427,8 +2427,9 @@ struct mattx_sys_unlink_reply {
 
 
 // --- DSM Payloads ---
-struct mattx_sys_shmget_req { u32 orig_pid; int key; size_t size; int shmflg; };
-struct mattx_sys_shmget_reply { u32 orig_pid; int shmid; int error; };
+// shmget() (0130): ticket based
+struct mattx_sys_shmget_req { u32 orig_pid; u32 req_id; s32 key; s32 shmflg; u64 size; };
+struct mattx_sys_shmget_reply { u32 orig_pid; int error; u32 req_id; u32 pad; };   // error: the shmid, or -errno
 
 struct mattx_sys_shmat_req { u32 orig_pid; int shmid; unsigned long shmaddr; int shmflg; };
 struct mattx_sys_shmat_reply { u32 orig_pid; unsigned long ret_addr; size_t size; int error; };

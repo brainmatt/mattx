@@ -309,10 +309,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_PIPE2_REQ, &req, sizeof(req));
 
     // --- DSM WORKERS ---
-    } else if (rpc->is_shmget) {
-        struct mattx_sys_shmget_req req = { .orig_pid = rpc->orig_pid, .key = rpc->shm_key, .size = rpc->shm_size, .shmflg = rpc->shm_flg };
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_SHMGET_REQ, &req, sizeof(req));
-
     } else if (rpc->is_shmctl) {
         struct mattx_sys_shmctl_req req = { .orig_pid = rpc->orig_pid, .shmid = rpc->shm_id, .cmd = rpc->shm_cmd };
 
@@ -764,20 +760,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 }
 
             // --- DSM AWAKENING ---
-            } else if (rpc->is_shmget) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) error = guest_registry[i].rpc_fsync_res; 
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                if (regs) regs->ax = error;
-
-
             } else if (rpc->is_shmctl) {
                 struct pt_regs *regs = task_pt_regs(surrogate);
                 int error = -EINTR; void *read_buf = NULL;
@@ -11628,46 +11610,87 @@ static int ret_handler_tgkill(struct kretprobe_instance *ri, struct pt_regs *reg
 // DSM CONTROL PLANE KPROBES
 // ============================================================================
 
-// --- SHMGET ---
-struct shmget_kretprobe_data { int key; size_t size; int shmflg; };
+// --- SHMGET (0130) ---
+struct shmget_kretprobe_data { unsigned long si; int key; int shmflg; bool armed; };
 static struct kretprobe shmget_kprobe;
 
-static int entry_handler_shmget(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct shmget_kretprobe_data *data = (struct shmget_kretprobe_data *)ri->data;
-        struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-        data->key = (int)sys_regs->di;
-        data->size = (size_t)sys_regs->si;
-        data->shmflg = (int)sys_regs->dx;
-        sys_regs->di = -1; // Sabotage!
+struct mattx_shmget_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int key;
+    int shmflg;
+    size_t size;
+};
+
+static void mattx_shmget_tw_fn(struct callback_head *cb)
+{
+    struct mattx_shmget_tw *tw = container_of(cb, struct mattx_shmget_tw, cb);
+    struct mattx_sys_shmget_req req = { .orig_pid = tw->orig_pid, .key = tw->key, .shmflg = tw->shmflg, .size = tw->size };
+    struct mattx_ticket *t = NULL;
+    long ret = -EINTR;
+
+    if (fatal_signal_pending(current))
+        goto out;
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, 0);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
     }
+    req.req_id = t->req_id;
+    mattx_dbg("[RPC] Thread %d: shmget(0x%x, %zu) as req %u...\n", current->pid, tw->key, tw->size, t->req_id);
+    ret = mattx_kpath_call(t, tw->home_node, MATTX_MSG_SYS_SHMGET_REQ, &req, sizeof(req));
+    mattx_dbg("[RPC] Thread %d: shmget(0x%x) returned %ld\n", current->pid, tw->key, ret);
+out:
+    mattx_ticket_del(t);
+    task_pt_regs(current)->ax = ret;
+    kfree(tw);
+}
+
+static int entry_handler_shmget(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct shmget_kretprobe_data *data = (struct shmget_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    data->armed = real_task_work_add && is_guest_process(current->tgid);
+    if (!data->armed)
+        return 0;
+    data->key = (int)sys_regs->di;
+    data->si = sys_regs->si;
+    data->shmflg = (int)sys_regs->dx;
+    // The size, not the key: with a key of -1 and IPC_CREAT the local call would CREATE a segment on this node.
+    // No segment can have (or get) this size, so the local call changes nothing.
+    sys_regs->si = ULONG_MAX;
     return 0;
 }
 
-static int ret_handler_shmget(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (!is_guest_process(current->tgid)) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-
+static int ret_handler_shmget(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
     struct shmget_kretprobe_data *data = (struct shmget_kretprobe_data *)ri->data;
-    int home_node = -1; u32 orig_pid = 0;
+    struct mattx_shmget_tw *tw;
+    int home_node;
+    u32 orig_pid;
 
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) {
-            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; break;
-        }
+    if (!data->armed)
+        return 0;
+    task_pt_regs(current)->si = data->si;       // on every path: a restart needs the size
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING) || !mattx_kpath_guest(&orig_pid, &home_node))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
     }
-    spin_unlock(&guest_lock);
-
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_shmget = true; rpc->shm_key = data->key; rpc->shm_size = data->size; rpc->shm_flg = data->shmflg;
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    init_task_work(&tw->cb, mattx_shmget_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->key = data->key;
+    tw->shmflg = data->shmflg;
+    tw->size = data->si;
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
