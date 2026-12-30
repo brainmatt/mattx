@@ -309,33 +309,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
         if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_PIPE2_REQ, &req, sizeof(req));
 
     // --- DSM WORKERS ---
-    } else if (rpc->is_shmctl) {
-        struct mattx_sys_shmctl_req req = { .orig_pid = rpc->orig_pid, .shmid = rpc->shm_id, .cmd = rpc->shm_cmd };
-
-        // 0092: IPC_SET reads from the caller's memory, which only this node has
-        if (rpc->shm_cmd == IPC_SET) {
-            struct task_struct *t;
-
-            rcu_read_lock();
-            t = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID);
-            if (t)
-                get_task_struct(t);
-            rcu_read_unlock();
-            if (t) {
-                if (access_process_vm(t, (unsigned long)rpc->buff, req.data, sizeof(struct shmid64_ds), 0) == sizeof(struct shmid64_ds))
-                    req.data_len = sizeof(struct shmid64_ds);
-                put_task_struct(t);
-            }
-        }
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_SHMCTL_REQ, &req, sizeof(req));
-
-    } else if (rpc->is_shmdt) {
-        struct mattx_sys_shmdt_req req = { .orig_pid = rpc->orig_pid, .shmaddr = rpc->shm_addr };
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_SHMDT_REQ, &req, sizeof(req));
-
-    } else if (rpc->is_shmat) {
-        struct mattx_sys_shmat_req req = { .orig_pid = rpc->orig_pid, .shmid = rpc->shm_id, .shmaddr = rpc->shm_addr, .shmflg = rpc->shm_flg };
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_SHMAT_REQ, &req, sizeof(req));
 
 
 
@@ -760,170 +733,6 @@ static void mattx_rpc_worker(struct work_struct *work) {
                 }
 
             // --- DSM AWAKENING ---
-            } else if (rpc->is_shmctl) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR; void *read_buf = NULL;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) { error = guest_registry[i].rpc_fsync_res; read_buf = guest_registry[i].rpc_read_buf; }
-                        guest_registry[i].rpc_read_buf = NULL; break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                
-                // 0092: as many bytes as the command writes, also for the commands that return a positive number
-                if (error >= 0 && mattx_shmctl_out_len(rpc->shm_cmd)) {
-                    size_t len = mattx_shmctl_out_len(rpc->shm_cmd);
-
-                    if (!read_buf)
-                        error = -ENOMEM;
-                    else if (access_process_vm(surrogate, (unsigned long)rpc->buff, read_buf, len, FOLL_WRITE | FOLL_FORCE) != len)
-                        error = -EFAULT;
-                }
-                if (read_buf) kfree(read_buf);
-                if (regs) regs->ax = error;
-
-
-            // --- SHMDT AWAKENING / DSM MESI PROTOCOL ---
-            } else if (rpc->is_shmdt) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR;
-                unsigned long size_to_unmap = 0;
-
-                // --- THE FUNERAL FLUSH (MODE 2) ---
-                struct mattx_dsm_mapping dead;
-                bool have_dead = false;
-
-                memset(&dead, 0, sizeof(dead));
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) {
-                            error = guest_registry[i].rpc_fsync_res; 
-                            // Find the Hollow VMA size and remove it from the map!
-                            // 0091: only if the home node detached. Else the Hollow VMA stays, and its pages with it.
-                            for (int d = 0; error == 0 && d < guest_registry[i].dsm_count; d++) {
-                                if (guest_registry[i].dsm_map[d].base_addr == rpc->shm_addr) {
-                                    size_to_unmap = guest_registry[i].dsm_map[d].size;
-
-                                    // The mapping (with the registry's reference on its tables) is ours now: it is
-                                    // flushed and freed outside the spinlock. The last slot moves into the hole and is
-                                    // CLEARED, so that a later shmat can never inherit its stale tables.
-                                    dead = guest_registry[i].dsm_map[d];
-                                    have_dead = true;
-                                    guest_registry[i].dsm_map[d] = guest_registry[i].dsm_map[--guest_registry[i].dsm_count];
-                                    memset(&guest_registry[i].dsm_map[guest_registry[i].dsm_count], 0, sizeof(struct mattx_dsm_mapping));
-                                    break;
-                                }
-                            }
-                        }
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                // 3. Fire the Data Bombs safely outside the spinlock (the pages are freed further down)
-                if (have_dead && config_dsm_mode == 2)
-                    mattx_dsm_map_flush(&dead, rpc->orig_pid, rpc->home_node, "shmdt");
-
-                // The Magic Trick: Destroy the Hollow VMA on VM2!
-                if (error == 0 && size_to_unmap > 0) {
-                    if (surrogate->mm) {
-                        kthread_use_mm(surrogate->mm);
-                        vm_munmap(rpc->shm_addr, size_to_unmap);
-                        kthread_unuse_mm(surrogate->mm);
-                        mattx_dbg("[DSM] Hollow VMA at 0x%lx (Size: %lu) destroyed on VM2.\n", rpc->shm_addr, size_to_unmap);
-                    } else {
-                        mattx_dbg("[DSM] Warning: Surrogate has no mm, cannot unmap Hollow VMA.\n");
-                    }
-                }
-
-                // Only now, with the Hollow VMA gone and no PTE left that points at them, the pages and the
-                // tables can be freed (before, a PTE could point at a freed page for a moment)
-                if (have_dead)
-                    mattx_dsm_map_put(&dead);
-
-                if (regs) regs->ax = error;
-
-
-            // --- SHMAT AWAKENING (THE HOLLOW CARVING) ---
-            } else if (rpc->is_shmat) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int rpc_err = -EINTR;
-                long final_ret = -EINTR; // 64-bit return value!
-                size_t shm_size = 0;
-                unsigned long ret_addr = 0;
-                void *read_buf = NULL;
-
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) {
-                            rpc_err = guest_registry[i].rpc_fsync_res;
-                            shm_size = guest_registry[i].rpc_lseek_res; // We stored the size here!
-                            read_buf = guest_registry[i].rpc_read_buf;
-                        }
-                        guest_registry[i].rpc_read_buf = NULL;
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                final_ret = rpc_err; // Default to the RPC error code
-
-                if (rpc_err == 0 && read_buf && shm_size > 0) {
-                    memcpy(&ret_addr, read_buf, sizeof(unsigned long));
-                    
-                    // --- THE HOLLOW CARVING ---
-                    kthread_use_mm(surrogate->mm);
-                    
-                    unsigned long prot = PROT_READ | PROT_WRITE;
-                    if (rpc->shm_flg & SHM_RDONLY) prot = PROT_READ;
-                    
-                    unsigned long map_flags = MAP_SHARED | MAP_ANONYMOUS;
-                    if (rpc->shm_addr) map_flags |= MAP_FIXED; // If user requested specific address
-
-                    // 1. Carve the blank VMA
-                    unsigned long hollow_addr = vm_mmap(NULL, ret_addr, shm_size, prot, map_flags, 0);
-                    
-                    if (!IS_ERR_VALUE(hollow_addr)) {
-                        // 2. The Tripwire Injection!
-                        mmap_write_lock(surrogate->mm);
-                        struct vm_area_struct *vma = find_vma(surrogate->mm, hollow_addr);
-                        if (vma && vma->vm_start == hollow_addr) {
-                            
-                            vma->vm_ops = &mattx_dsm_vm_ops; // Lay the trap!
-                            vm_flags_set(vma, vma->vm_flags | VM_PFNMAP); // Pure hardware PFN mapping!
-                            
-                            // 3. Register it in the DSM Map: its tables are sized by the segment, and the
-                            // map of a guest grows on demand, so there is no limit on the segments
-                            {
-                                struct mattx_dsm_mapping dm;
-
-                                if (mattx_dsm_map_init(&dm, hollow_addr, rpc->shm_id, shm_size) == 0 &&
-                                    mattx_dsm_map_add(surrogate->tgid, &dm) == 0)
-                                    mattx_dbg("[DSM] Hollow VMA carved at 0x%lx (Size: %zu, SHMID: %d). Tripwire armed!\n", hollow_addr, shm_size, rpc->shm_id);
-                                else
-                                    printk(KERN_ERR "MattX:[DSM] Could not register the DSM mapping of SHMID %d (Size: %zu): out of memory or Surrogate gone\n", rpc->shm_id, shm_size);
-                            }
-                        }
-                        mmap_write_unlock(surrogate->mm);
-                        final_ret = (long)hollow_addr; // Safe 64-bit assignment!
-                    } else {
-                        final_ret = (long)hollow_addr; // Return the mmap error
-                    }
-                    
-                    kthread_unuse_mm(surrogate->mm);
-                }
-                
-                if (read_buf) kfree(read_buf);
-                if (regs) regs->ax = final_ret; // Inject the clean 64-bit pointer!
-
-
-                
-
-
             // --- FD-Creating Syscalls (open, socket) fall through here! ---
             } else if (remote_fd >= 0) {
                 struct pt_regs *regs = task_pt_regs(surrogate);
@@ -11695,29 +11504,82 @@ static int ret_handler_shmget(struct kretprobe_instance *ri, struct pt_regs *reg
     return 0;
 }
 
-// --- SHMCTL ---
-struct shmctl_kretprobe_data { int shmid; int cmd; void __user *buf; };
+// --- SHMCTL (0131) ---
+struct shmctl_kretprobe_data { unsigned long di; int shmid; int cmd; void __user *buf; bool armed; };
 static struct kretprobe shmctl_kprobe;
 
-static int entry_handler_shmctl(struct kretprobe_instance *ri, struct pt_regs *regs) {
+struct mattx_shmctl_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int shmid;
+    int cmd;
+    void __user *buf;
+};
+
+static void mattx_shmctl_tw_fn(struct callback_head *cb)
+{
+    struct mattx_shmctl_tw *tw = container_of(cb, struct mattx_shmctl_tw, cb);
+    struct mattx_sys_shmctl_req req = { .orig_pid = tw->orig_pid, .shmid = tw->shmid, .cmd = tw->cmd };
+    struct mattx_ticket *t = NULL;
+    long ret = -EINTR;
+    size_t len;
+
+    if (fatal_signal_pending(current))
+        goto out;
+    // 0092: IPC_SET reads from the caller's memory, which only this node has
+    if (tw->cmd == IPC_SET) {
+        if (copy_from_user(req.data, tw->buf, sizeof(struct shmid64_ds))) {
+            ret = -EFAULT;
+            goto out;
+        }
+        req.data_len = sizeof(struct shmid64_ds);
+    }
+    t = mattx_ticket_add(tw->orig_pid, tw->home_node, MATTX_SHMCTL_DATA);
+    if (!t) {
+        ret = -ENOMEM;
+        goto out;
+    }
+    req.req_id = t->req_id;
+    mattx_dbg("[RPC] Thread %d: shmctl(%d, %d) as req %u...\n", current->pid, tw->shmid, tw->cmd, t->req_id);
+    ret = mattx_kpath_call(t, tw->home_node, MATTX_MSG_SYS_SHMCTL_REQ, &req, sizeof(req));
+    // 0092: as many bytes as the command writes, also for the commands that return a positive number
+    len = mattx_shmctl_out_len(tw->cmd);
+    if (ret >= 0 && len) {
+        if (!t->data || t->data_len < len)
+            ret = -EIO;
+        else if (copy_to_user(tw->buf, t->data, len))
+            ret = -EFAULT;
+    }
+    mattx_dbg("[RPC] Thread %d: shmctl(%d, %d) returned %ld\n", current->pid, tw->shmid, tw->cmd, ret);
+out:
+    mattx_ticket_del(t);
+    task_pt_regs(current)->ax = ret;
+    kfree(tw);
+}
+
+static int entry_handler_shmctl(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
     struct shmctl_kretprobe_data *data = (struct shmctl_kretprobe_data *)ri->data;
     struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-    
+
     // ALWAYS save the arguments so we can check them in the return handler!
+    data->di = sys_regs->di;
     data->shmid = (int)sys_regs->di;
     data->cmd = (int)sys_regs->si;
     data->buf = (void __user *)sys_regs->dx;
-
-    // Only sabotage the syscall if it's a guest process!
-    if (is_guest_process(current->tgid)) {
+    data->armed = real_task_work_add && is_guest_process(current->tgid);
+    if (data->armed)
         sys_regs->di = -1; // Sabotage!
-    }
     return 0;
 }
 
-
-static int ret_handler_shmctl(struct kretprobe_instance *ri, struct pt_regs *regs) {
+static int ret_handler_shmctl(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
     struct shmctl_kretprobe_data *data = (struct shmctl_kretprobe_data *)ri->data;
+    struct mattx_shmctl_tw *tw;
+    int home_node;
+    u32 orig_pid;
 
     // --- NEW: THE GARBAGE COLLECTOR (VM1) ---
     // If ANY process (native, Kworker, or guest) successfully destroys a shared memory segment,
@@ -11736,130 +11598,351 @@ static int ret_handler_shmctl(struct kretprobe_instance *ri, struct pt_regs *reg
     }
     // ----------------------------------------
 
-    if (!is_guest_process(current->tgid)) return 0;
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-
-    int home_node = -1; u32 orig_pid = 0;
-
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) {
-            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; break;
-        }
+    if (!data->armed)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the id
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING) || !mattx_kpath_guest(&orig_pid, &home_node))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
     }
-    spin_unlock(&guest_lock);
-
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_shmctl = true; rpc->shm_id = data->shmid; rpc->shm_cmd = data->cmd; rpc->buff = data->buf;
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    init_task_work(&tw->cb, mattx_shmctl_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->shmid = data->shmid;
+    tw->cmd = data->cmd;
+    tw->buf = data->buf;
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
 
-
-// --- SHMDT ---
-struct shmdt_kretprobe_data { unsigned long shmaddr; };
+// --- SHMDT (0132) ---
+struct shmdt_kretprobe_data { unsigned long shmaddr; bool armed; };
 static struct kretprobe shmdt_kprobe;
 
 static void mattx_shm_disarm_schedule(unsigned long addr, long ret);   // 0047 (issue #84), defined below
 
-static int entry_handler_shmdt(struct kretprobe_instance *ri, struct pt_regs *regs) {
+struct mattx_shmdt_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    unsigned long shmaddr;
+};
+
+/*
+ * The home node has detached @addr: the Surrogate's Hollow VMA there goes, with its dirty pages sent home first.
+ * Runs in the thread that called shmdt().
+ */
+static void mattx_shm_drop_hollow(u32 orig_pid, int home_node, unsigned long addr)
+{
+    struct mattx_dsm_mapping dead;
+    bool have_dead = false;
+    unsigned long size_to_unmap = 0;
+    int i, d;
+
+    memset(&dead, 0, sizeof(dead));
+    spin_lock(&guest_lock);
+    for (i = 0; i < guest_count; i++) {
+        if (guest_registry[i].local_pid != current->tgid)
+            continue;
+        for (d = 0; d < guest_registry[i].dsm_count; d++) {
+            if (guest_registry[i].dsm_map[d].base_addr == addr) {
+                size_to_unmap = guest_registry[i].dsm_map[d].size;
+
+                // The mapping (with the registry's reference on its tables) is ours now: it is flushed and freed
+                // outside the spinlock. The last slot moves into the hole and is CLEARED, so that a later shmat
+                // can never inherit its stale tables.
+                dead = guest_registry[i].dsm_map[d];
+                have_dead = true;
+                guest_registry[i].dsm_map[d] = guest_registry[i].dsm_map[--guest_registry[i].dsm_count];
+                memset(&guest_registry[i].dsm_map[guest_registry[i].dsm_count], 0, sizeof(struct mattx_dsm_mapping));
+                break;
+            }
+        }
+        break;
+    }
+    spin_unlock(&guest_lock);
+
+    // Fire the Data Bombs safely outside the spinlock (the pages are freed further down)
+    if (have_dead && config_dsm_mode == 2)
+        mattx_dsm_map_flush(&dead, orig_pid, home_node, "shmdt");
+
+    // The Magic Trick: Destroy the Hollow VMA on VM2!
+    if (size_to_unmap > 0) {
+        if (current->mm) {
+            vm_munmap(addr, size_to_unmap);
+            mattx_dbg("[DSM] Hollow VMA at 0x%lx (Size: %lu) destroyed on VM2.\n", addr, size_to_unmap);
+        } else {
+            mattx_dbg("[DSM] Warning: Surrogate has no mm, cannot unmap Hollow VMA.\n");
+        }
+    }
+
+    // Only now, with the Hollow VMA gone and no PTE left that points at them, the pages and the tables can be freed
+    if (have_dead)
+        mattx_dsm_map_put(&dead);
+}
+
+// Asks the home node to detach @addr from the Deputy and waits. Returns what shmdt() returned there, or -errno.
+static long mattx_shm_detach_home(u32 orig_pid, int home_node, unsigned long addr)
+{
+    struct mattx_sys_shmdt_req req = { .orig_pid = orig_pid, .shmaddr = addr };
+    struct mattx_ticket *t = mattx_ticket_add(orig_pid, home_node, 0);
+    long ret;
+
+    if (!t)
+        return -ENOMEM;
+    req.req_id = t->req_id;
+    mattx_dbg("[RPC] Thread %d: shmdt(0x%lx) as req %u...\n", current->pid, addr, t->req_id);
+    ret = mattx_kpath_call(t, home_node, MATTX_MSG_SYS_SHMDT_REQ, &req, sizeof(req));
+    mattx_ticket_del(t);
+    return ret;
+}
+
+static void mattx_shmdt_tw_fn(struct callback_head *cb)
+{
+    struct mattx_shmdt_tw *tw = container_of(cb, struct mattx_shmdt_tw, cb);
+    long ret = -EINTR;
+
+    if (!fatal_signal_pending(current)) {
+        ret = mattx_shm_detach_home(tw->orig_pid, tw->home_node, tw->shmaddr);
+        // 0091: only if the home node detached. Else the Hollow VMA stays, and its pages with it.
+        if (ret == 0)
+            mattx_shm_drop_hollow(tw->orig_pid, tw->home_node, tw->shmaddr);
+        mattx_dbg("[RPC] Thread %d: shmdt(0x%lx) returned %ld\n", current->pid, tw->shmaddr, ret);
+    }
+    task_pt_regs(current)->ax = ret;
+    kfree(tw);
+}
+
+static int entry_handler_shmdt(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
     struct shmdt_kretprobe_data *data = (struct shmdt_kretprobe_data *)ri->data;
     struct pt_regs *sys_regs = SYSCALL_REGS(regs);
 
     // ALWAYS save the address: the return handler of a native process needs it (0047), a guest needs it for the RPC
     data->shmaddr = (unsigned long)sys_regs->di;
-    if (is_guest_process(current->tgid)) {
+    data->armed = real_task_work_add && is_guest_process(current->tgid);
+    if (data->armed)
         sys_regs->di = -1; // Sabotage!
-    }
     return 0;
 }
 
-static int ret_handler_shmdt(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (!is_guest_process(current->tgid)) {
+static int ret_handler_shmdt(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct shmdt_kretprobe_data *data = (struct shmdt_kretprobe_data *)ri->data;
+    struct mattx_shmdt_tw *tw;
+    int home_node;
+    u32 orig_pid;
+
+    if (!data->armed) {
         // 0047 (issue #84): the native shmdt() fails with EINVAL when the P2 write-notify swapped the ops of the VMA
-        struct shmdt_kretprobe_data *nd = (struct shmdt_kretprobe_data *)ri->data;
-        mattx_shm_disarm_schedule(nd->shmaddr, (long)regs_return_value(regs));
+        if (!is_guest_process(current->tgid))
+            mattx_shm_disarm_schedule(data->shmaddr, (long)regs_return_value(regs));
         return 0;
     }
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-
-    struct shmdt_kretprobe_data *data = (struct shmdt_kretprobe_data *)ri->data;
-    int home_node = -1; u32 orig_pid = 0;
-
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) {
-            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; break;
-        }
+    task_pt_regs(current)->di = data->shmaddr;  // on every path: a restart needs the address
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING) || !mattx_kpath_guest(&orig_pid, &home_node))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
     }
-    spin_unlock(&guest_lock);
-
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_shmdt = true; rpc->shm_addr = data->shmaddr;
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    init_task_work(&tw->cb, mattx_shmdt_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->shmaddr = data->shmaddr;
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }
 
 
-// --- SHMAT ---
-struct shmat_kretprobe_data { int shmid; unsigned long shmaddr; int shmflg; };
+// --- SHMAT (0133) ---
+struct shmat_kretprobe_data { unsigned long di; int shmid; unsigned long shmaddr; int shmflg; bool armed; };
 static struct kretprobe shmat_kprobe;
 
-static int entry_handler_shmat(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (is_guest_process(current->tgid)) {
-        struct shmat_kretprobe_data *data = (struct shmat_kretprobe_data *)ri->data;
-        struct pt_regs *sys_regs = SYSCALL_REGS(regs);
-        data->shmid = (int)sys_regs->di;
-        data->shmaddr = (unsigned long)sys_regs->si;
-        data->shmflg = (int)sys_regs->dx;
-        sys_regs->di = -1; // Sabotage!
+struct mattx_shmat_tw {
+    struct callback_head cb;
+    u32 orig_pid;
+    int home_node;
+    int shmid;
+    int shmflg;
+    unsigned long shmaddr;
+};
+
+// Asks the home node to attach segment @shmid to the Deputy. 0: *addr and *size say where and how much.
+static long mattx_shm_attach_home(struct mattx_shmat_tw *tw, unsigned long shmaddr, unsigned long *addr,
+                                  unsigned long *size)
+{
+    struct mattx_sys_shmat_req req = { .orig_pid = tw->orig_pid, .shmid = tw->shmid, .shmflg = tw->shmflg,
+                                       .shmaddr = shmaddr };
+    struct mattx_ticket *t = mattx_ticket_add(tw->orig_pid, tw->home_node, 2 * sizeof(u64));
+    long ret;
+
+    if (!t)
+        return -ENOMEM;
+    req.req_id = t->req_id;
+    mattx_dbg("[RPC] Thread %d: shmat(%d, 0x%lx) as req %u...\n", current->pid, tw->shmid, shmaddr, t->req_id);
+    ret = mattx_kpath_call(t, tw->home_node, MATTX_MSG_SYS_SHMAT_REQ, &req, sizeof(req));
+    if (!ret) {
+        if (!t->data || t->data_len != 2 * sizeof(u64)) {
+            ret = -EIO;
+        } else {
+            *addr = ((u64 *)t->data)[0];
+            *size = ((u64 *)t->data)[1];
+            if (!*size)
+                ret = -EIO;
+        }
     }
+    mattx_ticket_del(t);
+    return ret;
+}
+
+/*
+ * THE HOLLOW CARVING: the blank VMA of @size bytes at exactly @addr (where the Deputy has the segment), its tripwires and
+ * its entry in the DSM map. @fixed: what may already be at @addr is replaced, else it must be free.
+ */
+static long mattx_shm_carve(u32 shmid, int shmflg, unsigned long addr, unsigned long size, unsigned long fixed)
+{
+    unsigned long prot = PROT_READ | PROT_WRITE;
+    struct vm_area_struct *vma;
+    unsigned long hollow_addr;
+
+    if (shmflg & SHM_RDONLY)
+        prot = PROT_READ;
+
+    // 1. Carve the blank VMA
+    hollow_addr = vm_mmap(NULL, addr, size, prot, MAP_SHARED | MAP_ANONYMOUS | fixed, 0);
+    if (IS_ERR_VALUE(hollow_addr))
+        return (long)hollow_addr;
+
+    // 2. The Tripwire Injection!
+    mmap_write_lock(current->mm);
+    vma = find_vma(current->mm, hollow_addr);
+    if (vma && vma->vm_start == hollow_addr) {
+        struct mattx_dsm_mapping dm;
+
+        vma->vm_ops = &mattx_dsm_vm_ops; // Lay the trap!
+        vm_flags_set(vma, vma->vm_flags | VM_PFNMAP); // Pure hardware PFN mapping!
+
+        // 3. Register it in the DSM Map: its tables are sized by the segment, and the map of a guest grows on
+        // demand, so there is no limit on the segments
+        if (mattx_dsm_map_init(&dm, hollow_addr, shmid, size) == 0 && mattx_dsm_map_add(current->tgid, &dm) == 0)
+            mattx_dbg("[DSM] Hollow VMA carved at 0x%lx (Size: %lu, SHMID: %d). Tripwire armed!\n", hollow_addr, size, shmid);
+        else
+            printk(KERN_ERR "MattX:[DSM] Could not register the DSM mapping of SHMID %d (Size: %lu): out of memory or Surrogate gone\n", shmid, size);
+    }
+    mmap_write_unlock(current->mm);
+    return (long)hollow_addr;
+}
+
+/*
+ * The application gets ONE address for its segment: the same here and in the Deputy (shmdt() names it, and after a recall
+ * the Deputy's mapping is the one in use). The home node is asked first. If its choice is taken here (this process has
+ * mapped memory since it left), a free range of this node is reserved and the home node is asked to attach exactly there.
+ */
+static long mattx_shm_attach(struct mattx_shmat_tw *tw)
+{
+    unsigned long addr = 0, size = 0, room, fixed;
+    long ret;
+
+    ret = mattx_shm_attach_home(tw, tw->shmaddr, &addr, &size);
+    if (ret)
+        return ret;
+    fixed = (tw->shmflg & SHM_REMAP) ? MAP_FIXED : MAP_FIXED_NOREPLACE;
+    ret = mattx_shm_carve(tw->shmid, tw->shmflg, addr, size, fixed);
+    if (ret == (long)addr)
+        return ret;
+    mattx_shm_detach_home(tw->orig_pid, tw->home_node, addr);
+    if (tw->shmaddr)
+        return ret == -EEXIST ? -EINVAL : ret;  // the caller chose it, and it is taken: what shmat() says natively
+
+    room = vm_mmap(NULL, 0, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, 0);
+    if (IS_ERR_VALUE(room))
+        return (long)room;
+    mattx_dbg("[DSM] SHMID %d: 0x%lx is taken on this node, asking the home node for 0x%lx\n", tw->shmid, addr, room);
+    ret = mattx_shm_attach_home(tw, room, &addr, &size);
+    if (!ret) {
+        ret = mattx_shm_carve(tw->shmid, tw->shmflg, room, size, MAP_FIXED);    // over our own reservation
+        if (ret == (long)room)
+            return ret;
+        mattx_shm_detach_home(tw->orig_pid, tw->home_node, addr);
+    }
+    vm_munmap(room, size);
+    return ret == -EINVAL ? -ENOMEM : ret;      // no address that is free on both nodes
+}
+
+static void mattx_shmat_tw_fn(struct callback_head *cb)
+{
+    struct mattx_shmat_tw *tw = container_of(cb, struct mattx_shmat_tw, cb);
+    long ret = -EINTR;
+
+    if (!fatal_signal_pending(current) && current->mm) {
+        ret = mattx_shm_attach(tw);
+        mattx_dbg("[RPC] Thread %d: shmat(%d) returned 0x%lx\n", current->pid, tw->shmid, ret);
+    }
+    task_pt_regs(current)->ax = ret;
+    kfree(tw);
+}
+
+static int entry_handler_shmat(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct shmat_kretprobe_data *data = (struct shmat_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+
+    data->armed = real_task_work_add && is_guest_process(current->tgid);
+    if (!data->armed)
+        return 0;
+    data->di = sys_regs->di;
+    data->shmid = (int)sys_regs->di;
+    data->shmaddr = (unsigned long)sys_regs->si;
+    data->shmflg = (int)sys_regs->dx;
+    sys_regs->di = -1; // Sabotage!
     return 0;
 }
 
 static void mattx_shm_arm_schedule(long ret);   // P2, defined below
 
-static int ret_handler_shmat(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    if (!is_guest_process(current->tgid)) {
-        mattx_shm_arm_schedule((long)regs_return_value(regs));  // P2: a native shmat() gets write-notify
+static int ret_handler_shmat(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct shmat_kretprobe_data *data = (struct shmat_kretprobe_data *)ri->data;
+    struct mattx_shmat_tw *tw;
+    int home_node;
+    u32 orig_pid;
+
+    if (!data->armed) {
+        if (!is_guest_process(current->tgid))
+            mattx_shm_arm_schedule((long)regs_return_value(regs));  // P2: a native shmat() gets write-notify
         return 0;
     }
-    if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-
-    struct shmat_kretprobe_data *data = (struct shmat_kretprobe_data *)ri->data;
-    int home_node = -1; u32 orig_pid = 0;
-
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) {
-            home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; break;
-        }
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the id
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING) || !mattx_kpath_guest(&orig_pid, &home_node))
+        return 0;
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
     }
-    spin_unlock(&guest_lock);
-
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_shmat = true; rpc->shm_id = data->shmid; rpc->shm_addr = data->shmaddr; rpc->shm_flg = data->shmflg;
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
+    init_task_work(&tw->cb, mattx_shmat_tw_fn);
+    tw->orig_pid = orig_pid;
+    tw->home_node = home_node;
+    tw->shmid = data->shmid;
+    tw->shmflg = data->shmflg;
+    tw->shmaddr = data->shmaddr;
+    regs->ax = -EINTR;
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
     }
     return 0;
 }

@@ -2431,21 +2431,24 @@ struct mattx_sys_unlink_reply {
 struct mattx_sys_shmget_req { u32 orig_pid; u32 req_id; s32 key; s32 shmflg; u64 size; };
 struct mattx_sys_shmget_reply { u32 orig_pid; int error; u32 req_id; u32 pad; };   // error: the shmid, or -errno
 
-struct mattx_sys_shmat_req { u32 orig_pid; int shmid; unsigned long shmaddr; int shmflg; };
-struct mattx_sys_shmat_reply { u32 orig_pid; unsigned long ret_addr; size_t size; int error; };
+// shmat() (0133): ticket based
+struct mattx_sys_shmat_req { u32 orig_pid; u32 req_id; s32 shmid; s32 shmflg; u64 shmaddr; };
+struct mattx_sys_shmat_reply { u32 orig_pid; int error; u32 req_id; u32 pad; u64 addr; u64 size; };  // addr, size: together
 
-struct mattx_sys_shmdt_req { u32 orig_pid; unsigned long shmaddr; };
-struct mattx_sys_shmdt_reply { u32 orig_pid; int error; };
+// shmdt() (0132): ticket based. req_id 0: nobody waits (an attach that nobody took is undone)
+struct mattx_sys_shmdt_req { u32 orig_pid; u32 req_id; u64 shmaddr; };
+struct mattx_sys_shmdt_reply { u32 orig_pid; int error; u32 req_id; u32 pad; };
 
 #define MATTX_SHMCTL_DATA 128               // the largest buffer of shmctl() fits (struct shmid64_ds)
+// shmctl() (0131): ticket based
 struct mattx_sys_shmctl_req {
-    u32 orig_pid; int shmid; int cmd;
-    u32 data_len;                           // 0092: IPC_SET: the caller's struct, 0 if it could not be read
+    u32 orig_pid; u32 req_id; s32 shmid; s32 cmd;
+    u32 data_len;                           // 0092: IPC_SET: the caller's struct, else 0
+    u32 pad;
     char data[MATTX_SHMCTL_DATA];
 };
-struct mattx_sys_shmctl_reply { 
-    u32 orig_pid; 
-    int error; 
+struct mattx_sys_shmctl_reply {
+    u32 orig_pid; int error; u32 req_id; u32 pad;   // error: the return value of shmctl()
     char data[MATTX_SHMCTL_DATA];
 };
 

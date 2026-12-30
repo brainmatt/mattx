@@ -9890,188 +9890,293 @@ static void handle_sys_shmget_reply(struct mattx_link *link, struct mattx_header
     mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0);
 }
 
-// --- SHMCTL KWORKER ---
-struct mattx_shmctl_kworker_ctx { struct work_struct work; struct mattx_sys_shmctl_req req; int target_node; };
-static void mattx_shmctl_kworker(struct work_struct *work) {
-    struct mattx_shmctl_kworker_ctx *ctx = container_of(work, struct mattx_shmctl_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    int ret = -ENOSYS; struct task_struct *deputy = NULL;
-    void *out_buf = kzalloc(MATTX_SHMCTL_DATA, GFP_KERNEL);
+// --- SHMCTL (0131) ---
+struct mattx_shmctl_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_shmctl_req req; };
 
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy && real_sys_shmctl) {
-        struct nsproxy *old_ns = current->nsproxy;
-        current->nsproxy = deputy->nsproxy;
-        const struct cred *old_cred = override_creds(deputy->cred);
-        kthread_use_mm(deputy->mm);
+/*
+ * The real shmctl(), as the Deputy. Its buffer is a page mapped into the Deputy for the length of the call: nothing of the
+ * Deputy's own memory is written.
+ */
+static int mattx_deputy_shmctl(const struct mattx_sys_shmctl_req *req, char *out)
+{
+    struct mattx_shm_as as;
+    struct mm_struct *mm;
+    struct pt_regs regs;
+    unsigned long buf;
+    int ret;
 
-        unsigned long scratchpad = task_pt_regs(deputy)->sp - 8192;
-        regs.di = ctx->req.shmid; regs.si = ctx->req.cmd; regs.dx = scratchpad;
-        
-        // 0092: the scratch area starts clean; IPC_SET gets the caller's struct, not what happens to lie there
-        if (clear_user((void __user *)scratchpad, MATTX_SHMCTL_DATA) ||
-            (ctx->req.cmd == IPC_SET && (ctx->req.data_len != sizeof(struct shmid64_ds) ||
-                                         copy_to_user((void __user *)scratchpad, ctx->req.data, sizeof(struct shmid64_ds)))))
+    if (!real_sys_shmctl)
+        return -ENOSYS;
+    if (req->cmd == IPC_SET && req->data_len != sizeof(struct shmid64_ds))
+        return -EFAULT;
+    ret = mattx_shm_as_begin(&as, req->orig_pid);
+    if (ret)
+        return ret;
+    mm = get_task_mm(as.deputy);
+    if (!mm) {
+        ret = -ESRCH;
+        goto out;
+    }
+    kthread_use_mm(mm);
+    buf = vm_mmap(NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, 0);
+    if (IS_ERR_VALUE(buf)) {
+        ret = (int)buf;
+    } else {
+        if (req->cmd == IPC_SET && copy_to_user((void __user *)buf, req->data, sizeof(struct shmid64_ds))) {
             ret = -EFAULT;
-        else
+        } else {
+            memset(&regs, 0, sizeof(regs));
+            regs.di = req->shmid;
+            regs.si = req->cmd;
+            regs.dx = buf;
             ret = real_sys_shmctl(&regs);
-
-        if (ret >= 0 && out_buf) {
-            if (copy_from_user(out_buf, (void __user *)scratchpad, MATTX_SHMCTL_DATA)) {
-                mattx_dbg("[KWORKER] Warning: Failed to read shmid_ds from scratchpad!\n");
-                ret = -EFAULT; // Sabotage the return code so VM2 knows it failed!
-            }
         }
-
-        kthread_unuse_mm(deputy->mm);
-        revert_creds(old_cred);
-        current->nsproxy = old_ns;
-        put_task_struct(deputy);
+        if (ret >= 0 && copy_from_user(out, (void __user *)buf, MATTX_SHMCTL_DATA)) {
+            mattx_dbg("[KWORKER] Warning: Failed to read shmid_ds from scratchpad!\n");
+            ret = -EFAULT;
+        }
+        vm_munmap(buf, PAGE_SIZE);
     }
-
-    struct mattx_sys_shmctl_reply reply = { .orig_pid = ctx->req.orig_pid, .error = ret };
-    if (ret >= 0 && out_buf) memcpy(reply.data, out_buf, MATTX_SHMCTL_DATA);
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_SHMCTL_REPLY, &reply, sizeof(reply));
-    if (out_buf) kfree(out_buf);
-    kfree(ctx);
-}
-static void handle_sys_shmctl_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_shmctl_req *req = payload; struct mattx_shmctl_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_shmctl_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
+    kthread_unuse_mm(mm);
+    mmput(mm);
+out:
+    mattx_shm_as_end(&as);
+    return ret;
 }
 
-// --- SHMDT KWORKER ---
-struct mattx_shmdt_kworker_ctx { struct work_struct work; struct mattx_sys_shmdt_req req; int target_node; };
-static void mattx_shmdt_kworker(struct work_struct *work) {
-    struct mattx_shmdt_kworker_ctx *ctx = container_of(work, struct mattx_shmdt_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    int ret = -ENOSYS; struct task_struct *deputy = NULL;
-    struct mm_struct *mm = NULL;
+static void mattx_shmctl_kworker(struct work_struct *work)
+{
+    struct mattx_shmctl_kworker_ctx *ctx = container_of(work, struct mattx_shmctl_kworker_ctx, work);
+    struct mattx_sys_shmctl_req *req = &ctx->req;
+    struct mattx_sys_shmctl_reply reply = { .orig_pid = req->orig_pid, .req_id = req->req_id };
+    int begin = mattx_path_work_begin(ctx->target_node, req->orig_pid, req->req_id);
 
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy)
-        mm = get_task_mm(deputy);
-    if (mm && real_sys_shmdt) {
-        struct nsproxy *old_ns = current->nsproxy;
-        current->nsproxy = deputy->nsproxy;
-        const struct cred *old_cred = override_creds(deputy->cred);
-        // 0091: an attach from before the migration carries the write-notify ops; shmdt() does not find it like that
-        mattx_shm_disarm_attach(mm, ctx->req.shmaddr, ctx->req.orig_pid);
-        kthread_use_mm(mm);
-
-        regs.di = ctx->req.shmaddr;
-        ret = real_sys_shmdt(&regs);
-
-        kthread_unuse_mm(mm);
-        revert_creds(old_cred);
-        current->nsproxy = old_ns;
+    reply.error = begin;
+    if (!begin) {
+        reply.error = mattx_deputy_shmctl(req, reply.data);
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);     // done: the real result goes back
     }
-    if (mm)
-        mmput(mm);
-    if (deputy)
-        put_task_struct(deputy);
-
-    struct mattx_sys_shmdt_reply reply = { .orig_pid = ctx->req.orig_pid, .error = ret };
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_SHMDT_REPLY, &reply, sizeof(reply));
+    mattx_dbg("[WORMHOLE] shmctl(%d, %d) for PID %u: %d\n", req->shmid, req->cmd, req->orig_pid, reply.error);
+    if (begin != 1)
+        mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_SHMCTL_REPLY, &reply, sizeof(reply));
     kfree(ctx);
-}
-static void handle_sys_shmdt_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_shmdt_req *req = payload; struct mattx_shmdt_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_shmdt_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
+    atomic_dec(&mattx_cancellable_inflight);
 }
 
-// --- VM2 REPLY HANDLERS ---
-static void handle_sys_shmctl_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+static void handle_sys_shmctl_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_shmctl_req *req = payload;
+    struct mattx_shmctl_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
+    if (!ctx) {
+        struct mattx_sys_shmctl_reply bad = { .orig_pid = req->orig_pid, .req_id = req->req_id, .error = -ENOMEM };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_SHMCTL_REPLY, &bad, sizeof(bad));
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_shmctl_kworker);
+    ctx->req = *req;
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
+}
+
+static void handle_sys_shmctl_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
     struct mattx_sys_shmctl_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error;
-            if (reply->error >= 0) {       // 0092: IPC_INFO, SHM_INFO and SHM_STAT succeed with a positive number
-                guest_registry[i].rpc_read_buf = kmalloc(MATTX_SHMCTL_DATA, GFP_ATOMIC);
-                if (guest_registry[i].rpc_read_buf) memcpy(guest_registry[i].rpc_read_buf, reply->data, MATTX_SHMCTL_DATA);
-            }
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
-        }
-    }
-    spin_unlock(&guest_lock);
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error,
+                          reply->error >= 0 ? reply->data : NULL, reply->error >= 0 ? MATTX_SHMCTL_DATA : 0);
 }
 
-static void handle_sys_shmdt_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_shmdt_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error;
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
-        }
+// --- SHMDT (0132) ---
+struct mattx_shmdt_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_shmdt_req req; };
+
+static int mattx_deputy_shmdt(u32 orig_pid, unsigned long addr)
+{
+    struct mattx_shm_as as;
+    struct mm_struct *mm;
+    struct pt_regs regs;
+    int ret;
+
+    if (!real_sys_shmdt)
+        return -ENOSYS;
+    ret = mattx_shm_as_begin(&as, orig_pid);
+    if (ret)
+        return ret;
+    mm = get_task_mm(as.deputy);
+    if (!mm) {
+        ret = -ESRCH;
+    } else {
+        // 0091: an attach from before the migration carries the write-notify ops; shmdt() does not find it like that
+        mattx_shm_disarm_attach(mm, addr, orig_pid);
+        kthread_use_mm(mm);
+        memset(&regs, 0, sizeof(regs));
+        regs.di = addr;
+        ret = real_sys_shmdt(&regs);
+        kthread_unuse_mm(mm);
+        mmput(mm);
     }
-    spin_unlock(&guest_lock);
+    mattx_shm_as_end(&as);
+    return ret;
 }
 
+static void mattx_shmdt_kworker(struct work_struct *work)
+{
+    struct mattx_shmdt_kworker_ctx *ctx = container_of(work, struct mattx_shmdt_kworker_ctx, work);
+    struct mattx_sys_shmdt_req *req = &ctx->req;
+    struct mattx_sys_shmdt_reply reply = { .orig_pid = req->orig_pid, .req_id = req->req_id };
+    int begin = mattx_path_work_begin(ctx->target_node, req->orig_pid, req->req_id);
 
-// --- SHMAT KWORKER (VM1) ---
-struct mattx_shmat_kworker_ctx { struct work_struct work; struct mattx_sys_shmat_req req; int target_node; };
-static void mattx_shmat_kworker(struct work_struct *work) {
-    struct mattx_shmat_kworker_ctx *ctx = container_of(work, struct mattx_shmat_kworker_ctx, work);
-    struct pt_regs regs; memset(&regs, 0, sizeof(regs));
-    long ret = -ENOSYS; size_t shm_size = 0; struct task_struct *deputy = NULL;
-
-    rcu_read_lock(); deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID); if (deputy) get_task_struct(deputy); rcu_read_unlock();
-    if (deputy && real_sys_shmat) {
-        struct nsproxy *old_ns = current->nsproxy;
-        current->nsproxy = deputy->nsproxy;
-        const struct cred *old_cred = override_creds(deputy->cred);
-        kthread_use_mm(deputy->mm);
-
-        regs.di = ctx->req.shmid; regs.si = ctx->req.shmaddr; regs.dx = ctx->req.shmflg;
-        ret = real_sys_shmat(&regs);
-
-        // Intelligence Gathering: Find the size of the newly attached segment!
-        if (ret >= 0 && deputy->mm) {
-            mmap_read_lock(deputy->mm);
-            struct vm_area_struct *vma = find_vma(deputy->mm, ret);
-            if (vma && vma->vm_start == ret) {
-                shm_size = vma->vm_end - vma->vm_start;
-                mattx_dbg("[KWORKER] Native shmat successful on VM1. Addr: 0x%lx, Size: %zu\n", ret, shm_size);
-            }
-            mmap_read_unlock(deputy->mm);
-        }
-
-        kthread_unuse_mm(deputy->mm);
-        revert_creds(old_cred);
-        current->nsproxy = old_ns;
-        put_task_struct(deputy);
+    reply.error = begin;
+    if (!begin) {
+        reply.error = mattx_deputy_shmdt(req->orig_pid, req->shmaddr);
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);     // done: the real result goes back
     }
-
-    struct mattx_sys_shmat_reply reply = { .orig_pid = ctx->req.orig_pid, .ret_addr = (ret >= 0) ? ret : 0, .size = shm_size, .error = (ret < 0) ? ret : 0 };
-    if (cluster_map[ctx->target_node]) mattx_comm_send(cluster_map[ctx->target_node], MATTX_MSG_SYS_SHMAT_REPLY, &reply, sizeof(reply));
+    mattx_dbg("[WORMHOLE] shmdt(0x%llx) for PID %u: %d\n", req->shmaddr, req->orig_pid, reply.error);
+    if (begin != 1)
+        mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_SHMDT_REPLY, &reply, sizeof(reply));
     kfree(ctx);
+    atomic_dec(&mattx_cancellable_inflight);
 }
-static void handle_sys_shmat_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    struct mattx_sys_shmat_req *req = payload; struct mattx_shmat_kworker_ctx *ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
-    if (ctx) { INIT_WORK(&ctx->work, mattx_shmat_kworker); memcpy(&ctx->req, req, sizeof(*req)); ctx->target_node = hdr->sender_id; schedule_work(&ctx->work); }
+
+static void handle_sys_shmdt_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_shmdt_req *req = payload;
+    struct mattx_shmdt_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
+    if (!ctx) {
+        struct mattx_sys_shmdt_reply bad = { .orig_pid = req->orig_pid, .req_id = req->req_id, .error = -ENOMEM };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_SHMDT_REPLY, &bad, sizeof(bad));
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_shmdt_kworker);
+    ctx->req = *req;
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
+}
+
+static void handle_sys_shmdt_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_shmdt_reply *reply = payload;
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0);
+}
+
+// --- SHMAT (0133, VM1) ---
+struct mattx_shmat_kworker_ctx { struct work_struct work; int target_node; struct mattx_sys_shmat_req req; };
+
+static int mattx_deputy_shmat(const struct mattx_sys_shmat_req *req, struct mattx_sys_shmat_reply *reply)
+{
+    struct mattx_shm_as as;
+    struct mm_struct *mm;
+    struct vm_area_struct *vma;
+    struct pt_regs regs;
+    long addr;
+    int ret;
+
+    if (!real_sys_shmat)
+        return -ENOSYS;
+    ret = mattx_shm_as_begin(&as, req->orig_pid);
+    if (ret)
+        return ret;
+    mm = get_task_mm(as.deputy);
+    if (!mm) {
+        ret = -ESRCH;
+        goto out;
+    }
+    kthread_use_mm(mm);
+    memset(&regs, 0, sizeof(regs));
+    regs.di = req->shmid;
+    regs.si = req->shmaddr;
+    regs.dx = req->shmflg;
+    addr = real_sys_shmat(&regs);
+    if (IS_ERR_VALUE((unsigned long)addr)) {
+        ret = (int)addr;
+    } else {
+        // Intelligence Gathering: Find the size of the newly attached segment!
+        reply->addr = addr;
+        mmap_read_lock(mm);
+        vma = find_vma(mm, addr);
+        if (vma && vma->vm_start == addr) {
+            reply->size = vma->vm_end - vma->vm_start;
+            mattx_dbg("[KWORKER] Native shmat successful on VM1. Addr: 0x%lx, Size: %llu\n", addr, reply->size);
+        }
+        mmap_read_unlock(mm);
+    }
+    kthread_unuse_mm(mm);
+    mmput(mm);
+out:
+    mattx_shm_as_end(&as);
+    return ret;
+}
+
+static void mattx_shmat_kworker(struct work_struct *work)
+{
+    struct mattx_shmat_kworker_ctx *ctx = container_of(work, struct mattx_shmat_kworker_ctx, work);
+    struct mattx_sys_shmat_req *req = &ctx->req;
+    struct mattx_sys_shmat_reply reply = { .orig_pid = req->orig_pid, .req_id = req->req_id };
+    int begin = mattx_path_work_begin(ctx->target_node, req->orig_pid, req->req_id);
+
+    reply.error = begin;
+    if (!begin) {
+        reply.error = mattx_deputy_shmat(req, &reply);
+        mattx_req_take_cancelled(ctx->target_node, req->orig_pid, req->req_id);     // done: the real result goes back
+    }
+    mattx_dbg("[WORMHOLE] shmat(%d, 0x%llx) for PID %u: %d\n", req->shmid, req->shmaddr, req->orig_pid, reply.error);
+    if (begin != 1)
+        mattx_path_reply(ctx->target_node, MATTX_MSG_SYS_SHMAT_REPLY, &reply, sizeof(reply));
+    kfree(ctx);
+    atomic_dec(&mattx_cancellable_inflight);
+}
+
+static void handle_sys_shmat_req(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
+    struct mattx_sys_shmat_req *req = payload;
+    struct mattx_shmat_kworker_ctx *ctx;
+
+    if (!payload || hdr->length < sizeof(*req)) return;
+    if (hdr->sender_id >= MAX_NODES || READ_ONCE(mattx_cancellable_stopping)) return;
+
+    ctx = kmalloc(sizeof(*ctx), GFP_ATOMIC);
+    if (!ctx) {
+        struct mattx_sys_shmat_reply bad = { .orig_pid = req->orig_pid, .req_id = req->req_id, .error = -ENOMEM };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_SHMAT_REPLY, &bad, sizeof(bad));
+        return;
+    }
+    INIT_WORK(&ctx->work, mattx_shmat_kworker);
+    ctx->req = *req;
+    ctx->target_node = hdr->sender_id;
+    atomic_inc(&mattx_cancellable_inflight);
+    mattx_queue_wait_work(&ctx->work);
 }
 
 // --- VM2 REPLY HANDLER ---
-static void handle_sys_shmat_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+static void handle_sys_shmat_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload)
+{
     struct mattx_sys_shmat_reply *reply = payload;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error;
-            guest_registry[i].rpc_lseek_res = reply->size; // Store the size here!
-            
-            // We need to pass the ret_addr back. Let's allocate a small buffer.
-            guest_registry[i].rpc_read_buf = kmalloc(sizeof(unsigned long), GFP_ATOMIC);
-            if (guest_registry[i].rpc_read_buf) {
-                memcpy(guest_registry[i].rpc_read_buf, &reply->ret_addr, sizeof(unsigned long));
-            }
-            
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
-        }
+
+    if (!payload || hdr->length < sizeof(*reply)) return;
+    if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error,
+                               reply->error ? NULL : &reply->addr, reply->error ? 0 : 2 * sizeof(u64)) && !reply->error) {
+        // nobody waits for this attach any more: undo it, or the segment stays attached to the Deputy
+        struct mattx_sys_shmdt_req dt = { .orig_pid = reply->orig_pid, .shmaddr = reply->addr };
+
+        mattx_path_reply(hdr->sender_id, MATTX_MSG_SYS_SHMDT_REQ, &dt, sizeof(dt));
     }
-    spin_unlock(&guest_lock);
 }
 
 
