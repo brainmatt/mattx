@@ -1,6 +1,6 @@
 /*
  * statmove: files, pipes and sockets that were open before the migration (MattX 0120): what fstat() says about them and
- * what can be set through them.
+ * what can be set through them. Times and device number (0121), ftruncate() (0122).
  *
  *   bin/statmove [seconds=30]   migrate during the first countdown, recall during the second
  *
@@ -89,9 +89,21 @@ int main(int argc, char **argv)
 
     verdict("fstat() of a file open for writing", file_is(rw, before.st_ino, 1000), detail);
     verdict("fstat() of a file open for reading", file_is(ro, before.st_ino, 1000), detail);
+    rc = fstat(rw, &st);
+    snprintf(detail, sizeof(detail), "%s: mtime %ld, ctime %ld, device %lu; expected %ld, %ld, %lu",
+             rc ? strerror(errno) : "differs", rc ? 0L : (long)st.st_mtime, rc ? 0L : (long)st.st_ctime,
+             rc ? 0UL : (unsigned long)st.st_dev, (long)before.st_mtime, (long)before.st_ctime, (unsigned long)before.st_dev);
+    verdict("fstat() shows the times and the device it had",
+            !rc && st.st_dev == before.st_dev && st.st_mtim.tv_sec == before.st_mtim.tv_sec &&
+            st.st_mtim.tv_nsec == before.st_mtim.tv_nsec && st.st_ctim.tv_sec == before.st_ctim.tv_sec &&
+            st.st_ctim.tv_nsec == before.st_ctim.tv_nsec, detail);
+    sleep(1);
     if (write(rw, block, 500) != 500)
         die("write");
     verdict("fstat() sees what was written since", file_is(rw, before.st_ino, 1500), detail);
+    rc = fstat(rw, &st);
+    snprintf(detail, sizeof(detail), "mtime %ld, before the write %ld", rc ? 0L : (long)st.st_mtime, (long)before.st_mtime);
+    verdict("fstat() sees the time of that write", !rc && st.st_mtime > before.st_mtime, detail);
     off_t end = lseek(rw, 0, SEEK_END);
     snprintf(detail, sizeof(detail), "%ld", (long)end);
     verdict("lseek(SEEK_END)", end == 1500, detail);
@@ -114,6 +126,31 @@ int main(int argc, char **argv)
         verdict("ftruncate()", file_is(rw, before.st_ino, 200), detail);
     else
         verdict("ftruncate()", 0, detail);
+    rc = ftruncate(rw, 5000);
+    snprintf(detail, sizeof(detail), "%s", strerror(errno));
+    if (!rc)
+        verdict("ftruncate() to a bigger size", file_is(rw, before.st_ino, 5000), detail);
+    else
+        verdict("ftruncate() to a bigger size", 0, detail);
+    rc = fchmod(rw, 0400);
+    if (!rc)
+        rc = ftruncate(rw, 300);
+    snprintf(detail, sizeof(detail), "%s", strerror(errno));
+    verdict("ftruncate() after fchmod(0400): the descriptor stays writable", !rc, detail);
+    if (fchmod(rw, 0600))
+        printf("      (fchmod back to 0600: %s)\n", strerror(errno));
+    errno = 0;
+    rc = ftruncate(ro, 10);
+    snprintf(detail, sizeof(detail), "returned %d, %s", rc, strerror(errno));
+    verdict("ftruncate() of a read-only descriptor: EINVAL", rc == -1 && errno == EINVAL, detail);
+    errno = 0;
+    rc = ftruncate(pipefd[1], 10);
+    snprintf(detail, sizeof(detail), "returned %d, %s", rc, strerror(errno));
+    verdict("ftruncate() of a pipe: EINVAL", rc == -1 && errno == EINVAL, detail);
+    errno = 0;
+    rc = ftruncate(rw, -1);
+    snprintf(detail, sizeof(detail), "returned %d, %s", rc, strerror(errno));
+    verdict("ftruncate() to a negative size: EINVAL", rc == -1 && errno == EINVAL, detail);
     rc = futimens(rw, when);
     if (!rc)
         rc = fstat(rw, &st);

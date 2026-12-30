@@ -3380,6 +3380,20 @@ static void mattx_statx_kworker(struct work_struct *work) {
                 reply->statx_buf.stx_ino = stat.ino;
                 reply->statx_buf.stx_size = stat.size;
                 reply->statx_buf.stx_blocks = stat.blocks;
+                // 0121: these were left zero, so fstat() of every proxy showed no times and device 0
+                reply->statx_buf.stx_attributes_mask = stat.attributes_mask;
+                reply->statx_buf.stx_atime.tv_sec = stat.atime.tv_sec;
+                reply->statx_buf.stx_atime.tv_nsec = stat.atime.tv_nsec;
+                reply->statx_buf.stx_btime.tv_sec = stat.btime.tv_sec;
+                reply->statx_buf.stx_btime.tv_nsec = stat.btime.tv_nsec;
+                reply->statx_buf.stx_ctime.tv_sec = stat.ctime.tv_sec;
+                reply->statx_buf.stx_ctime.tv_nsec = stat.ctime.tv_nsec;
+                reply->statx_buf.stx_mtime.tv_sec = stat.mtime.tv_sec;
+                reply->statx_buf.stx_mtime.tv_nsec = stat.mtime.tv_nsec;
+                reply->statx_buf.stx_rdev_major = MAJOR(stat.rdev);
+                reply->statx_buf.stx_rdev_minor = MINOR(stat.rdev);
+                reply->statx_buf.stx_dev_major = MAJOR(stat.dev);
+                reply->statx_buf.stx_dev_minor = MINOR(stat.dev);
             }
             fput(file);
         }

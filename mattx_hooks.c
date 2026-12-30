@@ -3196,8 +3196,8 @@ static int ret_handler_chown(struct kretprobe_instance *ri, struct pt_regs *regs
 /*
  * Recipe of unlink / mkdir / rename / link / chmod / chown: one entry handler saves the path and the length and sabotages the path
  * (di = 0), the return handler queues a task_work (own ticket, only this thread sleeps) that sends ONE request, SYS_TRUNCATE
- * (path, length); the real truncate() runs as the Deputy at the home node. ftruncate() of a Ghost FD is not this: it goes through
- * SYS_FSETATTR. Not hooked before. Without the task_work resolver it stays native.
+ * (path, length); the real truncate() runs as the Deputy at the home node. ftruncate() of a Ghost FD is not this: it has its own
+ * hook (0122, below) and goes home as SYS_FSETATTR. Not hooked before. Without the task_work resolver it stays native.
  */
 struct truncate_kretprobe_data {
     const char __user *path;
@@ -9633,6 +9633,100 @@ static int ret_handler_statfs(struct kretprobe_instance *ri, struct pt_regs *reg
 
 
 
+// --- FTRUNCATE HOOKS: ftruncate of a Ghost FD (0122) ---
+/*
+ * The kernel refuses ftruncate() of a Ghost file by itself (do_ftruncate() wants S_ISREG on the inode of the file, and the
+ * shared anonymous inode is none), so our setattr() is never asked. The entry handler takes the call when the fd is one of
+ * our proxies (di = -1), the return handler restores the fd and queues a task_work that sends the new size home as
+ * SYS_FSETATTR; the home node checks the Deputy's file (regular and open for writing, else EINVAL). The home node and the
+ * pid come from the file itself, so a forked child of the Surrogate is served too. A negative length stays native (EINVAL).
+ */
+struct ftruncate_kretprobe_data {
+    struct mattx_fake_fd_info fi;   // a copy: the file may be closed by another thread before the task_work runs
+    unsigned long di;
+    long length;
+    bool armed;
+};
+
+static struct kretprobe ftruncate_kprobe;
+
+struct mattx_ftruncate_tw {
+    struct callback_head cb;
+    struct mattx_fake_fd_info fi;
+    long length;
+};
+
+static void mattx_ftruncate_tw_fn(struct callback_head *cb)
+{
+    struct mattx_ftruncate_tw *tw = container_of(cb, struct mattx_ftruncate_tw, cb);
+    struct iattr attr = { .ia_valid = ATTR_SIZE | ATTR_MTIME | ATTR_CTIME, .ia_size = tw->length };
+    long ret = -EINTR;
+
+    if (!fatal_signal_pending(current))
+        ret = mattx_wormhole_fsetattr(tw->fi.orig_pid, tw->fi.home_node, tw->fi.remote_fd, &attr);
+
+    mattx_dbg("[RPC] Thread %d: ftruncate(remote fd %u, length %ld) woke up: %ld\n", current->pid, tw->fi.remote_fd,
+              tw->length, ret);
+    task_pt_regs(current)->ax = ret;
+    kfree(tw);
+}
+
+static int entry_handler_ftruncate(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct ftruncate_kretprobe_data *data = (struct ftruncate_kretprobe_data *)ri->data;
+    struct pt_regs *sys_regs = SYSCALL_REGS(regs);
+    int fd = (int)sys_regs->di;
+    long length = (long)sys_regs->si;
+    struct file *f;
+
+    data->armed = false;
+    if (!real_task_work_add || fd < 0 || length < 0)
+        return 0;
+    f = fget(fd);
+    if (!f)
+        return 0;
+    if (f->f_op == &mattx_fops && f->private_data) {
+        data->fi = *(struct mattx_fake_fd_info *)f->private_data;
+        data->armed = true;
+    }
+    fput(f);
+    if (!data->armed)
+        return 0;
+    mattx_dbg("[HOOK] ftruncate: Intercepted Ghost FD %d (Remote: %u), length %ld. Tunneling to Node %d...\n", fd,
+              data->fi.remote_fd, length, data->fi.home_node);
+    data->di = sys_regs->di;
+    data->length = length;
+    sys_regs->di = -1;                  // Sabotage
+    return 0;
+}
+
+static int ret_handler_ftruncate(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+    struct ftruncate_kretprobe_data *data = (struct ftruncate_kretprobe_data *)ri->data;
+    struct mattx_ftruncate_tw *tw;
+
+    if (!data->armed)
+        return 0;
+    task_pt_regs(current)->di = data->di;       // on every path: a restart needs the fd
+    if (fatal_signal_pending(current) || (current->flags & PF_EXITING))
+        return 0;
+
+    tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
+    if (!tw) {
+        regs->ax = -ENOMEM;
+        return 0;
+    }
+    init_task_work(&tw->cb, mattx_ftruncate_tw_fn);
+    tw->fi = data->fi;
+    tw->length = data->length;
+    regs->ax = -EINTR;                  // the task_work overwrites it with the real result
+    if (real_task_work_add(current, &tw->cb, TWA_RESUME)) {
+        kfree(tw);
+        regs->ax = -EAGAIN;
+    }
+    return 0;
+}
+
 /* fstatfs() (0110): a ghost fd is a file of the home node, so only the Deputy's file can answer */
 struct fstatfs_kretprobe_data { unsigned long di; unsigned long buf; int remote_fd; bool is_ghost; };
 
@@ -12153,6 +12247,15 @@ int mattx_hooks_init(void) {
     if (ret < 0) {
         printk(KERN_ERR "MattX: register_kretprobe failed for lchown, returned %d\n", ret);
     }
+
+    memset(&ftruncate_kprobe, 0, sizeof(ftruncate_kprobe));
+    ftruncate_kprobe.kp.symbol_name = "__x64_sys_ftruncate";
+    ftruncate_kprobe.entry_handler = entry_handler_ftruncate;
+    ftruncate_kprobe.handler = ret_handler_ftruncate;
+    ftruncate_kprobe.data_size = sizeof(struct ftruncate_kretprobe_data);
+    ftruncate_kprobe.maxactive = 64;
+    ret = mattx_register_kretprobe(&ftruncate_kprobe);
+    if (ret < 0) printk(KERN_ERR "MattX:[HOOK] Failed to register ftruncate kretprobe: %d\n", ret);
 
     memset(&truncate_kprobe, 0, sizeof(truncate_kprobe));
     truncate_kprobe.kp.symbol_name = "__x64_sys_truncate";
