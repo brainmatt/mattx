@@ -914,6 +914,10 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                     // cannot be read.
                     fake_files[i] = anon_inode_getfile("mattx_vfs_proxy", &mattx_fops, fd_info, O_RDWR);
                     mattx_proxy_allow_positional(fake_files[i]);
+                    // 0120: without our getattr / setattr, fstat() and fchmod() of an inherited file answered from the
+                    // kernel's anonymous inode (unless a later open() on this node had happened to install them)
+                    if (!IS_ERR(fake_files[i]))
+                        mattx_ghost_install_iops(fake_files[i]);
                 }
             }
 
