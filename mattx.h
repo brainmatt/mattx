@@ -403,6 +403,8 @@ struct mattx_fd_file {
     s64 mtime_nsec;
     char path[256];     // absolute path below DFSA_DIR
 } __attribute__((packed));
+// 0118: an entry with this size is a directory the Deputy has open (pos = its inode number at home, not a position)
+#define MATTX_FD_FILE_DIR (~0ULL)
 #define MATTX_FD_FILE_SIZE 304   // sizeof(struct mattx_fd_file): the stub carries a mirror of it, both sides check this
 
 struct mattx_cpu_regs {
@@ -2577,6 +2579,10 @@ u32 mattx_calc_local_load(void);
 // --- THE GHOST RESOLVERS FOR EPOLL ---
 typedef int (*mattx_task_work_add_fn)(struct task_struct *task, struct callback_head *twork, enum task_work_notify_mode mode);
 extern mattx_task_work_add_fn real_task_work_add;
+// 0118: alloc_file_clone() is not exported
+typedef struct file *(*mattx_alloc_file_clone_fn)(struct file *base, int flags, const struct file_operations *fops);
+extern mattx_alloc_file_clone_fn real_alloc_file_clone;
+bool mattx_path_in_dfsa(const char *p);
 
 typedef long (*mattx_sys_epoll_create1_fn)(const struct pt_regs *regs);
 extern mattx_sys_epoll_create1_fn real_sys_epoll_create1;

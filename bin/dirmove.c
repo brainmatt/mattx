@@ -1,5 +1,5 @@
 /*
- * dirmove: getdents64 on directories that were open before the migration (MattX 0117).
+ * dirmove: directories that were open before the migration: getdents64 (MattX 0117), everything else (0118).
  *
  *   bin/dirmove [seconds=30]   migrate during the first countdown, recall during the second
  *
@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -170,6 +171,15 @@ static int open_dir(void)
     return fd;
 }
 
+/* the next name a small read returns, "" at the end or on an error */
+static void next_name(int fd, char *name, size_t size)
+{
+    char buf[32] __attribute__((aligned(8)));
+    long got = gd(fd, buf, sizeof(buf));
+
+    snprintf(name, size, "%s", got > 0 ? ((struct ent *)buf)->name : "");
+}
+
 int main(int argc, char **argv)
 {
     int secs = argc > 1 ? atoi(argv[1]) : 30;
@@ -182,6 +192,9 @@ int main(int argc, char **argv)
     long got, rdi;
     int ok, calls;
     char *ro;
+    int shared, gone, locked, meta, dupfd = -1;
+    struct stat before;
+    char cwd[512], here[600], first[64], second[64];
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     snprintf(dirname_, sizeof(dirname_), "dirmove-%d.tmp", (int)getpid());
@@ -199,6 +212,10 @@ int main(int argc, char **argv)
     rew = open_dir(); timed = open_dir(); at = open_dir(); loopfd = open_dir();
     for (int i = 0; i < THREADS; i++)
         readers[i].fd = open_dir();
+
+    shared = open_dir(); gone = open_dir(); locked = open_dir(); meta = open_dir();
+    if (fstat(meta, &before) || !getcwd(cwd, sizeof(cwd)))
+        die("fstat / getcwd");
 
     printf("dirmove PID %d\n", (int)getpid());
     countdown("MIGRATE it now:", secs);
@@ -279,12 +296,70 @@ int main(int argc, char **argv)
     snprintf(detail, sizeof(detail), "%s", strerror(errno));
     verdict("fstatat() relative to the directory", !rc && S_ISREG(st.st_mode), detail);
 
+    /* what else a program does with a directory descriptor */
+    rc = fstat(meta, &st);
+    snprintf(detail, sizeof(detail), "%s", rc ? strerror(errno) : "another inode");
+    verdict("fstat() of the directory", !rc && S_ISDIR(st.st_mode) && st.st_ino == before.st_ino, detail);
+    rc = fchmod(meta, 0750);
+    if (!rc)
+        rc = fstat(meta, &st);
+    snprintf(detail, sizeof(detail), "%s", rc ? strerror(errno) : "the mode did not change");
+    verdict("fchmod() of the directory", !rc && (st.st_mode & 07777) == 0750, detail);
+    rc = fsync(meta);
+    snprintf(detail, sizeof(detail), "%s", strerror(errno));
+    verdict("fsync() of the directory", !rc, detail);
+    rc = flock(locked, LOCK_EX | LOCK_NB);
+    snprintf(detail, sizeof(detail), "%s", strerror(errno));
+    verdict("flock() of the directory", !rc, detail);
+
+    rc = fchdir(meta);
+    if (!rc)
+        rc = access("f0002", F_OK);
+    snprintf(here, sizeof(here), "%s/%s", cwd, dirname_);
+    snprintf(path, sizeof(path), "%s", strerror(errno));
+    char now[600] = "";
+    ok = !rc && getcwd(now, sizeof(now)) && !strcmp(now, here);
+    snprintf(detail, sizeof(detail), "%.60s, cwd '%.80s'", rc ? path : "ok", now);
+    verdict("fchdir() into it, relative names, getcwd()", ok, detail);
+    if (chdir(cwd))
+        die("chdir back");
+
+    next_name(shared, first, sizeof(first));
+    off_t mark = lseek(shared, 0, SEEK_CUR);
+    next_name(shared, first, sizeof(first));
+    lseek(shared, mark, SEEK_SET);
+    next_name(shared, second, sizeof(second));
+    snprintf(detail, sizeof(detail), "'%s' then '%s'", first, second);
+    verdict("seeking back to a position (telldir/seekdir)", mark >= 0 && first[0] && !strcmp(first, second), detail);
+
+    dupfd = dup(shared);
+    lseek(shared, mark, SEEK_SET);
+    next_name(dupfd, second, sizeof(second));
+    snprintf(detail, sizeof(detail), "dup %d, '%s'", dupfd, second);
+    verdict("a dup() shares the position", dupfd >= 0 && !strcmp(first, second), detail);
+    close(gone);
+
     if (pthread_create(&loop, NULL, looper, &loopfd))
         die("pthread_create");
     countdown("RECALL it now:", secs);
     stop_loop = 1;
     pthread_join(loop, NULL);
     printf("-- back home --\n");
+
+    /* first: nothing has been opened since, so the number is still free */
+    rc = fcntl(gone, F_GETFD);
+    verdict("a descriptor closed away stays closed", rc == -1 && errno == EBADF, "it is open again");
+    lseek(shared, mark, SEEK_SET);
+    next_name(dupfd, second, sizeof(second));
+    snprintf(detail, sizeof(detail), "'%s' instead of '%s'", second, first);
+    verdict("the dup() made away is there and shares the position", !strcmp(first, second), detail);
+    int other = open_dir();
+    rc = flock(other, LOCK_EX | LOCK_NB);
+    verdict("the flock() taken away is still held", rc == -1 && errno == EWOULDBLOCK, "it is free");
+    close(other);
+    rc = fstatat(at, "f0003", &st, 0);
+    snprintf(detail, sizeof(detail), "%s", strerror(errno));
+    verdict("fstatat() relative to the directory, back home", !rc, detail);
 
     ok = drain(half, sizeof(buf), &s) && exact(&s, detail, sizeof(detail));
     verdict("the rest of the first directory: every name exactly once", ok, detail);

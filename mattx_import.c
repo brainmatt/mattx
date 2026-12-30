@@ -24,6 +24,7 @@
 #include "mattx.h"
 #include <linux/mman.h>
 #include <linux/sched/coredump.h>
+#include <linux/fdtable.h>
 #include <linux/timekeeping.h> // For ktime_get_ns()
 
 #include <linux/version.h>
@@ -555,6 +556,121 @@ static struct file *mattx_rebind_open(const struct mattx_fd_file *e)
     return f;
 }
 
+/*
+ * 0118: a directory the process had open is a stand-in like every other file of the home node, but no path can be looked
+ * up below an anonymous file (openat() said ENOTDIR). Turn it into a stand-in that IS that directory: the same file
+ * operations (getdents64, fsync, flock, close still go to the Deputy's descriptor), on the directory's path here.
+ * Runs as a task_work of the Surrogate: its root and credentials, and not in the receive thread, which has to deliver
+ * the replies of the MattXFS lookup.
+ */
+#define MATTX_MATTXFS_MAGIC 0x4D415454  // MATTXFS_MAGIC of mattxfs/
+struct mattx_dirfd_tw {
+    struct callback_head cb;
+    u32 n;
+    struct mattx_fd_file e[];
+};
+
+static void mattx_dirfd_upgrade(const struct mattx_fd_file *e)
+{
+    struct mattx_fake_fd_info *old_info, *info;
+    struct file *old, *base, *nf = NULL;
+    char path[sizeof(e->path) + 1];
+    struct fdtable *fdt;
+    bool placed = false;
+
+    memcpy(path, e->path, sizeof(e->path));
+    path[sizeof(e->path)] = '\0';
+
+    old = fget_raw(e->fd);
+    if (!old)
+        return;
+    old_info = old->f_op == &mattx_fops ? old->private_data : NULL;
+    if (!old_info || old_info->remote_fd != e->fd)
+        goto out;
+
+    base = filp_open(path, O_PATH | O_DIRECTORY, 0);
+    if (IS_ERR(base)) {
+        mattx_dbg("[IMPORT] 0118: fd %u: directory '%s' cannot be opened here (%ld): it stays a plain stand-in\n",
+                  e->fd, path, PTR_ERR(base));
+        goto out;
+    }
+    // the right one? (a failed chroot of the stub would find this node's directory of the same name)
+    if (!(file_inode(base)->i_sb->s_magic == MATTX_MATTXFS_MAGIC && file_inode(base)->i_ino == e->pos) &&
+        !mattx_path_in_dfsa(path)) {
+        mattx_dbg("[IMPORT] 0118: fd %u: '%s' here is not the directory of the home node: plain stand-in\n", e->fd, path);
+        goto out_base;
+    }
+    info = kmemdup(old_info, sizeof(*old_info), GFP_KERNEL);
+    if (!info)
+        goto out_base;
+    if (try_module_get(THIS_MODULE)) {          // __fput() drops it (fops_put)
+        nf = real_alloc_file_clone(base, O_RDONLY | O_LARGEFILE, &mattx_fops);
+        if (IS_ERR(nf)) {
+            module_put(THIS_MODULE);
+            nf = NULL;
+        }
+    }
+    if (!nf) {
+        kfree(info);
+        goto out_base;
+    }
+    nf->private_data = info;
+
+    spin_lock(&current->files->file_lock);
+    fdt = files_fdtable(current->files);
+    if (e->fd < fdt->max_fds && rcu_dereference_raw(fdt->fd[e->fd]) == old) {
+        old_info->orig_pid = 0;                 // the release of the old stand-in must not close the Deputy's fd
+        rcu_assign_pointer(fdt->fd[e->fd], nf); // close-on-exec belongs to the number: unchanged
+        placed = true;
+    }
+    spin_unlock(&current->files->file_lock);
+
+    if (placed) {
+        mattx_dbg("[IMPORT] 0118: fd %u is the directory '%s'\n", e->fd, path);
+        fput(old);                              // the reference of the fd table
+    } else {
+        info->orig_pid = 0;
+        fput(nf);
+    }
+out_base:
+    fput(base);
+out:
+    fput(old);
+}
+
+static void mattx_dirfd_tw_fn(struct callback_head *cb)
+{
+    struct mattx_dirfd_tw *tw = container_of(cb, struct mattx_dirfd_tw, cb);
+    u32 k;
+
+    if (!(current->flags & PF_EXITING) && current->files)
+        for (k = 0; k < tw->n; k++)
+            mattx_dirfd_upgrade(&tw->e[k]);
+    kvfree(tw);
+}
+
+// the stub is still stopped: the work runs before its first instruction of the application
+static void mattx_queue_dirfds(struct task_struct *task, const struct mattx_fd_file *tab, u32 count)
+{
+    struct mattx_dirfd_tw *tw;
+    u32 k, n = 0;
+
+    for (k = 0; k < count; k++)
+        n += tab[k].size == MATTX_FD_FILE_DIR;
+    if (!n || !real_task_work_add || !real_alloc_file_clone)
+        return;
+    tw = kvmalloc(struct_size(tw, e, n), GFP_KERNEL);
+    if (!tw)
+        return;
+    tw->n = 0;
+    for (k = 0; k < count; k++)
+        if (tab[k].size == MATTX_FD_FILE_DIR)
+            tw->e[tw->n++] = tab[k];
+    init_task_work(&tw->cb, mattx_dirfd_tw_fn);
+    if (real_task_work_add(task, &tw->cb, TWA_RESUME))
+        kvfree(tw);
+}
+
 static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     mattx_dbg("[IMPORT] All memory transferred! Total pages injected: %d\n", injected_pages_count);
 
@@ -755,6 +871,8 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
 
                 if (g > j) {
                     printk(KERN_WARNING "MattX:[IMPORT] fd table entry %u has group %u: ignored\n", j, g);
+                } else if (rb_tab[j].size == MATTX_FD_FILE_DIR) {
+                    continue;                   // 0118: a stand-in first, see mattx_queue_dirfds()
                 } else if (g == j) {
                     struct file *rf = mattx_rebind_open(&rb_tab[j]);
 
@@ -825,6 +943,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                            fd_skipped, pending_migration->fd_count, fd_slots);
                 mattx_dbg("[IMPORT] Successfully injected %u Fake FDs (%d of them opened natively, the rest proxies)!\n",
                           pending_migration->fd_count, rb_done);
+                mattx_queue_dirfds(hijacked_stub_task, rb_tab, rb_n);     // 0118
             }
             // 0082: swap the Ghosts of the movable epoll instances for native ones (the stub is still stopped)
             mattx_ep_restore(hijacked_stub_task, pending_migration, pending_migration_len);

@@ -103,6 +103,7 @@ mattx_x86_task_fpu_fn real_x86_task_fpu = NULL;
 mattx_zap_vma_ptes_fn real_zap_vma_ptes = NULL;
 mattx_vmf_insert_pfn_prot_fn real_vmf_insert_pfn_prot = NULL;
 mattx_unmap_mapping_range_fn real_unmap_mapping_range = NULL;
+mattx_alloc_file_clone_fn real_alloc_file_clone = NULL;
 
 
 static void mattx_resolve_hidden_symbols(void) {
@@ -115,6 +116,14 @@ static void mattx_resolve_hidden_symbols(void) {
         real_task_work_add = (mattx_task_work_add_fn)kp.addr;
         unregister_kprobe(&kp);
         // mattx_dbg("[MIGR] Hacker Magic: Resolved task_work_add at %p\n", real_task_work_add);
+    }
+
+    // 0118: directory descriptors
+    memset(&kp, 0, sizeof(kp));
+    kp.symbol_name = "alloc_file_clone";
+    if (register_kprobe(&kp) == 0) {
+        real_alloc_file_clone = (mattx_alloc_file_clone_fn)kp.addr;
+        unregister_kprobe(&kp);
     }
 
     // 0082: epoll move
@@ -832,7 +841,7 @@ module_param_named(mmap_file_min_mb, mmap_file_min_mb, uint, 0644);
 MODULE_PARM_DESC(mmap_file_min_mb, "Read-only file mappings of at least this many MB are mapped again at the target instead of sent page by page (0 = off)");
 
 // Is the path below DFSA_DIR (same component boundary)? There the target has the very same file at the very same path.
-static bool mattx_path_in_dfsa(const char *p)
+bool mattx_path_in_dfsa(const char *p)
 {
     size_t n = strnlen(config_dfsa_dir, sizeof(config_dfsa_dir));
 
@@ -945,6 +954,76 @@ static bool mattx_fd_is_rebindable(struct file *f, char *pathbuf, struct mattx_f
     out->mtime_nsec = mt.tv_nsec;
     memcpy(out->path, p, len);
     return true;
+}
+
+// 0118: the directories the process has open. The target turns its stand-in into one that is also that directory, so the
+// kernel there can look up names below it. Only in the forward blueprint: the position stays with the Deputy.
+static int mattx_collect_dir_fds(struct task_struct *task, struct mattx_fd_file *out, int room)
+{
+    struct file **held;
+    u32 *fdn;
+    char *pathbuf;
+    int cnt = 0, k, n = 0;
+
+    if (!task->files || room <= 0)
+        return 0;
+    held = kcalloc(MAX_CARRY_FDS, sizeof(*held), GFP_KERNEL);
+    fdn = kcalloc(MAX_CARRY_FDS, sizeof(*fdn), GFP_KERNEL);
+    pathbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+    if (!held || !fdn || !pathbuf)
+        goto out;                       // no memory: the plain stand-ins
+
+    spin_lock(&task->files->file_lock);
+    {
+        struct fdtable *fdt = files_fdtable(task->files);
+        int i;
+
+        for (i = 3; i < fdt->max_fds && cnt < MAX_CARRY_FDS; i++) {
+            struct file *f = rcu_dereference_raw(fdt->fd[i]);
+
+            if (!f || f->f_op == &mattx_fops || !S_ISDIR(file_inode(f)->i_mode))
+                continue;
+            held[cnt] = get_file(f);
+            fdn[cnt] = i;
+            cnt++;
+        }
+    }
+    spin_unlock(&task->files->file_lock);
+
+    for (k = 0; k < cnt; k++) {
+        struct inode *inode = file_inode(held[k]);
+        const char *p;
+        size_t len;
+
+        switch (inode->i_sb->s_magic) {         // made by this kernel: another node has its own
+        case PROC_SUPER_MAGIC: case SYSFS_MAGIC: case DEVPTS_SUPER_MAGIC: case CGROUP_SUPER_MAGIC:
+        case CGROUP2_SUPER_MAGIC: case ANON_INODE_FS_MAGIC:
+            continue;
+        }
+        if (n >= room || d_unlinked(held[k]->f_path.dentry))
+            continue;
+        p = d_path(&held[k]->f_path, pathbuf, PATH_MAX);
+        if (IS_ERR(p) || p[0] != '/')
+            continue;
+        len = strlen(p);
+        if (len >= sizeof(out->path) || (!config_mattxfs_enabled && !mattx_path_in_dfsa(p)))
+            continue;
+        memset(&out[n], 0, sizeof(*out));
+        out[n].fd = fdn[k];
+        out[n].flags = held[k]->f_flags;
+        out[n].size = MATTX_FD_FILE_DIR;
+        out[n].pos = inode->i_ino;
+        memcpy(out[n].path, p, len);
+        mattx_dbg("[EXTRACT] fd %u is the directory '%s'\n", fdn[k], out[n].path);
+        n++;
+    }
+    for (k = 0; k < cnt; k++)
+        fput(held[k]);
+out:
+    kfree(held);
+    kfree(fdn);
+    kfree(pathbuf);
+    return n;
 }
 
 // Fills out[] (room for MAX_CARRY_FDS entries) and returns how many fds the target can open itself.
@@ -2202,6 +2281,15 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
     req->fdfile_count = fd_rebind ? mattx_collect_fd_files(task, (struct mattx_fd_file *)((char *)&req->vmas[vma_count] +
                                                (size_t)file_count * sizeof(struct mattx_vma_file))) : 0;
     mattx_dbg("[EXTRACT] %u of %u fds go as 'open it again at the target' (the others stay proxies)\n", req->fdfile_count, req->fd_count);
+    {   // 0118: directories go into the same table, behind the files (group = own index, see the import)
+        struct mattx_fd_file *tab = (struct mattx_fd_file *)((char *)&req->vmas[vma_count] +
+                                    (size_t)file_count * sizeof(struct mattx_vma_file));
+        int k, dirs = mattx_collect_dir_fds(task, tab + req->fdfile_count, MAX_CARRY_FDS - (int)req->fdfile_count);
+
+        for (k = 0; k < dirs; k++)
+            tab[req->fdfile_count + k].group = req->fdfile_count + k;
+        req->fdfile_count += dirs;
+    }
 
     actual_payload_size = sizeof(struct mattx_migration_req) + (vma_count * sizeof(struct mattx_vma_info))
                           + (file_count * sizeof(struct mattx_vma_file))
