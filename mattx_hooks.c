@@ -11817,6 +11817,8 @@ static long mattx_shm_carve(u32 shmid, int shmflg, unsigned long addr, unsigned 
 
         vma->vm_ops = &mattx_dsm_vm_ops; // Lay the trap!
         vm_flags_set(vma, vma->vm_flags | VM_PFNMAP); // Pure hardware PFN mapping!
+        if (shmflg & SHM_RDONLY)
+            mattx_vma_deny_write(vma);      // 0136: mprotect() says EACCES, as at home
 
         // 3. Register it in the DSM Map: its tables are sized by the segment, and the map of a guest grows on
         // demand, so there is no limit on the segments

@@ -374,7 +374,8 @@ static void mattx_apply_protections(struct task_struct *task, const struct mattx
     for (i = 0; i < req->vma_count; i++) {
         const struct mattx_vma_info *v = &req->vmas[i];
 
-        if (v->is_shm || v->is_file || (v->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)) == (VM_READ | VM_WRITE | VM_EXEC))
+        // 0136: SHM areas too, the stub carves them RWX (an SHM_RDONLY attach stayed writable)
+        if (v->is_file || (v->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)) == (VM_READ | VM_WRITE | VM_EXEC))
             continue;
         mattx_mprotect_mm(task->mm, v->vm_start, v->vm_end - v->vm_start, v->vm_flags);
         cond_resched();
@@ -1098,6 +1099,8 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                         vma->vm_ops = &mattx_dsm_vm_ops; // Lay the trap!
                         // Add VM_PFNMAP so the kernel doesn't touch our pages!
                         vm_flags_set(vma, vma->vm_flags | VM_PFNMAP); // Pure hardware PFN mapping!
+                        if (!(pending_migration->vmas[v].vm_flags & VM_MAYWRITE))
+                            mattx_vma_deny_write(vma);      // 0136: mprotect() says EACCES, as at home
 
                         mattx_dbg("[IMPORT] Armed DSM Tripwire at 0x%lx (ID: %u, Size: %lu)\n",
                                   base, pending_migration->vmas[v].shmid, pending_migration->vmas[v].vm_end - base);

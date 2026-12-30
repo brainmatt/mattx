@@ -1,5 +1,5 @@
 /*
- * shmmove: shmget(), shmat(), shmctl() and shmdt() of a migrated process (MattX 0130 - 0134).
+ * shmmove: shmget(), shmat(), shmctl() and shmdt() of a migrated process (MattX 0130 - 0136).
  *
  *   bin/shmmove [seconds=30]   migrate the printed PID during the first countdown, recall it during the second
  *
@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stddef.h>
 #include <signal.h>
 #include <stdio.h>
@@ -68,6 +69,19 @@ static int fails_with(long rc, int want)
         snprintf(detail, sizeof(detail), "returned %ld, %s; expected -1, %s", rc, rc == -1 ? strerror(got) : "Success",
                  strerror(want));
     return rc == -1 && got == want;
+}
+
+static __thread sigjmp_buf jb;
+
+static void on_segv(int sig) { (void)sig; siglongjmp(jb, 1); }
+
+/* 1 = the byte could be written, 0 = SIGSEGV */
+static int can_write(volatile char *p)
+{
+    if (sigsetjmp(jb, 1))
+        return 0;
+    *p = 'X';
+    return 1;
 }
 
 static void countdown(const char *what, int seconds)
@@ -219,8 +233,9 @@ static void *thread_loop(void *arg)
 int main(int argc, char **argv)
 {
     int seconds = argc > 1 ? atoi(argv[1]) : 30;
-    int boxid, before, id, id2, keyid, i, ok;
-    char *old, *p, *q, *r;
+    int boxid, before, rosg, id, id2, keyid, i, ok;
+    char *old, *ro, *p, *q, *r;
+    struct sigaction sa = { .sa_handler = on_segv };
     struct shmid_ds ds;
     key_t key;
     pid_t child;
@@ -239,6 +254,16 @@ int main(int argc, char **argv)
     box->ids[box->nids++] = boxid;
     box->ids[box->nids++] = before;
     strcpy(old, "attached before the migration");
+    /* one more segment, of which the child keeps only a read-only attach */
+    rosg = shmget(IPC_PRIVATE, SIZE, IPC_CREAT | 0600);
+    q = rosg < 0 ? (void *)-1 : shmat(rosg, NULL, 0);
+    ro = rosg < 0 ? (void *)-1 : shmat(rosg, NULL, SHM_RDONLY);
+    if (q == (void *)-1 || ro == (void *)-1)
+        die("read-only segment");
+    box->ids[box->nids++] = rosg;
+    strcpy(q, "read-only from home");
+    shmdt(q);
+    sigaction(SIGSEGV, &sa, NULL);
 
     child = fork();
     if (child < 0)
@@ -377,6 +402,26 @@ int main(int argc, char **argv)
         shmdt(q);
     verdict("the data is there after attaching again", ok);
 
+    /* read-only attaches stay read-only (0136) */
+    ok = reads(ro, "read-only from home");
+    if (ok && can_write(ro + 8192)) {
+        snprintf(detail, sizeof(detail), "the write went through");
+        ok = 0;
+    }
+    verdict("a read-only attach from before the migration: reads, a write raises SIGSEGV", ok);
+    verdict("and mprotect(PROT_WRITE) on it: EACCES", fails_with(mprotect(ro, 4096, PROT_READ | PROT_WRITE), EACCES));
+    q = attach(id, NULL, SHM_RDONLY);
+    ok = q != (void *)-1 && reads(q, "written away");
+    if (ok && can_write(q + 8192)) {
+        snprintf(detail, sizeof(detail), "the write went through");
+        ok = 0;
+    }
+    verdict("shmat(SHM_RDONLY) after the migration: a write raises SIGSEGV", ok);
+    verdict("and mprotect(PROT_WRITE) on it: EACCES",
+            q != (void *)-1 && fails_with(mprotect(q, 4096, PROT_READ | PROT_WRITE), EACCES));
+    if (q != (void *)-1)
+        shmdt(q);
+
     /* the common idiom: attach, then mark for removal */
     id2 = new_segment(IPC_PRIVATE, SIZE, IPC_CREAT | 0600);
     q = id2 < 0 ? (void *)-1 : attach(id2, NULL, 0);
@@ -451,6 +496,10 @@ int main(int argc, char **argv)
 
     verdict("a segment attached away is still there", p != (void *)-1 && reads(p, "attached away"));
     verdict("and can be detached", p != (void *)-1 && succeeds(shmdt(p)) && nattch(id) == 0);
+    ok = reads(ro, "read-only from home") && !can_write(ro + 8192);
+    if (!ok && !detail[0])
+        snprintf(detail, sizeof(detail), "writable");
+    verdict("the read-only attach is still read-only", ok && succeeds(shmdt(ro)));
     verdict("the segment from before the migration too", reads(old, "attached before the migration") && succeeds(shmdt(old)));
 
     printf("%s: %d of %d steps failed\n", fails ? "FAILED" : "ALL OK", fails, stepno);

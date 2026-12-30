@@ -2090,6 +2090,15 @@ struct mattx_guest_info {
 };
 
 
+// A shared mapping that must never become writable (SHM_RDONLY): mprotect(PROT_WRITE) then fails with EACCES.
+// The mapping was counted as "may write" when it was made, that count is given back. Under mmap_write_lock.
+static inline void mattx_vma_deny_write(struct vm_area_struct *vma)
+{
+    if (vma->vm_file && (vma->vm_flags & (VM_SHARED | VM_MAYWRITE)) == (VM_SHARED | VM_MAYWRITE))
+        mapping_unmap_writable(vma->vm_file->f_mapping);
+    vm_flags_clear(vma, VM_MAYWRITE);
+}
+
 // DSM MESI: The Master Directory (VM1) ---
 struct mattx_dsm_master_dir {
     bool in_use;                        // <-- Tracks if this slot is active
