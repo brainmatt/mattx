@@ -337,10 +337,13 @@ settle() {            # dir shmid gc: "gc" when the harness left normally and VM
     local i
     if (( GC_WAIT )) && (( LOCAL_LOG )) && [[ $2 != "-" && $3 == gc ]]; then
         for ((i = 0; i < 50; i++)); do
-            if grep -q "Garbage Collector: SHMID $2 destroyed" "$1/vm1.dmesg" 2>/dev/null; then sleep 1; return; fi
+            # the line of MattX 0134 and later, or the one of older modules
+            if grep -Eq "Garbage Collector: (nobody maps SHMID $2 any more|SHMID $2 destroyed)" "$1/vm1.dmesg" 2>/dev/null; then
+                sleep 1; return
+            fi
             sleep 0.2
         done
-        warn "no 'Garbage Collector: SHMID $2 destroyed' on this node, falling back to --settle $SETTLE"
+        warn "no 'Garbage Collector' line for SHMID $2 on this node, falling back to --settle $SETTLE"
         GC_WAIT=0
     fi
     sleep "$SETTLE"
