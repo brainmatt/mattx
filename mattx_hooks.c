@@ -9525,6 +9525,17 @@ static struct kretprobe statfs_kprobe, fstatfs_kprobe, newfstatat_kprobe, facces
  * path below a directory of this node stays here, as do the local libraries (LOCAL_LIBS) and, with AT_EMPTY_PATH, a call
  * on a descriptor itself (the file operations of a Ghost file answer it).
  */
+// "/proc/self/cwd" itself or a path below it
+static bool mattx_is_proc_self_cwd(const char *path)
+{
+    const char *rest;
+
+    if (!str_has_prefix(path, "/proc/self/cwd"))
+        return false;
+    rest = path + strlen("/proc/self/cwd");
+    return !*rest || *rest == '/';
+}
+
 static bool mattx_kpath_wanted(const char __user *upath, int *dfd, bool empty_ok, const char *call)
 {
     char tmp[256] = {0};
@@ -9543,7 +9554,9 @@ static bool mattx_kpath_wanted(const char __user *upath, int *dfd, bool empty_ok
         if (n < 0)
             mattx_dbg("[HOOK] Warning: Failed to read path for %s!\n", call);
     }
-    if (n > 0 && config_hpc_local_libs && is_hpc_local_lib(tmp)) {
+    // 0129: /proc is this node's, but the working directory of the process is at home (as for getcwd()): without MattXFS
+    // the Surrogate stands in a directory of its own here
+    if (n > 0 && config_hpc_local_libs && is_hpc_local_lib(tmp) && !mattx_is_proc_self_cwd(tmp)) {
         mattx_dbg("[HOOK] HPC Fast-Path: Executing %s('%s') locally.\n", call, tmp);
         return false;
     }

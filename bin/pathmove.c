@@ -1,5 +1,5 @@
 /*
- * pathmove: the calls that name a file, for MattX without MattXFS (MATTXFS_ENABLED=false, MattX 0124 - 0128): after the
+ * pathmove: the calls that name a file, for MattX without MattXFS (MATTXFS_ENABLED=false, MattX 0124 - 0129): after the
  * migration they must answer from the home node. Also lseek() and fsync() of a file opened before.
  *
  *   bin/pathmove [seconds=30]   migrate during the first countdown, recall during the second
@@ -235,6 +235,7 @@ int main(int argc, char **argv)
     verdict("readlinkat() relative to the directory", link_is(readlinkat(dirfd, "link", buf, sizeof(buf)), buf, "file", sizeof(buf)));
     verdict("readlink() of a long target", link_is(readlink("longlink", buf, sizeof(buf)), buf, target, sizeof(buf)));
     verdict("readlink() of /proc/self/cwd", link_is(readlink("/proc/self/cwd", buf, sizeof(buf)), buf, cwd, sizeof(buf)));
+    verdict("stat() of a file through /proc/self/cwd", same_file(stat("/proc/self/cwd/file", &st), &st, &ref));
     verdict("readlink() of a file that is no link: EINVAL", fails_with(readlink("file", buf, sizeof(buf)), EINVAL));
     verdict("readlink() into a bad buffer: EFAULT", fails_with(syscall(SYS_readlink, "link", (void *)1, 10), EFAULT));
 
