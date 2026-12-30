@@ -1,6 +1,8 @@
 /*
  * dirmove: directories that were open before the migration: getdents64 (MattX 0117), everything else (0118).
  *
+ * Setting mode and times of a directory (0119) is checked by path and by descriptor, away and back home.
+ *
  *   bin/dirmove [seconds=30]   migrate during the first countdown, recall during the second
  *
  * Run it from a directory it can write to. Every name must show up exactly once. Without migrating, every step
@@ -194,7 +196,9 @@ int main(int argc, char **argv)
     char *ro;
     int shared, gone, locked, meta, dupfd = -1;
     struct stat before;
-    char cwd[512], here[600], first[64], second[64];
+    char cwd[512], here[600], first[64], second[64], subdir[96];
+    struct timespec when[2] = { { 0, UTIME_OMIT }, { 1000000000, 0 } };
+    struct timespec when_fd[2] = { { 0, UTIME_OMIT }, { 1100000000, 0 } };
 
     setvbuf(stdout, NULL, _IOLBF, 0);
     snprintf(dirname_, sizeof(dirname_), "dirmove-%d.tmp", (int)getpid());
@@ -213,6 +217,9 @@ int main(int argc, char **argv)
     for (int i = 0; i < THREADS; i++)
         readers[i].fd = open_dir();
 
+    snprintf(subdir, sizeof(subdir), "%s-sub", dirname_);
+    if (mkdir(subdir, 0700))
+        die("mkdir");
     shared = open_dir(); gone = open_dir(); locked = open_dir(); meta = open_dir();
     if (fstat(meta, &before) || !getcwd(cwd, sizeof(cwd)))
         die("fstat / getcwd");
@@ -339,6 +346,22 @@ int main(int argc, char **argv)
     verdict("a dup() shares the position", dupfd >= 0 && !strcmp(first, second), detail);
     close(gone);
 
+    rc = chmod(subdir, 0711);
+    if (!rc)
+        rc = stat(subdir, &st);
+    snprintf(detail, sizeof(detail), "%s", rc ? strerror(errno) : "the mode did not change");
+    verdict("chmod() of a directory by path", !rc && (st.st_mode & 07777) == 0711, detail);
+    rc = utimensat(AT_FDCWD, subdir, when, 0);
+    if (!rc)
+        rc = stat(subdir, &st);
+    snprintf(detail, sizeof(detail), "%s", rc ? strerror(errno) : "the time did not change");
+    verdict("setting the time of a directory by path", !rc && st.st_mtime == 1000000000, detail);
+    rc = futimens(meta, when_fd);
+    if (!rc)
+        rc = fstat(meta, &st);
+    snprintf(detail, sizeof(detail), "%s", rc ? strerror(errno) : "the time did not change");
+    verdict("setting the time of a directory by descriptor", !rc && st.st_mtime == 1100000000, detail);
+
     if (pthread_create(&loop, NULL, looper, &loopfd))
         die("pthread_create");
     countdown("RECALL it now:", secs);
@@ -361,6 +384,15 @@ int main(int argc, char **argv)
     snprintf(detail, sizeof(detail), "%s", strerror(errno));
     verdict("fstatat() relative to the directory, back home", !rc, detail);
 
+    rc = stat(subdir, &st);
+    snprintf(detail, sizeof(detail), "mode %o, time %ld", rc ? 0 : st.st_mode & 07777, rc ? 0L : (long)st.st_mtime);
+    verdict("mode and time set by path are there at home",
+            !rc && (st.st_mode & 07777) == 0711 && st.st_mtime == 1000000000, detail);
+    rc = fstat(meta, &st);
+    snprintf(detail, sizeof(detail), "mode %o, time %ld", rc ? 0 : st.st_mode & 07777, rc ? 0L : (long)st.st_mtime);
+    verdict("mode and time set by descriptor are there at home",
+            !rc && (st.st_mode & 07777) == 0750 && st.st_mtime == 1100000000, detail);
+
     ok = drain(half, sizeof(buf), &s) && exact(&s, detail, sizeof(detail));
     verdict("the rest of the first directory: every name exactly once", ok, detail);
     snprintf(path, sizeof(path), "%d of %d passes wrong: %s", loop_bad, loop_passes, loop_detail);
@@ -372,6 +404,7 @@ int main(int argc, char **argv)
         unlink(path);
     }
     rmdir(dirname_);
+    rmdir(subdir);
     printf("%s: %d of %d steps failed\n", fails ? "FAILED" : "ALL OK", fails, stepno);
     return fails ? 1 : 0;
 }

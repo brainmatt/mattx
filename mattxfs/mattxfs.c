@@ -886,6 +886,8 @@ static const struct inode_operations mattxfs_remote_iops = {
     .rename         = mattxfs_remote_rename,
     .symlink        = mattxfs_remote_symlink,
     .link           = mattxfs_remote_link,
+    // 0119: without it chmod / chown / utimes of a directory only changed this node's inode and returned 0
+    .setattr        = mattxfs_remote_setattr,
 };
 
 
