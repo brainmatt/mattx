@@ -155,6 +155,7 @@ int mattx_dsm_map_add(pid_t local_pid, struct mattx_dsm_mapping *m)
             }
         }
         if (g) {
+            m->ipc_ns = g->ipc_ns;
             if (g->dsm_count < g->dsm_cap) {
                 g->dsm_map[g->dsm_count++] = *m;
                 ret = 0;
@@ -213,6 +214,8 @@ void mattx_dsm_map_flush(struct mattx_dsm_mapping *m, u32 orig_pid, int home_nod
             continue;
         req->orig_pid = orig_pid;
         req->shmid = m->shmid;
+        req->ipc_ns = m->ipc_ns;
+        req->pad = 0;
         req->offset = p * PAGE_SIZE;
         memcpy(req->data, m->pages[p], PAGE_SIZE);
         if (home_node >= 0 && home_node < MAX_NODES && cluster_map[home_node]) {
@@ -575,6 +578,7 @@ void add_guest_process(pid_t local_pid, u32 orig_pid, int home_node) {
         guest_registry[guest_count].local_pid = local_pid;
         guest_registry[guest_count].orig_pid = orig_pid;
         guest_registry[guest_count].home_node = home_node;
+        guest_registry[guest_count].ipc_ns = 0;         // 0137: set by the importer, from the blueprint
 
         //Exorcise the ghosts! Clean up dirty memory from previous guests ---
         guest_registry[guest_count].is_migrating = false;

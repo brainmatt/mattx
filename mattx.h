@@ -146,7 +146,7 @@
 #define MAX_EXPORT_FILES 256
 // The byte offset of vmas[] in struct mattx_migration_req. The stub keeps a mirror of the struct (bin/mattx_stub.c); both
 // sides assert this number at compile time, so a drifting mirror is a build error and not a blueprint that parses as garbage.
-#define MATTX_REQ_HDR_SIZE 28754
+#define MATTX_REQ_HDR_SIZE 28758
 #define MATTX_CWD_MAX 4096              // 0094: cwd[] of the blueprint
 #define MATTX_RLIMITS 16                // 0105: rlim[] of the blueprint (RLIM_NLIMITS)
 struct mattx_rlimit { uint64_t cur; uint64_t max; };
@@ -490,6 +490,7 @@ struct mattx_migration_req {
     u32 state_count;        // 0108: entries of task_state[], same order as threads[]
     u32 dumpable;           // 0108: PR_GET_DUMPABLE of the process
     struct mattx_task_state task_state[MAX_GANG_THREADS]; // 0108
+    u32 ipc_ns;             // 0137: the IPC namespace of the process at home (inode number): a shmid is only unique inside it
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
 
@@ -2005,6 +2006,7 @@ struct mattx_link {
 struct mattx_dsm_mapping {
     unsigned long base_addr;
     u32 shmid;
+    u32 ipc_ns;                     // 0137: copied from the guest, for the Data Bombs
     unsigned long size;
     // The three tables have one entry per page of the segment (npages), allocated from the segment's size
     // (mattx_dsm_map_init() in mattx_guest.c): there is no limit on the size of a segment.
@@ -2037,6 +2039,7 @@ struct mattx_guest_info {
     pid_t local_pid;
     u32 orig_pid;
     int home_node;
+    u32 ipc_ns;             // 0137: IPC namespace of the process at home; (home_node, ipc_ns, shmid) names a segment
     wait_queue_head_t *rpc_wq;
     int rpc_remote_fd;
     bool rpc_done;
@@ -2103,6 +2106,7 @@ static inline void mattx_vma_deny_write(struct vm_area_struct *vma)
 struct mattx_dsm_master_dir {
     bool in_use;                        // <-- Tracks if this slot is active
     u32 shmid;
+    u32 ipc_ns;                         // 0137: the IPC namespace of the segment (inode number)
     u32 home_pid;                       // <-- The PID on VM1 to use for memory reading!    
     // The tables have one entry per page of the segment (npages): there is no limit on the size of a segment
     unsigned long npages;               // DIV_ROUND_UP(segment size, PAGE_SIZE)
@@ -2485,6 +2489,8 @@ struct mattx_dsm_page_fault_req {
     u32 orig_pid;
     u32 shmid;
     unsigned long offset;
+    u32 ipc_ns;             // 0137
+    u32 pad;
 };
 
 struct mattx_dsm_page_fault_reply {
@@ -2497,6 +2503,8 @@ struct mattx_dsm_page_update_req {
     u32 orig_pid;
     u32 shmid;
     unsigned long offset;
+    u32 ipc_ns;             // 0137
+    u32 pad;
     char data[4096]; // The updated page content!
 };
 
@@ -2507,6 +2515,8 @@ struct mattx_dsm_write_acquire_req {
     u32 orig_pid;
     u32 shmid;
     unsigned long offset;
+    u32 ipc_ns;             // 0137
+    u32 pad;
 };
 
 struct mattx_dsm_write_acquire_reply {
@@ -2519,6 +2529,8 @@ struct mattx_dsm_invalidate_req {
     u32 orig_pid;
     u32 shmid;
     unsigned long offset;
+    u32 ipc_ns;             // 0137
+    u32 pad;
 };
 
 struct mattx_dsm_invalidate_reply {
@@ -2543,11 +2555,12 @@ struct mattx_dsm_flush_reply {
 
 // The master directory of the DSM (VM1, mattx_fileio.c): one entry per segment, sized by the segment. All of
 // these need mattx_dsm_lock, except the ones that say otherwise.
-struct mattx_dsm_master_dir *mattx_dsm_dir_lookup(u32 shmid, unsigned long page_idx); // NULL: unknown segment, or the page is beyond its end
+struct mattx_dsm_master_dir *mattx_dsm_dir_lookup(u32 ipc_ns, u32 shmid, unsigned long page_idx); // NULL: unknown segment, or the page is beyond its end
+struct mattx_dsm_master_dir *mattx_dsm_dir_lookup_inode(struct inode *inode, unsigned long page_idx); // the same, for a native mapping
 u64 *mattx_dsm_mask(struct mattx_dsm_master_dir *dir, unsigned long page_idx);        // the sharers of a page; NULL: nobody
 u64 *mattx_dsm_mask_get(struct mattx_dsm_master_dir *dir, unsigned long page_idx);    // creates the mask; NULL: out of memory
 void mattx_dsm_mask_clear(struct mattx_dsm_master_dir *dir, unsigned long page_idx);  // nobody shares the page any more
-int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages, struct file *file); // may sleep: NO lock held
+int mattx_dsm_dir_register(u32 ipc_ns, u32 shmid, u32 home_pid, unsigned long npages, struct file *file); // may sleep: NO lock held
 void mattx_dsm_dir_reap(void);                                                        // may sleep: NO lock held
 void mattx_dsm_dir_exit(void);                                                        // module unload
 
@@ -3107,7 +3120,7 @@ void mattx_ghost_install_iops(struct file *fake_file);     // the inode_operatio
 // DSM single step mode 3
 void mattx_inject_dsm_cleanup(u32 orig_pid, int home_node, u32 shmid, unsigned long fault_addr, bool is_write);
 // MESI mode 2 VM1 native worker sync
-void mattx_schedule_vm1_sync(pid_t pid, u32 shmid, unsigned long offset, bool is_write);
+void mattx_schedule_vm1_sync(pid_t pid, u32 ipc_ns, u32 shmid, unsigned long offset, bool is_write);
 
 
 

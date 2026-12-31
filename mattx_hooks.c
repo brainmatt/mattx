@@ -11937,7 +11937,7 @@ static int ret_handler_shmat(struct kretprobe_instance *ri, struct pt_regs *regs
 // ============================================================================
 // THE NATIVE HOME NODE INTERCEPTOR (VM1)
 // ============================================================================
-struct shmem_fault_kretprobe_data { bool needs_sync; u32 shmid; unsigned long offset; bool is_write; struct vm_fault *vmf; bool sysv; };
+struct shmem_fault_kretprobe_data { bool needs_sync; struct inode *inode; u32 ipc_ns; u32 shmid; unsigned long offset; bool is_write; struct vm_fault *vmf; bool sysv; };
 static struct kretprobe shmem_fault_kprobe;
 static struct kretprobe shmem_page_mkwrite_kprobe; // <-- NEW: Catch native writes to SHARED pages!
 
@@ -11961,15 +11961,16 @@ static int entry_handler_shmem_fault(struct kretprobe_instance *ri, struct pt_re
                 bool is_write = (vmf->flags & FAULT_FLAG_WRITE) ? true : false;
 
                 // STEP A (debug only): remember every SYSV fault, the ret handler re-checks the directory
-                data->sysv = true; data->shmid = shmid; data->offset = offset; data->is_write = is_write;
+                data->sysv = true; data->shmid = shmid; data->inode = vmf->vma->vm_file->f_inode; data->ipc_ns = 0; data->offset = offset; data->is_write = is_write;
 
                 unsigned long page_idx = offset / PAGE_SIZE;
                 struct mattx_dsm_master_dir *dir;
 
                 // A page the directory does not know (no directory yet, or beyond the segment) is left alone
                 spin_lock(&mattx_dsm_lock);
-                dir = mattx_dsm_dir_lookup(shmid, page_idx);
+                dir = mattx_dsm_dir_lookup_inode(data->inode, page_idx);
                 if (dir) {
+                    data->ipc_ns = dir->ipc_ns;
                     u8 state = dir->page_state[page_idx];
                     u32 owner = dir->page_owner_pid[page_idx];
 
@@ -12016,7 +12017,8 @@ static inline bool mattx_hooks_mesi_atomic(void)
     return config_dsm_mode == 2 && config_mesi_mode >= 1;
 }
 
-static bool mattx_fault_sync_now(u32 shmid, unsigned long page_idx, bool is_write, u8 *state, int *nsharers)
+static bool mattx_fault_sync_now(struct inode *inode, unsigned long page_idx, bool is_write, u32 *ipc_ns, u8 *state,
+                                 int *nsharers)
 {
     struct mattx_dsm_master_dir *dir;
     bool need = false;
@@ -12025,10 +12027,11 @@ static bool mattx_fault_sync_now(u32 shmid, unsigned long page_idx, bool is_writ
     *state = 0;
     *nsharers = 0;
     spin_lock(&mattx_dsm_lock);
-    dir = mattx_dsm_dir_lookup(shmid, page_idx);
+    dir = mattx_dsm_dir_lookup_inode(inode, page_idx);
     if (dir) {
         u64 *mask = mattx_dsm_mask(dir, page_idx);
 
+        *ipc_ns = dir->ipc_ns;
         *state = dir->page_state[page_idx];
         for (int i = 0; mask && i < MAX_NODES / 64; i++)
             n += hweight64(mask[i]);
@@ -12052,7 +12055,7 @@ static int ret_handler_shmem_fault(struct kretprobe_instance *ri, struct pt_regs
         u8 st;
         int ns;
 
-        if (mattx_fault_sync_now(data->shmid, data->offset / PAGE_SIZE, data->is_write, &st, &ns)) {
+        if (mattx_fault_sync_now(data->inode, data->offset / PAGE_SIZE, data->is_write, &data->ipc_ns, &st, &ns)) {
             mattx_dbg("[MESI_VM1] FAULT-RACE: PID %d Page %lu of SHMID %u (%s): no sync at entry, but state=%u sharers=%d NOW -> routed to the sync worker\n",
                       current->pid, data->offset / PAGE_SIZE, data->shmid, data->is_write ? "write" : "read", st, ns);
             data->needs_sync = true;
@@ -12087,7 +12090,7 @@ static int ret_handler_shmem_fault(struct kretprobe_instance *ri, struct pt_regs
         send_sig(SIGSTOP, current, 0);
         
         // Call the dedicated VM1 sync scheduler! (Clean cross-file API!)
-        mattx_schedule_vm1_sync(current->pid, data->shmid, data->offset, data->is_write);
+        mattx_schedule_vm1_sync(current->pid, data->ipc_ns, data->shmid, data->offset, data->is_write);
     }
     return 0;
 }
@@ -12129,6 +12132,7 @@ static vm_fault_t mattx_shm_page_mkwrite(struct vm_fault *vmf)
     struct folio *folio = page_folio(vmf->page);
     u32 shmid = vma->vm_file->f_inode->i_ino;
     unsigned long offset = (vmf->address & PAGE_MASK) - vma->vm_start;
+    u32 ipc_ns = 0;
     u8 st;
     int ns;
 
@@ -12140,12 +12144,12 @@ static vm_fault_t mattx_shm_page_mkwrite(struct vm_fault *vmf)
 
     // Kernel threads (the pump, the sync workers) pass, like in the shmem_fault intercept
     if (!(current->flags & PF_KTHREAD) && mattx_hooks_mesi_atomic() &&
-        mattx_fault_sync_now(shmid, offset / PAGE_SIZE, true, &st, &ns)) {
+        mattx_fault_sync_now(file_inode(vma->vm_file), offset / PAGE_SIZE, true, &ipc_ns, &st, &ns)) {
         folio_unlock(folio);
         mattx_dbg("[MESI_VM1] Write-notify: PID %d Page %lu of SHMID %u: state=%u sharers=%d -> routed to the sync worker\n",
                   current->pid, offset / PAGE_SIZE, shmid, st, ns);
         send_sig(SIGSTOP, current, 0);
-        mattx_schedule_vm1_sync(current->pid, shmid, offset, true);
+        mattx_schedule_vm1_sync(current->pid, ipc_ns, shmid, offset, true);
         return VM_FAULT_NOPAGE;
     }
     return VM_FAULT_LOCKED;         // the kernel makes the PTE writable under the folio lock

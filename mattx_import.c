@@ -1047,6 +1047,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
                         while (dsm_prep_n > 0) mattx_dsm_map_put(&dsm_prep[--dsm_prep_n]);
                         break;
                     }
+                    dsm_prep[dsm_prep_n].ipc_ns = pending_migration->ipc_ns;
                     dsm_prep_n++;
                 }
             }
@@ -1055,6 +1056,7 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
         for (i = 0; i < guest_count; i++) {
             if (guest_registry[i].local_pid == hijacked_stub_task->pid) {
                 guest_registry[i].thread_count = pending_migration->thread_count;
+                guest_registry[i].ipc_ns = pending_migration->ipc_ns;   // 0137
                 // The prepared mappings belong to the registry from here on
                 guest_registry[i].dsm_map = dsm_prep;
                 guest_registry[i].dsm_cap = dsm_prep_n;

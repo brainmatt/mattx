@@ -174,11 +174,12 @@ struct mattx_migration_req {
     uint32_t state_count;   // 0108: MUST STAY IN SYNC with mattx.h (applied by the kernel)
     uint32_t dumpable;
     struct { char comm[16]; uint32_t flags; } task_state[MAX_GANG_THREADS];
+    uint32_t ipc_ns;        // 0137: MUST STAY IN SYNC with mattx.h (used by the kernel)
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
 
 // 0048a: MUST be the same number as MATTX_REQ_HDR_SIZE in mattx.h (the kernel asserts it as well)
-#define MATTX_REQ_HDR_SIZE 28754
+#define MATTX_REQ_HDR_SIZE 28758
 _Static_assert(offsetof(struct mattx_migration_req, vmas) == MATTX_REQ_HDR_SIZE,
                "struct mattx_migration_req is out of sync with mattx.h (MATTX_REQ_HDR_SIZE)");
 

@@ -213,15 +213,30 @@ static void mattx_dsm_dir_detach_tabs(struct mattx_dsm_master_dir *dir, struct m
     dir->npages = 0;
 }
 
-// The directory of a segment, or NULL if the segment is unknown or the page is beyond its end
-struct mattx_dsm_master_dir *mattx_dsm_dir_lookup(u32 shmid, unsigned long page_idx)
+// The directory of a segment, or NULL if the segment is unknown or the page is beyond its end. A shmid is only
+// unique inside its IPC namespace (0138).
+struct mattx_dsm_master_dir *mattx_dsm_dir_lookup(u32 ipc_ns, u32 shmid, unsigned long page_idx)
 {
     int d;
 
     for (d = 0; d < mattx_dsm_dir_cap; d++) {
         struct mattx_dsm_master_dir *dir = &mattx_global_dsm_dir[d];
 
-        if (dir->in_use && dir->shmid == shmid)
+        if (dir->in_use && dir->shmid == shmid && dir->ipc_ns == ipc_ns)
+            return page_idx < dir->npages ? dir : NULL;
+    }
+    return NULL;
+}
+
+// The same for a native mapping, which knows the segment itself: the inode of its SYSV file
+struct mattx_dsm_master_dir *mattx_dsm_dir_lookup_inode(struct inode *inode, unsigned long page_idx)
+{
+    int d;
+
+    for (d = 0; d < mattx_dsm_dir_cap; d++) {
+        struct mattx_dsm_master_dir *dir = &mattx_global_dsm_dir[d];
+
+        if (dir->in_use && file_inode(dir->file) == inode)
             return page_idx < dir->npages ? dir : NULL;
     }
     return NULL;
@@ -260,7 +275,7 @@ void mattx_dsm_mask_clear(struct mattx_dsm_master_dir *dir, unsigned long page_i
 
 // Registers a segment in the directory unless it is there already. @file is a SYSV file of the segment, the entry
 // takes its own reference. May sleep: call it without any lock.
-int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages, struct file *file)
+int mattx_dsm_dir_register(u32 ipc_ns, u32 shmid, u32 home_pid, unsigned long npages, struct file *file)
 {
     struct mattx_dsm_dir_tabs mine = { 0 };
     struct mattx_dsm_master_dir *grown = NULL, *old = NULL;
@@ -272,7 +287,8 @@ int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages, struct
 
     spin_lock(&mattx_dsm_lock);
     for (d = 0; d < mattx_dsm_dir_cap; d++) {
-        if (mattx_global_dsm_dir[d].in_use && mattx_global_dsm_dir[d].shmid == shmid) {
+        if (mattx_global_dsm_dir[d].in_use && mattx_global_dsm_dir[d].shmid == shmid &&
+                mattx_global_dsm_dir[d].ipc_ns == ipc_ns) {
             known = true;
             break;
         }
@@ -297,7 +313,8 @@ int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages, struct
 
         spin_lock(&mattx_dsm_lock);
         for (d = 0; d < mattx_dsm_dir_cap; d++) {
-            if (mattx_global_dsm_dir[d].in_use && mattx_global_dsm_dir[d].shmid == shmid) {
+            if (mattx_global_dsm_dir[d].in_use && mattx_global_dsm_dir[d].shmid == shmid &&
+                mattx_global_dsm_dir[d].ipc_ns == ipc_ns) {
                 slot = -2;                  // somebody registered it meanwhile
                 break;
             }
@@ -325,6 +342,7 @@ int mattx_dsm_dir_register(u32 shmid, u32 home_pid, unsigned long npages, struct
 
             dir->in_use = true;
             dir->shmid = shmid;
+            dir->ipc_ns = ipc_ns;
             dir->home_pid = home_pid;
             dir->npages = npages;
             dir->sweep_pos = 0;
@@ -462,6 +480,7 @@ void mattx_dsm_dir_exit(void)
  */
 struct mattx_dsm_pin {
     struct list_head node;
+    u32 ipc_ns;             // 0138: (ipc_ns, shmid) names the segment
     u32 shmid;
     u32 owner_pid;          // the Deputy that gave us the file
     struct file *file;      // the SYSV file of its VMA (we hold a reference)
@@ -470,7 +489,7 @@ static LIST_HEAD(mattx_dsm_pins);
 static DEFINE_SPINLOCK(mattx_dsm_pin_lock);
 
 // Pins @file for @shmid unless it is pinned already. The caller keeps its own reference. May sleep.
-static void mattx_dsm_pin_file(u32 shmid, u32 owner_pid, struct file *file)
+static void mattx_dsm_pin_file(u32 ipc_ns, u32 shmid, u32 owner_pid, struct file *file)
 {
     struct mattx_dsm_pin *p, *n;
 
@@ -482,13 +501,14 @@ static void mattx_dsm_pin_file(u32 shmid, u32 owner_pid, struct file *file)
 
     spin_lock(&mattx_dsm_pin_lock);
     list_for_each_entry(p, &mattx_dsm_pins, node) {
-        if (p->shmid == shmid) {
+        if (p->shmid == shmid && p->ipc_ns == ipc_ns) {
             p->owner_pid = owner_pid;       // the latest Deputy that faulted keeps it alive
             spin_unlock(&mattx_dsm_pin_lock);
             kfree(n);
             return;
         }
     }
+    n->ipc_ns = ipc_ns;
     n->shmid = shmid;
     n->owner_pid = owner_pid;
     n->file = get_file(file);
@@ -499,14 +519,14 @@ static void mattx_dsm_pin_file(u32 shmid, u32 owner_pid, struct file *file)
 }
 
 // The pinned file of @shmid with a reference for the caller (fput it), or NULL
-static struct file *mattx_dsm_pin_get(u32 shmid)
+static struct file *mattx_dsm_pin_get(u32 ipc_ns, u32 shmid)
 {
     struct mattx_dsm_pin *p;
     struct file *f = NULL;
 
     spin_lock(&mattx_dsm_pin_lock);
     list_for_each_entry(p, &mattx_dsm_pins, node) {
-        if (p->shmid == shmid) {
+        if (p->shmid == shmid && p->ipc_ns == ipc_ns) {
             f = get_file(p->file);
             break;
         }
@@ -595,14 +615,14 @@ static inline bool mattx_mesi_atomic(void)
 }
 
 // Rips the native PTEs of one page of @shmid out of all processes of this node. false: nothing was done
-static bool mattx_dsm_vm1_shootdown(u32 shmid, unsigned long offset, const char *why)
+static bool mattx_dsm_vm1_shootdown(u32 ipc_ns, u32 shmid, unsigned long offset, const char *why)
 {
     struct file *f;
 
     if (!real_unmap_mapping_range)
         return false;
 
-    f = mattx_dsm_pin_get(shmid);
+    f = mattx_dsm_pin_get(ipc_ns, shmid);
     if (!f) {
         mattx_dbg("[MESI_VM1] Atomic shootdown (%s): SHMID %u has no pin, Offset %lu was NOT shot down\n", why, shmid, offset);
         return false;
@@ -641,14 +661,14 @@ struct mattx_dsm_fence {
     struct folio *folio;
 };
 
-static void mattx_dsm_vm1_fence_begin(struct mattx_dsm_fence *fc, u32 shmid, unsigned long offset)
+static void mattx_dsm_vm1_fence_begin(struct mattx_dsm_fence *fc, u32 ipc_ns, u32 shmid, unsigned long offset)
 {
     fc->file = NULL;
     fc->folio = NULL;
     if (!mattx_mesi_atomic())
         return;
 
-    fc->file = mattx_dsm_pin_get(shmid);
+    fc->file = mattx_dsm_pin_get(ipc_ns, shmid);
     if (!fc->file)
         return;
     fc->folio = filemap_get_folio(fc->file->f_mapping, offset / PAGE_SIZE);
@@ -676,9 +696,9 @@ static void mattx_dsm_vm1_fence_end(struct mattx_dsm_fence *fc)
 // access_process_vm(), faulted the page into the Deputy's mm writable again, right after the shootdown).
 // PAGE_SIZE: copied. -ENOENT: no pin, or the page is not in the page cache (never touched or swapped out):
 // a zero page must not be invented, the caller falls back to the pump
-static int mattx_dsm_vm1_copy_page(u32 shmid, unsigned long offset, void *dst)
+static int mattx_dsm_vm1_copy_page(u32 ipc_ns, u32 shmid, unsigned long offset, void *dst)
 {
-    struct file *f = mattx_dsm_pin_get(shmid);
+    struct file *f = mattx_dsm_pin_get(ipc_ns, shmid);
     struct folio *folio;
     int ret = -ENOENT;
 
@@ -9441,6 +9461,7 @@ static vm_fault_t mattx_dsm_fault(struct vm_fault *vmf) {
     unsigned long offset = 0;
     int home_node = -1;
     u32 orig_pid = 0;
+    u32 ipc_ns = 0;
     bool found = false;
     unsigned long npages = 0;
 
@@ -9457,6 +9478,7 @@ static vm_fault_t mattx_dsm_fault(struct vm_fault *vmf) {
                     offset = fault_addr - base;
                     home_node = guest_registry[i].home_node;
                     orig_pid = guest_registry[i].orig_pid;
+                    ipc_ns = guest_registry[i].ipc_ns;
                     npages = guest_registry[i].dsm_map[d].npages;
                     found = true;
                     break;
@@ -9514,7 +9536,8 @@ static vm_fault_t mattx_dsm_fault(struct vm_fault *vmf) {
         .req_id = req_id,
         .orig_pid = orig_pid,
         .shmid = shmid,
-        .offset = offset
+        .offset = offset,
+        .ipc_ns = ipc_ns
     };
     
     mattx_dbg("[DSM] Page Fault at 0x%lx (SHMID: %d, Offset: %lu). Fetching from Node %d...\n", fault_addr, shmid, offset, home_node);
@@ -9716,6 +9739,7 @@ static vm_fault_t mattx_dsm_pfn_mkwrite(struct vm_fault *vmf) {
     unsigned long offset = 0;
     int home_node = -1;
     u32 orig_pid = 0;
+    u32 ipc_ns = 0;
     bool found = false;
     unsigned long npages = 0;
 
@@ -9732,6 +9756,7 @@ static vm_fault_t mattx_dsm_pfn_mkwrite(struct vm_fault *vmf) {
                     offset = fault_addr - base;
                     home_node = guest_registry[i].home_node;
                     orig_pid = guest_registry[i].orig_pid;
+                    ipc_ns = guest_registry[i].ipc_ns;
                     npages = guest_registry[i].dsm_map[d].npages;
                     found = true;
                     break;
@@ -9775,7 +9800,7 @@ static vm_fault_t mattx_dsm_pfn_mkwrite(struct vm_fault *vmf) {
 
         // 3. THE REQUEST: Ask VM1 for the EXCLUSIVE lock!
         struct mattx_dsm_write_acquire_req acq_req = { 
-            .req_id = req_id, .orig_pid = orig_pid, .shmid = shmid, .offset = offset 
+            .req_id = req_id, .orig_pid = orig_pid, .shmid = shmid, .offset = offset, .ipc_ns = ipc_ns
         };
         mattx_comm_send(cluster_map[home_node], MATTX_MSG_DSM_WRITE_ACQUIRE_REQ, &acq_req, sizeof(acq_req));
         
@@ -10284,7 +10309,7 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
 
         // THE PIN: the Data Bombs of the Funeral Flush must not depend on the mapping of the Deputy (see above)
         if (seg_file)
-            mattx_dsm_pin_file(ctx->req.shmid, ctx->req.orig_pid, seg_file);
+            mattx_dsm_pin_file(ctx->req.ipc_ns, ctx->req.shmid, ctx->req.orig_pid, seg_file);
 
         // 2. THE MESI SYNC & PUMP (Completely Lock-Free!)
         if (target_addr != 0) {
@@ -10297,7 +10322,7 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
                 struct mattx_dsm_master_dir *dir;
 
                 spin_lock(&mattx_dsm_lock);
-                dir = mattx_dsm_dir_lookup(ctx->req.shmid, page_idx);
+                dir = mattx_dsm_dir_lookup(ctx->req.ipc_ns, ctx->req.shmid, page_idx);
                 if (dir && dir->page_state[page_idx] == MATTX_PAGE_EXCLUSIVE)
                     owner_pid = dir->page_owner_pid[page_idx];
                 spin_unlock(&mattx_dsm_lock);
@@ -10369,7 +10394,7 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
 
                             // Update Directory: Downgrade to SHARED
                             spin_lock(&mattx_dsm_lock);
-                            dir = mattx_dsm_dir_lookup(ctx->req.shmid, page_idx);
+                            dir = mattx_dsm_dir_lookup(ctx->req.ipc_ns, ctx->req.shmid, page_idx);
                             if (dir) {
                                 dir->page_state[page_idx] = MATTX_PAGE_SHARED;
                                 dir->page_owner_pid[page_idx] = 0;
@@ -10394,17 +10419,17 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
             struct mattx_dsm_fence fence = { NULL, NULL };  // folio fence: directory change + shootdown + copy
 
             if (mesi_atomic)
-                mattx_dsm_vm1_fence_begin(&fence, ctx->req.shmid, ctx->req.offset);
+                mattx_dsm_vm1_fence_begin(&fence, ctx->req.ipc_ns, ctx->req.shmid, ctx->req.offset);
 
             if (mesi_atomic) {
                 struct mattx_dsm_master_dir *adir;
                 u64 *amask = NULL;
 
-                if (mattx_dsm_dir_register(ctx->req.shmid, ctx->req.orig_pid, seg_npages, seg_file) != 0)
+                if (mattx_dsm_dir_register(ctx->req.ipc_ns, ctx->req.shmid, ctx->req.orig_pid, seg_npages, seg_file) != 0)
                     mattx_dbg("[MESI_VM1] Could not register SHMID %u in the Global Directory\n", ctx->req.shmid);
 
                 spin_lock(&mattx_dsm_lock);
-                adir = mattx_dsm_dir_lookup(ctx->req.shmid, page_idx);
+                adir = mattx_dsm_dir_lookup(ctx->req.ipc_ns, ctx->req.shmid, page_idx);
                 if (adir) {
                     amask = mattx_dsm_mask_get(adir, page_idx);
                     if (amask) {
@@ -10430,7 +10455,7 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
                     atomic_nomask = true;
                     ret = -ENOMEM;
                 } else {
-                    mattx_dsm_vm1_shootdown(ctx->req.shmid, ctx->req.offset, "fetch");
+                    mattx_dsm_vm1_shootdown(ctx->req.ipc_ns, ctx->req.shmid, ctx->req.offset, "fetch");
                 }
             }
 
@@ -10438,7 +10463,7 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
             if (!atomic_nomask) {
                 bytes = -ENOENT;
                 if (mesi_atomic)
-                    bytes = mattx_dsm_vm1_copy_page(ctx->req.shmid, ctx->req.offset, reply->data);
+                    bytes = mattx_dsm_vm1_copy_page(ctx->req.ipc_ns, ctx->req.shmid, ctx->req.offset, reply->data);
             }
             // The fence ends here: the pump below faults the page itself and would lock the folio again
             mattx_dsm_vm1_fence_end(&fence);
@@ -10448,7 +10473,7 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
                     bytes = access_process_vm(deputy, target_addr, reply->data, 4096, FOLL_FORCE);
                     // the pump faults the page into the Deputy's mm writable again: take it out once more
                     if (mesi_atomic && bytes == 4096)
-                        mattx_dsm_vm1_shootdown(ctx->req.shmid, ctx->req.offset, "fetch/pump");
+                        mattx_dsm_vm1_shootdown(ctx->req.ipc_ns, ctx->req.shmid, ctx->req.offset, "fetch/pump");
                 }
             }
             if (bytes == 4096) {
@@ -10461,11 +10486,11 @@ static void mattx_dsm_fault_kworker(struct work_struct *work) {
                     u64 *mask = NULL;
 
                     // The directory of a segment is sized by the segment: registered once, outside the spinlock
-                    if (mattx_dsm_dir_register(ctx->req.shmid, ctx->req.orig_pid, seg_npages, seg_file) != 0)
+                    if (mattx_dsm_dir_register(ctx->req.ipc_ns, ctx->req.shmid, ctx->req.orig_pid, seg_npages, seg_file) != 0)
                         mattx_dbg("[MESI_VM1] Could not register SHMID %u in the Global Directory\n", ctx->req.shmid);
 
                     spin_lock(&mattx_dsm_lock);
-                    dir = mattx_dsm_dir_lookup(ctx->req.shmid, page_idx);
+                    dir = mattx_dsm_dir_lookup(ctx->req.ipc_ns, ctx->req.shmid, page_idx);
                     if (dir) {
                         mask = mattx_dsm_mask_get(dir, page_idx);
                         if (mask) {
@@ -10556,7 +10581,7 @@ static void mattx_dsm_update_kworker(struct work_struct *work) {
     // 1. THE PIN (MODE 2): the segment is found without the Deputy. Its shmdt() has most likely run already
     //    (it is executed natively before the Funeral Flush is sent) and took the VMA with it.
     if (config_dsm_mode == 2)
-        shm_file = mattx_dsm_pin_get(ctx->req.shmid);
+        shm_file = mattx_dsm_pin_get(ctx->req.ipc_ns, ctx->req.shmid);
 
     // 2. THE FALLBACK (modes 0/1, or no pin): the SYSV file of the VMA of the Deputy
     if (!shm_file) {
@@ -10633,7 +10658,7 @@ static void mattx_dsm_update_kworker(struct work_struct *work) {
         struct mattx_dsm_master_dir *dir;
 
         spin_lock(&mattx_dsm_lock);
-        dir = mattx_dsm_dir_lookup(ctx->req.shmid, page_idx);
+        dir = mattx_dsm_dir_lookup(ctx->req.ipc_ns, ctx->req.shmid, page_idx);
         if (dir) {
             // If the incoming data bomb is from the EXCLUSIVE owner, downgrade it to SHARED!
             if (dir->page_state[page_idx] == MATTX_PAGE_EXCLUSIVE &&
@@ -10717,6 +10742,7 @@ int mattx_dsm_sweeper_loop(void *data) {
                                     struct mattx_dsm_page_update_req *req = kmalloc(req_size, GFP_KERNEL);
                                     if (req) {
                                         req->orig_pid = orig_pid; req->shmid = shmid; req->offset = offset;
+                                        req->ipc_ns = m.ipc_ns; req->pad = 0;
                                         memcpy(req->data, kaddr, PAGE_SIZE);
                                         if (cluster_map[home_node]) mattx_comm_send(cluster_map[home_node], MATTX_MSG_DSM_PAGE_UPDATE, req, req_size);
                                         kfree(req);
@@ -10883,6 +10909,8 @@ static void mattx_dsm_cleanup_cb(struct callback_head *cb) {
             if (req) {
                 req->orig_pid = ctx->orig_pid;
                 req->shmid = ctx->shmid;
+                req->ipc_ns = held.ipc_ns;
+                req->pad = 0;
                 req->offset = offset;
                 // Read the updated data directly from our physical page pool!
                 memcpy(req->data, kaddr, PAGE_SIZE);
@@ -10972,7 +11000,7 @@ static void mattx_inv_ack_dec(int slot, u64 req_id, int err) {
 
 // VM1: send the INVALIDATE to every node of the sharer mask. Registers an ack slot first (the answer may be quicker than
 // the loop). Call it with the directory already changed; no spinlock held (mattx_comm_send() sleeps).
-static void mattx_inv_send(const u64 *mask, u32 orig_pid, u32 shmid, unsigned long offset, struct mattx_inv_ack *ack, const char *tag) {
+static void mattx_inv_send(const u64 *mask, u32 ipc_ns, u32 orig_pid, u32 shmid, unsigned long offset, struct mattx_inv_ack *ack, const char *tag) {
     int nodes = 0;
 
     ack->slot = -1; ack->req_id = 0; ack->sent = 0; ack->t0 = ktime_get();
@@ -11007,7 +11035,7 @@ static void mattx_inv_send(const u64 *mask, u32 orig_pid, u32 shmid, unsigned lo
         l = cluster_map[node];
         if (l) {
             struct mattx_dsm_invalidate_req inv_req = {
-                .req_id = ack->req_id, .orig_pid = orig_pid, .shmid = shmid, .offset = offset
+                .req_id = ack->req_id, .orig_pid = orig_pid, .shmid = shmid, .offset = offset, .ipc_ns = ipc_ns
             };
             if (mattx_comm_send(l, MATTX_MSG_DSM_INVALIDATE_REQ, &inv_req, sizeof(inv_req)) >= 0) {
                 ack->sent++;
@@ -11080,11 +11108,11 @@ static void mattx_dsm_write_acquire_kworker(struct work_struct *work) {
     // MESI_MODE=1: the directory change and the shootdown are also fenced against an in-flight native fault
     struct mattx_dsm_fence fence;
 
-    mattx_dsm_vm1_fence_begin(&fence, ctx->req.shmid, ctx->req.offset);
+    mattx_dsm_vm1_fence_begin(&fence, ctx->req.ipc_ns, ctx->req.shmid, ctx->req.offset);
 
     // --- MODE 2 GLOBAL DIRECTORY LOOKUP (QUICK GRAB) ---
     spin_lock(&mattx_dsm_lock);
-    dir = mattx_dsm_dir_lookup(ctx->req.shmid, page_idx);
+    dir = mattx_dsm_dir_lookup(ctx->req.ipc_ns, ctx->req.shmid, page_idx);
     if (dir) {
         u64 *mask = mattx_dsm_mask(dir, page_idx);
 
@@ -11108,13 +11136,13 @@ static void mattx_dsm_write_acquire_kworker(struct work_struct *work) {
         mattx_dbg("[MESI_VM1] PID %u granted EXCLUSIVE lock for SHMID %u Offset %lu\n", ctx->req.orig_pid, ctx->req.shmid, ctx->req.offset);
 
         // 1. Send Invalidates to EVERYONE in the local mask! The answers are collected after the fence (P3)
-        mattx_inv_send(local_shared_mask, ctx->req.orig_pid, ctx->req.shmid, ctx->req.offset, &ack, "");
+        mattx_inv_send(local_shared_mask, ctx->req.ipc_ns, ctx->req.orig_pid, ctx->req.shmid, ctx->req.offset, &ack, "");
         
         // 2. THE PTE SHOOTDOWN (VM1)
         // MESI_MODE=1: through the pinned file, so every process of this node is hit and no Deputy is needed.
         // Without a pin (or in lazy mode) the VMA of the Deputy is used, as before.
         if (real_unmap_mapping_range &&
-            !(mattx_mesi_atomic() && mattx_dsm_vm1_shootdown(ctx->req.shmid, ctx->req.offset, "write-acquire"))) {
+            !(mattx_mesi_atomic() && mattx_dsm_vm1_shootdown(ctx->req.ipc_ns, ctx->req.shmid, ctx->req.offset, "write-acquire"))) {
             struct task_struct *deputy = NULL;
             rcu_read_lock();
             deputy = pid_task(find_vpid(ctx->req.orig_pid), PIDTYPE_PID);
@@ -11200,6 +11228,9 @@ static void mattx_dsm_invalidate_kworker(struct work_struct *work) {
 
     spin_lock(&guest_lock);
     for (int i = 0; i < guest_count; i++) {
+        // 0137: only guests of the node that sent this, in the namespace of the segment: the shmid alone is not unique
+        if (guest_registry[i].home_node != ctx->target_node || guest_registry[i].ipc_ns != ctx->req.ipc_ns)
+            continue;
         // THE FIX: Skip the process that is currently acquiring the EXCLUSIVE lock!
         if (guest_registry[i].orig_pid == ctx->req.orig_pid) {
             continue; 
@@ -11372,7 +11403,8 @@ again:
     excl = false;
     spin_lock(&guest_lock);
     for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == ctx->req.orig_pid) {
+        // 0137: a PID is only unique on its home node
+        if (guest_registry[i].home_node == ctx->target_node && guest_registry[i].orig_pid == ctx->req.orig_pid) {
             for (int d = 0; d < guest_registry[i].dsm_count; d++) {
                 if (guest_registry[i].dsm_map[d].shmid == ctx->req.shmid && ctx->req.offset / PAGE_SIZE < guest_registry[i].dsm_map[d].npages) {
                     unsigned long page_idx = ctx->req.offset / PAGE_SIZE;
@@ -11542,7 +11574,8 @@ again:
     upgrading = false;
     spin_lock(&guest_lock);
     for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == ctx->req.orig_pid) {
+        // 0137: a PID is only unique on its home node
+        if (guest_registry[i].home_node == ctx->target_node && guest_registry[i].orig_pid == ctx->req.orig_pid) {
             for (int d = 0; d < guest_registry[i].dsm_count; d++) {
                 if (guest_registry[i].dsm_map[d].shmid == ctx->req.shmid && ctx->req.offset / PAGE_SIZE < guest_registry[i].dsm_map[d].npages) {
                     unsigned long page_idx = ctx->req.offset / PAGE_SIZE;
@@ -11656,6 +11689,7 @@ static void handle_dsm_flush_reply(struct mattx_link *link, struct mattx_header 
 struct mattx_vm1_sync_work {
     struct work_struct work;
     pid_t local_pid;
+    u32 ipc_ns;
     u32 shmid;
     unsigned long offset;
     bool is_write;
@@ -11664,6 +11698,7 @@ struct mattx_vm1_sync_work {
 static void mattx_vm1_shm_sync_kworker(struct work_struct *work) {
     struct mattx_vm1_sync_work *rpc = container_of(work, struct mattx_vm1_sync_work, work);
     u32 shmid = rpc->shmid;
+    u32 ipc_ns = rpc->ipc_ns;
     unsigned long offset = rpc->offset;
     bool is_write = rpc->is_write;
     unsigned long page_idx = offset / PAGE_SIZE;
@@ -11679,7 +11714,7 @@ static void mattx_vm1_shm_sync_kworker(struct work_struct *work) {
     struct mattx_dsm_master_dir *dir;
     
     spin_lock(&mattx_dsm_lock);
-    dir = mattx_dsm_dir_lookup(shmid, page_idx);
+    dir = mattx_dsm_dir_lookup(ipc_ns, shmid, page_idx);
     if (dir) {
         dir_found = true;
         if (dir->page_state[page_idx] == MATTX_PAGE_EXCLUSIVE)
@@ -11764,7 +11799,7 @@ static void mattx_vm1_shm_sync_kworker(struct work_struct *work) {
                     }
 
                     spin_lock(&mattx_dsm_lock);
-                    dir = mattx_dsm_dir_lookup(shmid, page_idx);
+                    dir = mattx_dsm_dir_lookup(ipc_ns, shmid, page_idx);
                     if (dir) {
                         dir->page_state[page_idx] = MATTX_PAGE_SHARED;
                         dir->page_owner_pid[page_idx] = 0;
@@ -11783,7 +11818,7 @@ static void mattx_vm1_shm_sync_kworker(struct work_struct *work) {
 
         memset(local_shared_mask, 0, sizeof(local_shared_mask));
         spin_lock(&mattx_dsm_lock);
-        dir = mattx_dsm_dir_lookup(shmid, page_idx);
+        dir = mattx_dsm_dir_lookup(ipc_ns, shmid, page_idx);
         if (dir) {
             u64 *mask = mattx_dsm_mask(dir, page_idx);
 
@@ -11799,7 +11834,7 @@ static void mattx_vm1_shm_sync_kworker(struct work_struct *work) {
                       page_idx, shmid);
 
         // The Invalidates go out WITHOUT the spinlock: mattx_comm_send() sleeps on its mutex
-        mattx_inv_send(local_shared_mask, 0, shmid, offset, &ack, "Native Fault: ");
+        mattx_inv_send(local_shared_mask, ipc_ns, 0, shmid, offset, &ack, "Native Fault: ");
     }
 
     // P3: the native writer is resumed only when no sharer can read its old copy any more
@@ -11819,11 +11854,12 @@ static void mattx_vm1_shm_sync_kworker(struct work_struct *work) {
     kfree(rpc);
 }
 
-void mattx_schedule_vm1_sync(pid_t pid, u32 shmid, unsigned long offset, bool is_write) {
+void mattx_schedule_vm1_sync(pid_t pid, u32 ipc_ns, u32 shmid, unsigned long offset, bool is_write) {
     struct mattx_vm1_sync_work *rpc = kmalloc(sizeof(*rpc), GFP_ATOMIC);
     if (rpc) {
         INIT_WORK(&rpc->work, mattx_vm1_shm_sync_kworker);
         rpc->local_pid = pid;
+        rpc->ipc_ns = ipc_ns;
         rpc->shmid = shmid;
         rpc->offset = offset;
         rpc->is_write = is_write;

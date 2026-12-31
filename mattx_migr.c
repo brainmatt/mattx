@@ -23,6 +23,8 @@
 
 #include "mattx.h"
 #include <linux/seccomp.h>
+#include <linux/nsproxy.h>
+#include <linux/ipc_namespace.h>
 #include <linux/sched/coredump.h>
 #include <linux/fs_struct.h>    // 0094: get_fs_pwd
 #include <linux/task_work.h>   // For task_work_add
@@ -2058,6 +2060,10 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
 
     // Pass the Home Node and Feature Flag to the Stub! ---
     req->home_node = my_node_id;
+    task_lock(task);        // 0137: the namespace its SysV segments live in
+    if (task->nsproxy)
+        req->ipc_ns = task->nsproxy->ipc_ns->ns.inum;
+    task_unlock(task);
     req->mattxfs_enabled = config_mattxfs_enabled ? 1 : 0;
     req->local_libs = config_hpc_local_libs ? 1 : 0;      // MattXFS mode: the stub binds the local library trees (HPC fast path)
     // Pack the DFSA path into the Blueprint! ---
