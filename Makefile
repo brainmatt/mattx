@@ -56,7 +56,7 @@ PWD := $(shell pwd)
 CFLAGS_USER := -fPIE -pie -Wall -O2 $(shell pkg-config --cflags libnl-3.0 libnl-genl-3.0)
 LDFLAGS_USER := $(shell pkg-config --libs libnl-3.0 libnl-genl-3.0)
 
-all: module daemon stub migtest migtest2 migtest3 migtest4 servertestpoll servertestselect dfsatest epolltest threadtest threadtest2 threadtest_nofork dsmtest dsmstresstest dsmstresstest-debug dsmimagetest dsmimagetest-v1 dsmreadwritetest pipestorm mmaptest preadtest rebindtest recvflagstest thrsocktest pollwormhole epollmove dupmove efdmove sockmove shmdtmove shmctlmove identmove cwdmove contmove namemove optmove ctlmove limmove prctlmove fstatfsmove protmove libmove dirmove statmove pathmove shmmove shmnsmove
+all: module daemon stub migtest migtest2 migtest3 migtest4 servertestpoll servertestselect dfsatest epolltest threadtest threadtest2 threadtest_nofork dsmtest dsmstresstest dsmstresstest-debug dsmimagetest dsmimagetest-v1 dsmreadwritetest pipestorm mmaptest preadtest rebindtest recvflagstest thrsocktest pollwormhole epollmove dupmove efdmove sockmove shmdtmove shmctlmove identmove cwdmove contmove namemove optmove ctlmove limmove prctlmove fstatfsmove protmove libmove dirmove statmove pathmove shmmove shmnsmove restartmove
 
 module:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
@@ -128,6 +128,9 @@ pathmove: bin/pathmove.c
 
 shmmove: bin/shmmove.c
 	gcc -O2 -Wall -Wextra -pthread -o bin/shmmove bin/shmmove.c
+
+restartmove: bin/restartmove.c
+	gcc -O2 -Wall -Wextra -o bin/restartmove bin/restartmove.c
 
 shmnsmove: bin/shmnsmove.c
 	gcc -O2 -Wall -Wextra -o bin/shmnsmove bin/shmnsmove.c
@@ -260,6 +263,7 @@ install:
 	sudo rm -f /usr/local/bin/pathmove
 	sudo rm -f /usr/local/bin/shmmove
 	sudo rm -f /usr/local/bin/shmnsmove
+	sudo rm -f /usr/local/bin/restartmove
 	sudo rm -f /usr/local/bin/shmdtmove
 	sudo rm -f /usr/local/bin/shmctlmove
 	sudo rm -f /etc/mattx.conf
@@ -303,6 +307,7 @@ install:
 	sudo cp -f bin/pathmove /usr/local/bin/pathmove
 	sudo cp -f bin/shmmove /usr/local/bin/shmmove
 	sudo cp -f bin/shmnsmove /usr/local/bin/shmnsmove
+	sudo cp -f bin/restartmove /usr/local/bin/restartmove
 	sudo cp -f bin/shmdtmove /usr/local/bin/shmdtmove
 	sudo cp -f bin/shmctlmove /usr/local/bin/shmctlmove
 	sudo cp -f bin/epolltest /usr/local/bin/epolltest
@@ -380,6 +385,7 @@ uninstall:
 	sudo rm -f /usr/local/bin/pathmove
 	sudo rm -f /usr/local/bin/shmmove
 	sudo rm -f /usr/local/bin/shmnsmove
+	sudo rm -f /usr/local/bin/restartmove
 	sudo rm -f /usr/local/bin/shmdtmove
 	sudo rm -f /usr/local/bin/shmctlmove
 	sudo rm -f /usr/local/bin/mattx-stub
