@@ -10783,7 +10783,7 @@ out:
     kfree(tw);
 }
 
-struct inotify_rm_watch_kretprobe_data { int fd; int wd; bool is_ghost; };
+struct inotify_rm_watch_kretprobe_data { int fd; int wd; bool is_ghost;  unsigned long di; /* 0143: the register as passed; fd becomes the HOME fd number */ };
 static struct kretprobe inotify_rm_watch_kprobe;
 
 static int entry_handler_inotify_rm_watch(struct kretprobe_instance *ri, struct pt_regs *regs) {
@@ -10800,6 +10800,7 @@ static int entry_handler_inotify_rm_watch(struct kretprobe_instance *ri, struct 
 
         if (data->is_ghost) {
             mattx_dbg("[HOOK] inotify_rm_watch: Intercepted Ghost FD %d (Remote: %d, wd %d). Tunneling to VM1...\n", local_fd, data->fd, data->wd);
+            data->di = sys_regs->di;
             sys_regs->di = -1; // Sabotage! The local syscall must fail.
         }
     }
@@ -10815,6 +10816,8 @@ static int ret_handler_inotify_rm_watch(struct kretprobe_instance *ri, struct pt
     // By TGID, like the entry hook and the registry lookup below: a call from a non-leader thread of the Surrogate is sabotaged
     // on entry, and with a TID gate here it was never proxied (the application kept the sabotaged error for ever).
     if (!is_guest_process(current->tgid) || !data->is_ghost) return 0;
+    // 0143: put the fd back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -10929,7 +10932,7 @@ out:
     kfree(tw);
 }
 
-struct inotify_add_watch_kretprobe_data { int fd; u32 mask; const char __user *path; bool is_ghost; };
+struct inotify_add_watch_kretprobe_data { int fd; u32 mask; const char __user *path; bool is_ghost;  unsigned long di; /* 0143: the register as passed; fd becomes the HOME fd number */ };
 static struct kretprobe inotify_add_watch_kprobe;
 
 static int entry_handler_inotify_add_watch(struct kretprobe_instance *ri, struct pt_regs *regs) {
@@ -10947,6 +10950,7 @@ static int entry_handler_inotify_add_watch(struct kretprobe_instance *ri, struct
 
         if (data->is_ghost) {
             mattx_dbg("[HOOK] inotify_add_watch: Intercepted Ghost FD %d (Remote: %d, mask 0x%x). Tunneling to VM1...\n", local_fd, data->fd, data->mask);
+            data->di = sys_regs->di;
             sys_regs->di = -1; // Sabotage! The local syscall must fail.
         }
     }
@@ -10962,6 +10966,8 @@ static int ret_handler_inotify_add_watch(struct kretprobe_instance *ri, struct p
     // By TGID, like the entry hook and the registry lookup below: a call from a non-leader thread of the Surrogate is sabotaged
     // on entry, and with a TID gate here it was never proxied (the application kept the sabotaged error for ever).
     if (!is_guest_process(current->tgid) || !data->is_ghost) return 0;
+    // 0143: put the fd back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
