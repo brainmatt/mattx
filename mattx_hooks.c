@@ -7104,6 +7104,8 @@ static int ret_handler_msg(struct kretprobe_instance *ri, struct pt_regs *regs) 
     struct msg_kretprobe_data *data = (struct msg_kretprobe_data *)ri->data;
     int home_node = -1; u32 orig_pid = 0;
     if (!data->is_ghost) return 0;
+    // 0141: put the fd back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = (unsigned long)data->fd;
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
 
     spin_lock(&guest_lock);
@@ -7261,6 +7263,8 @@ static int ret_handler_sendmmsg(struct kretprobe_instance *ri, struct pt_regs *r
     struct mattx_sendmmsg_tw *tw;
 
     if (!data->is_ghost) return 0;
+    // 0141: put the fd back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = (unsigned long)data->fd;
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
 
     spin_lock(&guest_lock);
@@ -7546,6 +7550,8 @@ static int ret_handler_recvmsg(struct kretprobe_instance *ri, struct pt_regs *re
     int i;
 
     if (!data->is_ghost) return 0;
+    // 0141: put the fd back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = (unsigned long)data->fd;
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
 
     spin_lock(&guest_lock);
@@ -7736,6 +7742,8 @@ static int ret_handler_recvmmsg(struct kretprobe_instance *ri, struct pt_regs *r
     struct mattx_recvmmsg_tw *tw;
 
     if (!data->is_ghost) return 0;
+    // 0141: put the fd back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = (unsigned long)data->fd;
     if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
 
     spin_lock(&guest_lock);
