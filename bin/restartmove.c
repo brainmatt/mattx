@@ -6,8 +6,9 @@
  * Every step blocks in a message call on a socketpair. 500 ms later SIGALRM (SA_RESTART) interrupts it; the handler
  * makes the call possible (it sends the data, or it drains the full buffer) and returns. The kernel then restarts the
  * call, which must succeed. An errno such as EBADF means the restart ran with a sabotaged register.
- * The sockets are created after the countdown, so they are Ghost FDs when the process is migrated. Without
- * migrating, every step passes on a plain Linux kernel.
+ * The sockets are created BEFORE the countdown: only then are they Ghost FDs on the remote node (a socketpair() made
+ * there is local and never reaches the MattX hooks). The tool says which kind it got. Without migrating, every step
+ * passes on a plain Linux kernel.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -28,6 +29,7 @@ static volatile sig_atomic_t fired, feed_error;
 static int peer_fd;
 static enum what action;
 static int fails, stepno;
+static int rx[2], tx[2];        /* rx: the receive steps block on it, tx: the send steps. Created before migration */
 
 static void die(const char *what) { printf("FATAL %s: %s\n", what, strerror(errno)); exit(2); }
 
@@ -97,10 +99,31 @@ static void verdict(const char *call, int round, long ret, int err, long want, i
     fails += !ok;
 }
 
-static void pair(int type, int fd[2])
+static void pair(int fd[2])
 {
-    if (socketpair(AF_UNIX, type, 0, fd))
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, fd))
         die("socketpair");
+}
+
+/* a step that failed can leave its data behind: the next one would not block */
+static void drain(int fd[2])
+{
+    char buf[4096];
+
+    for (int i = 0; i < 2; i++)
+        while (recv(fd[i], buf, sizeof(buf), MSG_DONTWAIT) > 0)
+            ;
+}
+
+/* a Ghost FD is a proxy file of MattX; on the home node (or without MattX) the link reads socket:[inode] */
+static int is_ghost(int fd)
+{
+    char path[64], link[128] = "";
+
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    if (readlink(path, link, sizeof(link) - 1) < 0)
+        die("readlink(/proc/self/fd)");
+    return strstr(link, "mattx") != NULL;
 }
 
 /* send without blocking until the socket refuses: the next blocking send has to wait */
@@ -122,21 +145,19 @@ static void receive_step(int many, int round)
     char buf[64] = "";
     struct iovec iov = { buf, sizeof(buf) };
     struct mmsghdr mm = { .msg_hdr = { .msg_iov = &iov, .msg_iovlen = 1 } };
-    int fd[2], err;
+    int err;
     long ret;
 
-    pair(SOCK_DGRAM, fd);
-    arm(FEED, fd[1]);
+    drain(rx);
+    arm(FEED, rx[1]);
     if (many)
-        ret = recvmmsg(fd[0], &mm, 1, 0, NULL);
+        ret = recvmmsg(rx[0], &mm, 1, 0, NULL);
     else
-        ret = recvmsg(fd[0], &mm.msg_hdr, 0);
+        ret = recvmsg(rx[0], &mm.msg_hdr, 0);
     err = errno;
     disarm();
     verdict(many ? "recvmmsg" : "recvmsg ", round, ret, err, many ? 1 : (long)sizeof(TEXT),
             !strncmp(buf, TEXT, sizeof(TEXT)));
-    close(fd[0]);
-    close(fd[1]);
 }
 
 static void send_step(int many, int round)
@@ -144,37 +165,40 @@ static void send_step(int many, int round)
     char buf[64] = TEXT, got[64] = "";
     struct iovec iov = { buf, sizeof(TEXT) };
     struct mmsghdr mm = { .msg_hdr = { .msg_iov = &iov, .msg_iovlen = 1 } };
-    int fd[2], err;
+    int err;
     long ret;
 
-    pair(SOCK_DGRAM, fd);
-    fill(fd[0]);
-    arm(DRAIN, fd[1]);
+    drain(tx);
+    fill(tx[0]);
+    arm(DRAIN, tx[1]);
     if (many)
-        ret = sendmmsg(fd[0], &mm, 1, 0);
+        ret = sendmmsg(tx[0], &mm, 1, 0);
     else
-        ret = sendmsg(fd[0], &mm.msg_hdr, 0);
+        ret = sendmsg(tx[0], &mm.msg_hdr, 0);
     err = errno;
     disarm();
     /* the handler drained everything else: what is left in the queue is this message */
-    if (ret > 0 && recv(fd[1], got, sizeof(got), MSG_DONTWAIT) < 0)
+    if (ret > 0 && recv(tx[1], got, sizeof(got), MSG_DONTWAIT) < 0)
         got[0] = '\0';
     verdict(many ? "sendmmsg" : "sendmsg ", round, ret, err, many ? 1 : (long)sizeof(TEXT),
             !strncmp(got, TEXT, sizeof(TEXT)));
-    close(fd[0]);
-    close(fd[1]);
 }
 
 int main(int argc, char **argv)
 {
     int seconds = argc > 1 ? atoi(argv[1]) : 20;
     struct sigaction sa;
+    int ghost;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
+    pair(rx);
+    pair(tx);
     printf("restartmove: PID %d. Migrate it now, you have %d seconds.\n", getpid(), seconds);
     for (int i = 0; i < seconds; i++)
         sleep(1);
-    printf("running...\n");
+    ghost = is_ghost(rx[0]) && is_ghost(tx[0]);
+    printf("running on %s\n", ghost ? "Ghost FDs (migrated)" :
+           "LOCAL sockets: not migrated, this run says nothing about the MattX hooks");
 
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_alarm;
@@ -189,6 +213,7 @@ int main(int argc, char **argv)
         send_step(1, round);
     }
 
-    printf("%s (%d steps, %d failed)\n", fails ? "FAILED" : "ALL OK", stepno, fails);
+    printf("%s (%d steps, %d failed, %s)\n", fails ? "FAILED" : "ALL OK", stepno, fails,
+           ghost ? "Ghost FDs" : "LOCAL sockets only");
     return fails != 0;
 }
