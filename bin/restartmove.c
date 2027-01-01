@@ -12,20 +12,32 @@
  * cancelled inotify call with its real result, so only a home node that stays silent for more than 5 s makes VM2
  * restart it; that needs the throwaway delay patch on the home node.
  *
- * The sockets and the inotify instance are created BEFORE the countdown: only then are they Ghost FDs on the remote node (a socketpair() made
+ * Last, 23 path calls (0146). Their hooks only take part with MATTXFS_ENABLED=false; in the default mode those steps
+ * say SKIP. They too finish before the signal, so only the throwaway delay patch on the home node (1 s in the path
+ * kworkers) makes VM2 restart them.
+ *
+ * The sockets, the inotify instance and every file the path calls work on are created BEFORE the countdown: only then are they Ghost FDs on the remote node (a socketpair() made
  * there is local and never reaches the MattX hooks). The tool says which kind it got. Without migrating, every step
  * passes on a plain Linux kernel.
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/types.h>
 #include <unistd.h>
+
+#ifndef SYS_fchmodat2
+#define SYS_fchmodat2 452
+#endif
 
 #define ROUNDS 3
 #define TEXT   "restartmove says hello"
@@ -195,16 +207,21 @@ static void send_step(int many, int round)
             !strncmp(got, TEXT, sizeof(TEXT)));
 }
 
-static void inotify_verdict(const char *call, int round, long ret, int err, int ok)
+/* for the calls that finish by themselves: round 0 = the call is tested only once */
+static void short_verdict(const char *call, int round, long ret, int err, int ok)
 {
+    char which[16] = "";
+
+    if (round)
+        snprintf(which, sizeof(which), " (round %d)", round);
     ++stepno;
     if (ok && !fired) {
-        printf("SKIP  %2d  %s (round %d): the call finished before the signal, nothing restarted\n", stepno, call, round);
+        printf("SKIP  %2d  %s%s: the call finished before the signal, nothing restarted\n", stepno, call, which);
         skipped++;
     } else if (ok) {
-        printf("PASS  %2d  %s, interrupted and restarted (round %d)\n", stepno, call, round);
+        printf("PASS  %2d  %s, interrupted and restarted%s\n", stepno, call, which);
     } else {
-        printf("FAIL  %2d  %s (round %d)  (returned %ld%s%s, signal handler ran %d times)\n", stepno, call, round, ret,
+        printf("FAIL  %2d  %s%s  (returned %ld%s%s, signal handler ran %d times)\n", stepno, call, which, ret,
                ret < 0 ? " " : "", ret < 0 ? strerror(err) : "", (int)fired);
         fails++;
     }
@@ -220,7 +237,7 @@ static void inotify_steps(int round)
     ret = inotify_add_watch(in_fd, watched, IN_MODIFY);
     err = errno;
     disarm();
-    inotify_verdict("inotify_add_watch", round, ret, err, ret > 0);
+    short_verdict("inotify_add_watch", round, ret, err, ret > 0);
 
     wd = inotify_add_watch(in_fd, watched, IN_MODIFY);  /* not interrupted: the watch the next call removes */
     if (wd < 0)
@@ -229,7 +246,132 @@ static void inotify_steps(int round)
     ret = inotify_rm_watch(in_fd, wd);
     err = errno;
     disarm();
-    inotify_verdict("inotify_rm_watch ", round, ret, err, ret == 0);
+    short_verdict("inotify_rm_watch ", round, ret, err, ret == 0);
+}
+
+/* ---- the path calls ------------------------------------------------------------------------------------------ */
+
+static char dir[] = "/tmp/restartmove-dir-XXXXXX";
+static int dfd, cdfd;           /* the scratch directory and the fchdir() target, opened before migration */
+
+static const char *const files[] = { "unlink", "unlinkat", "rename", "renameat", "renameat2", "source", "chmod",
+                                     "fchmodat", "fchmodat2", "chown", "lchown", "fchownat", "truncate", "utimensat" };
+static const char *const dirs[] = { "rmdir", "chdir", "fchdir" };
+static const char *const made[] = { "mkdir", "mkdirat", "rename.new", "renameat.new", "renameat2.new", "link",
+                                    "linkat", "symlink", "symlinkat" };
+
+/* the full name of an entry of the scratch directory; a few buffers, so two of them fit in one call */
+static const char *in_dir(const char *name)
+{
+    static char buf[4][128];
+    static int i;
+
+    i = (i + 1) % 4;
+    snprintf(buf[i], sizeof(buf[i]), "%s/%s", dir, name);
+    return buf[i];
+}
+
+static void path_setup(void)
+{
+    if (!mkdtemp(dir))
+        die("mkdtemp");
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        int fd = open(in_dir(files[i]), O_CREAT | O_EXCL | O_WRONLY, 0600);
+
+        if (fd < 0 || write(fd, "0123456789", 10) != 10)
+            die(files[i]);
+        close(fd);
+    }
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        if (mkdir(in_dir(dirs[i]), 0700))
+            die(dirs[i]);
+    dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    cdfd = open(in_dir("fchdir"), O_RDONLY | O_DIRECTORY);
+    if (dfd < 0 || cdfd < 0)
+        die("open(directory)");
+}
+
+static void path_cleanup(void)
+{
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+        unlink(in_dir(files[i]));
+    for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); i++)
+        if (unlink(in_dir(made[i])))
+            rmdir(in_dir(made[i]));
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        rmdir(in_dir(dirs[i]));
+    rmdir(dir);
+}
+
+static int there(const char *name)
+{
+    struct stat st;
+
+    return !lstat(in_dir(name), &st);
+}
+
+static int mode_is(const char *name, mode_t mode)
+{
+    struct stat st;
+
+    return !stat(in_dir(name), &st) && (st.st_mode & 07777) == mode;
+}
+
+static int cwd_is(const char *want)
+{
+    char buf[256];
+
+    return getcwd(buf, sizeof(buf)) && !strcmp(buf, want);
+}
+
+/* one call with the signal armed; "done" is checked afterwards, without a signal */
+#define STEP(name, call, done)                                          \
+    do {                                                                \
+        long ret_;                                                      \
+        int err_;                                                       \
+                                                                        \
+        arm(NOTHING, -1, 30);                                           \
+        ret_ = (call);                                                  \
+        err_ = errno;                                                   \
+        disarm();                                                       \
+        short_verdict(name, 0, ret_, err_, ret_ >= 0 && (done));        \
+    } while (0)
+
+static void path_steps(void)
+{
+    struct timespec times[2] = { { 1000000, 0 }, { 2000000, 0 } };
+    char before[256], after[256];
+    struct stat st;
+    uid_t uid = getuid();
+    gid_t gid = getgid();
+
+    STEP("unlink", syscall(SYS_unlink, in_dir("unlink")), !there("unlink"));
+    STEP("unlinkat", syscall(SYS_unlinkat, dfd, "unlinkat", 0), !there("unlinkat"));
+    STEP("rmdir", syscall(SYS_rmdir, in_dir("rmdir")), !there("rmdir"));
+    STEP("mkdir", syscall(SYS_mkdir, in_dir("mkdir"), 0700), there("mkdir"));
+    STEP("mkdirat", syscall(SYS_mkdirat, dfd, "mkdirat", 0700), there("mkdirat"));
+    STEP("rename", syscall(SYS_rename, in_dir("rename"), in_dir("rename.new")), there("rename.new"));
+    STEP("renameat", syscall(SYS_renameat, dfd, "renameat", dfd, "renameat.new"), there("renameat.new"));
+    STEP("renameat2", syscall(SYS_renameat2, dfd, "renameat2", dfd, "renameat2.new", 0), there("renameat2.new"));
+    STEP("link", syscall(SYS_link, in_dir("source"), in_dir("link")), there("link"));
+    STEP("linkat", syscall(SYS_linkat, dfd, "source", dfd, "linkat", 0), there("linkat"));
+    STEP("symlink", syscall(SYS_symlink, "source", in_dir("symlink")), there("symlink"));
+    STEP("symlinkat", syscall(SYS_symlinkat, "source", dfd, "symlinkat"), there("symlinkat"));
+    STEP("chmod", syscall(SYS_chmod, in_dir("chmod"), 0640), mode_is("chmod", 0640));
+    STEP("fchmodat", syscall(SYS_fchmodat, dfd, "fchmodat", 0640), mode_is("fchmodat", 0640));
+    STEP("fchmodat2", syscall(SYS_fchmodat2, dfd, "fchmodat2", 0640, 0), mode_is("fchmodat2", 0640));
+    STEP("chown", syscall(SYS_chown, in_dir("chown"), uid, gid), there("chown"));
+    STEP("lchown", syscall(SYS_lchown, in_dir("lchown"), uid, gid), there("lchown"));
+    STEP("fchownat", syscall(SYS_fchownat, dfd, "fchownat", uid, gid, 0), there("fchownat"));
+    STEP("truncate", syscall(SYS_truncate, in_dir("truncate"), 3L),
+         !stat(in_dir("truncate"), &st) && st.st_size == 3);
+    STEP("utimensat", syscall(SYS_utimensat, dfd, "utimensat", times, 0),
+         !stat(in_dir("utimensat"), &st) && st.st_mtime == 2000000);
+    STEP("chdir", syscall(SYS_chdir, in_dir("chdir")), cwd_is(in_dir("chdir")));
+    STEP("fchdir", syscall(SYS_fchdir, cdfd), cwd_is(in_dir("fchdir")));
+    if (!getcwd(before, sizeof(before)))
+        die("getcwd");
+    STEP("getcwd", syscall(SYS_getcwd, after, sizeof(after)), !strcmp(before, after));
 }
 
 int main(int argc, char **argv)
@@ -248,6 +390,7 @@ int main(int argc, char **argv)
     if (tmp < 0)
         die("mkstemp");
     close(tmp);
+    path_setup();
     printf("restartmove: PID %d. Migrate it now, you have %d seconds.\n", getpid(), seconds);
     for (int i = 0; i < seconds; i++)
         sleep(1);
@@ -270,7 +413,9 @@ int main(int argc, char **argv)
 
     for (int round = 1; round <= ROUNDS; round++)
         inotify_steps(round);
+    path_steps();
 
+    path_cleanup();
     unlink(watched);
     printf("%s (%d steps, %d failed, %d skipped, %s)\n", fails ? "FAILED" : "ALL OK", stepno, fails, skipped,
            ghost ? "Ghost FDs" : "LOCAL FDs only");
