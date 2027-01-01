@@ -146,7 +146,7 @@
 #define MAX_EXPORT_FILES 256
 // The byte offset of vmas[] in struct mattx_migration_req. The stub keeps a mirror of the struct (bin/mattx_stub.c); both
 // sides assert this number at compile time, so a drifting mirror is a build error and not a blueprint that parses as garbage.
-#define MATTX_REQ_HDR_SIZE 28758
+#define MATTX_REQ_HDR_SIZE 29866
 #define MATTX_CWD_MAX 4096              // 0094: cwd[] of the blueprint
 #define MATTX_RLIMITS 16                // 0105: rlim[] of the blueprint (RLIM_NLIMITS)
 struct mattx_rlimit { uint64_t cur; uint64_t max; };
@@ -450,6 +450,21 @@ struct mattx_thread_info {
     u8 fpu_state[MATTX_FPU_STATE_MAX]; // legacy, unused since 0041c (the stub mirrors this layout)
 } __attribute__((packed)); // FORCE EXACT LAYOUT
 
+/*
+ * 0151: who the process is. All of it is applied by mattx-stub with ordinary system calls, before it creates the
+ * threads, and checked by the module before it takes the stub over. MUST STAY IN SYNC with bin/mattx_stub.c.
+ */
+#define MATTX_MAX_GROUPS 256            // a process with more supplementary groups is not migrated
+struct mattx_identity {
+    u32 ruid, euid, suid, fsuid;
+    u32 rgid, egid, sgid, fsgid;
+    u32 ngroups;
+    u32 groups[MATTX_MAX_GROUPS];
+    u64 cap_inh, cap_prm, cap_eff, cap_bset, cap_amb;
+    u32 securebits;
+    u32 valid;                          // 1: filled in (forward migration)
+} __attribute__((packed));
+
 struct mattx_migration_req {
     u32 orig_pid;
     u32 uid; 
@@ -491,6 +506,7 @@ struct mattx_migration_req {
     u32 dumpable;           // 0108: PR_GET_DUMPABLE of the process
     struct mattx_task_state task_state[MAX_GANG_THREADS]; // 0108
     u32 ipc_ns;             // 0137: the IPC namespace of the process at home (inode number): a shmid is only unique inside it
+    struct mattx_identity identity; // 0151
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
 

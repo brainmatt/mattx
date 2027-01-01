@@ -53,6 +53,9 @@
 #include <sys/resource.h> // getrlimit / setrlimit (0048a)
 #include <sys/prctl.h>    // PR_SET_DUMPABLE (0065)
 #include <grp.h>          // setgroups (0065)
+#include <sys/fsuid.h>   // 0151
+#include <linux/securebits.h>   // 0151
+#include <linux/capability.h>   // 0151
 #include <netlink/netlink.h>
 #include <netlink/genl/genl.h>
 #include <netlink/genl/ctrl.h>
@@ -133,6 +136,18 @@ struct mattx_thread_info {
 
 // --- IN mattx_stub.c ---
 
+// 0151: MUST STAY IN SYNC with struct mattx_identity in mattx.h
+#define MATTX_MAX_GROUPS 256
+struct mattx_identity {
+    uint32_t ruid, euid, suid, fsuid;
+    uint32_t rgid, egid, sgid, fsgid;
+    uint32_t ngroups;
+    uint32_t groups[MATTX_MAX_GROUPS];
+    uint64_t cap_inh, cap_prm, cap_eff, cap_bset, cap_amb;
+    uint32_t securebits;
+    uint32_t valid;
+} __attribute__((packed));
+
 struct mattx_migration_req {
     uint32_t orig_pid;
     uint32_t uid; 
@@ -175,11 +190,12 @@ struct mattx_migration_req {
     uint32_t dumpable;
     struct { char comm[16]; uint32_t flags; } task_state[MAX_GANG_THREADS];
     uint32_t ipc_ns;        // 0137: MUST STAY IN SYNC with mattx.h (used by the kernel)
+    struct mattx_identity identity; // 0151
     struct mattx_vma_info vmas[]; 
 } __attribute__((packed)); // <-- FORCE EXACT LAYOUT
 
 // 0048a: MUST be the same number as MATTX_REQ_HDR_SIZE in mattx.h (the kernel asserts it as well)
-#define MATTX_REQ_HDR_SIZE 28758
+#define MATTX_REQ_HDR_SIZE 29866
 _Static_assert(offsetof(struct mattx_migration_req, vmas) == MATTX_REQ_HDR_SIZE,
                "struct mattx_migration_req is out of sync with mattx.h (MATTX_REQ_HDR_SIZE)");
 
@@ -432,6 +448,56 @@ static int blueprint_cb(struct nl_msg *msg, void *arg) {
 }
 
 
+/*
+ * 0151: take on the identity of the original. The order matters: SECBIT_NO_SETUID_FIXUP keeps the capabilities of
+ * root over the change of the ids (they are needed for the rest), the inheritable set goes before the bounding set
+ * shrinks, the ambient set needs both permitted and inheritable, and the final capset() comes last.
+ */
+static int become(const struct mattx_identity *id)
+{
+    struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct d[2];
+    gid_t groups[MATTX_MAX_GROUPS];
+
+    if (id->ngroups > MATTX_MAX_GROUPS) {
+        errno = E2BIG;
+        return -1;
+    }
+    for (uint32_t i = 0; i < id->ngroups; i++)
+        groups[i] = id->groups[i];
+
+    if (syscall(SYS_capget, &h, d))
+        return -1;
+    d[0].inheritable = (uint32_t)id->cap_inh;
+    d[1].inheritable = (uint32_t)(id->cap_inh >> 32);
+    if (syscall(SYS_capset, &h, d))
+        return -1;
+    for (int c = 0; c < 64; c++)
+        if (!(id->cap_bset & (1ULL << c)) && prctl(PR_CAPBSET_READ, c, 0, 0, 0) == 1 &&
+            prctl(PR_CAPBSET_DROP, c, 0, 0, 0))
+            return -1;
+    if (prctl(PR_SET_SECUREBITS, SECBIT_NO_SETUID_FIXUP))
+        return -1;
+    if (setgroups(id->ngroups, groups) || setresgid(id->rgid, id->egid, id->sgid))
+        return -1;
+    setfsgid(id->fsgid);                    // no error return: the module checks the result
+    if (setresuid(id->ruid, id->euid, id->suid))
+        return -1;
+    setfsuid(id->fsuid);
+    for (int c = 0; c < 64; c++)
+        if ((id->cap_amb & (1ULL << c)) && prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, c, 0, 0))
+            return -1;
+    if (prctl(PR_SET_SECUREBITS, id->securebits))
+        return -1;
+    d[0].effective = (uint32_t)id->cap_eff;
+    d[1].effective = (uint32_t)(id->cap_eff >> 32);
+    d[0].permitted = (uint32_t)id->cap_prm;
+    d[1].permitted = (uint32_t)(id->cap_prm >> 32);
+    d[0].inheritable = (uint32_t)id->cap_inh;
+    d[1].inheritable = (uint32_t)(id->cap_inh >> 32);
+    return syscall(SYS_capset, &h, d) ? -1 : 0;
+}
+
 static int dummy_thread_fn(void *arg) {
     // Child thread: just spin until the kernel hijacks my brain!
     //
@@ -628,23 +694,6 @@ int main() {
         }
     }
 
-    printf("MattX-Stub: Spawning %u dummy threads for Gang Migration...\n", received_req->thread_count);
-    int clone_flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
-    
-    // Generous stack even though dummy_thread_fn makes no calls and needs
-    // almost none of it -- cheap insurance against any signal-delivery
-    // frame the kernel pushes onto this thread's stack before it reaches
-    // the brain transplant.
-    #define MATTX_DUMMY_STACK_SIZE (64 * 1024)
-    for (uint32_t i = 1; i < received_req->thread_count; i++) {
-        void *dummy_stack = malloc(MATTX_DUMMY_STACK_SIZE);
-
-        // Use the glibc clone() wrapper! It safely handles the stack return address.
-        if (clone(dummy_thread_fn, (char *)dummy_stack + MATTX_DUMMY_STACK_SIZE, clone_flags, NULL) == -1) {
-            perror("MattX-Stub: clone failed");
-        }
-    }
-
     // Clean, dynamic FD table expansion! ---
     // 0048a: ONE dup2() to the highest carried fd number grows the kernel's fd table to cover all of them (the kernel
     // injects the proxies into the table of this task without any limit check, but it can only inject into slots that
@@ -727,33 +776,40 @@ int main() {
         }
     }
 
-    // --- 0065: BECOME THE USER OF THE ORIGINAL, THE NATIVE WAY ---
-    // The module used to paste the uid/gid of the blueprint into a copy of the cred of a kworker (uid says 1000, the
-    // user_struct / ucounts of that cred still say root): the process counters (RLIMIT_NPROC) then went out of step
-    // for the children of the Surrogate and the target node refused every fork() of that uid with EAGAIN. A real
-    // setresgid()/setresuid() does the whole job in the kernel (set_user, ucounts, commit_creds). This is the last
-    // step before the hijack: the dummy threads above keep the root cred (they are raw clone() threads, glibc does
-    // not broadcast the id change to them), and the chroot/mounts above needed root. If one of the calls fails the
-    // stub stays root and the module falls back to its old cred swap (it only skips it when the cred already matches).
-    if (received_req->uid != 0 || received_req->gid != 0) {
-        int ok = 1;
-        if (setgroups(0, NULL) != 0) {
-            stub_msg(stderr, 4, "MattX-Stub: setgroups(0) failed: %s\n", strerror(errno));
-            ok = 0;
-        }
-        if (ok && setresgid(received_req->gid, received_req->gid, received_req->gid) != 0) {
-            stub_msg(stderr, 4, "MattX-Stub: setresgid(%u) failed: %s\n", received_req->gid, strerror(errno));
-            ok = 0;
-        }
-        if (ok && setresuid(received_req->uid, received_req->uid, received_req->uid) != 0) {
-            stub_msg(stderr, 4, "MattX-Stub: setresuid(%u) failed: %s\n", received_req->uid, strerror(errno));
-            ok = 0;
+    // --- 0065 / 0151: BECOME WHO THE ORIGINAL WAS, THE NATIVE WAY ---
+    // Real system calls (set_user, ucounts, commit_creds), never a pasted credential. It comes after the chroot and the
+    // mounts, which need root, and BEFORE the threads are created: they are raw clone() threads and inherit it.
+    {
+        struct mattx_identity id;
+
+        memcpy(&id, &received_req->identity, sizeof(id));
+        if (id.valid && become(&id) != 0) {
+            stub_msg(stderr, 3, "MattX-Stub: FATAL - cannot take on the identity of the original (UID %u): %s\n",
+                     received_req->uid, strerror(errno));
+            return -1;
         }
         // an id change makes the mm non-dumpable: /proc/<pid> would belong to root and ptrace/strace of the
         // migrated process by its own user would stop working
         prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-        if (ok)
-            stub_msg(stdout, 6, "MattX-Stub: now running as UID %u, GID %u (native setresuid, no cred swap needed)\n", received_req->uid, received_req->gid);
+        stub_msg(stdout, 6, "MattX-Stub: now running as UID %u/%u, GID %u/%u, %u groups\n",
+                 id.ruid, id.euid, id.rgid, id.egid, id.ngroups);
+    }
+
+    printf("MattX-Stub: Spawning %u dummy threads for Gang Migration...\n", received_req->thread_count);
+    int clone_flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+
+    // Generous stack even though dummy_thread_fn makes no calls and needs
+    // almost none of it -- cheap insurance against any signal-delivery
+    // frame the kernel pushes onto this thread's stack before it reaches
+    // the brain transplant.
+    #define MATTX_DUMMY_STACK_SIZE (64 * 1024)
+    for (uint32_t i = 1; i < received_req->thread_count; i++) {
+        void *dummy_stack = malloc(MATTX_DUMMY_STACK_SIZE);
+
+        // Use the glibc clone() wrapper! It safely handles the stack return address.
+        if (clone(dummy_thread_fn, (char *)dummy_stack + MATTX_DUMMY_STACK_SIZE, clone_flags, NULL) == -1) {
+            perror("MattX-Stub: clone failed");
+        }
     }
 
     msg = nlmsg_alloc();
@@ -763,6 +819,11 @@ int main() {
     if (nl_send_auto(sock, msg) < 0) {
         stub_msg(stderr, 3, "MattX-Stub: Failed to send HIJACK_ME\n");
     } else {
+        // 0151: the ack is queued by now. -EPERM: the module does not accept the identity, do not stay around spinning
+        if (nl_wait_for_ack(sock) == -NLE_PERM) {
+            stub_msg(stderr, 3, "MattX-Stub: FATAL - the module refused HIJACK_ME (identity mismatch)\n");
+            return -1;
+        }
         printf("MattX-Stub: HIJACK_ME sent. Stopping myself for transplant...\n");
     }
 

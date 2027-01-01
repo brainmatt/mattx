@@ -189,6 +189,27 @@ static void mattx_hijack_kworker(struct work_struct *work) {
     kfree(hw);
 }
 
+// 0151: does the stub run with exactly the identity of the blueprint?
+static bool mattx_stub_has_identity(struct task_struct *stub, const struct mattx_identity *id)
+{
+    const struct cred *c = get_task_cred(stub);
+    bool ok;
+    u32 i;
+
+    ok = from_kuid(&init_user_ns, c->uid) == id->ruid && from_kuid(&init_user_ns, c->euid) == id->euid &&
+         from_kuid(&init_user_ns, c->suid) == id->suid && from_kuid(&init_user_ns, c->fsuid) == id->fsuid &&
+         from_kgid(&init_user_ns, c->gid) == id->rgid && from_kgid(&init_user_ns, c->egid) == id->egid &&
+         from_kgid(&init_user_ns, c->sgid) == id->sgid && from_kgid(&init_user_ns, c->fsgid) == id->fsgid &&
+         c->cap_inheritable.val == id->cap_inh && c->cap_permitted.val == id->cap_prm &&
+         c->cap_effective.val == id->cap_eff && c->cap_bset.val == id->cap_bset &&
+         c->cap_ambient.val == id->cap_amb && c->securebits == id->securebits &&
+         (u32)c->group_info->ngroups == id->ngroups;
+    for (i = 0; ok && i < id->ngroups; i++)
+        ok = from_kgid(&init_user_ns, c->group_info->gid[i]) == id->groups[i];   // both lists are sorted by the kernel
+    put_cred(c);
+    return ok;
+}
+
 static int mattx_nl_cmd_hijack_me(struct sk_buff *skb, struct genl_info *info) {
     u32 stub_pid = nla_get_u32(info->attrs[MATTX_ATTR_STUB_PID]);
     struct task_struct *stub_task = NULL;
@@ -201,6 +222,18 @@ static int mattx_nl_cmd_hijack_me(struct sk_buff *skb, struct genl_info *info) {
     rcu_read_unlock();
 
     if (!stub_task) return -ESRCH;
+
+    // 0151: a Surrogate must never have more (or other) rights than the original. Nothing is taken over yet, nothing to undo
+    if (pending_migration->identity.valid && !mattx_stub_has_identity(stub_task, &pending_migration->identity)) {
+        printk(KERN_ERR "MattX:[IMPORT] Stub PID %u does not have the identity of the original (UID %u): NOT taken over.\n",
+               stub_pid, pending_migration->uid);
+        mattx_dbg("[IMPORT] 0065: stub PID %u is not UID %u GID %u yet (stale mattx-stub or setresuid failed)\n",
+                  stub_pid, pending_migration->uid, pending_migration->gid);
+        put_task_struct(stub_task);
+        return -EPERM;
+    }
+    mattx_dbg("[IMPORT] 0065: stub PID %u already runs as UID %u GID %u (native setresuid)\n",
+              stub_pid, pending_migration->uid, pending_migration->gid);
 
     if (hijacked_stub_task) put_task_struct(hijacked_stub_task);
     hijacked_stub_task = stub_task;

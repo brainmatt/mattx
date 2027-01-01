@@ -670,6 +670,79 @@ static pid_t mattx_seccomp_thread(struct task_struct *task)
     return tid;
 }
 
+// 0151: true when two credentials stand for the same identity
+static bool mattx_same_identity(const struct cred *a, const struct cred *b)
+{
+    int i;
+
+    if (!uid_eq(a->uid, b->uid) || !uid_eq(a->euid, b->euid) || !uid_eq(a->suid, b->suid) || !uid_eq(a->fsuid, b->fsuid) ||
+        !gid_eq(a->gid, b->gid) || !gid_eq(a->egid, b->egid) || !gid_eq(a->sgid, b->sgid) || !gid_eq(a->fsgid, b->fsgid))
+        return false;
+    if (a->cap_inheritable.val != b->cap_inheritable.val || a->cap_permitted.val != b->cap_permitted.val ||
+        a->cap_effective.val != b->cap_effective.val || a->cap_bset.val != b->cap_bset.val ||
+        a->cap_ambient.val != b->cap_ambient.val || a->securebits != b->securebits || a->user_ns != b->user_ns)
+        return false;
+    if (a->group_info->ngroups != b->group_info->ngroups)
+        return false;
+    for (i = 0; i < a->group_info->ngroups; i++)
+        if (!gid_eq(a->group_info->gid[i], b->group_info->gid[i]))
+            return false;
+    return true;
+}
+
+/*
+ * 0151: what cannot be rebuilt on another node is refused before anything is frozen, as for seccomp (0109). Returns
+ * the reason, NULL if the identity of the process can be carried.
+ */
+static const char *mattx_identity_refusal(struct task_struct *task)
+{
+    const struct cred *lead = get_task_cred(task);
+    const char *why = NULL;
+    struct task_struct *t;
+
+    if (lead->user_ns != &init_user_ns) {
+        why = "it lives in a user namespace";
+    } else if (lead->group_info->ngroups > MATTX_MAX_GROUPS) {
+        why = "it has too many supplementary groups";
+    } else {
+        rcu_read_lock();
+        for_each_thread(task, t) {
+            if (!mattx_same_identity(lead, __task_cred(t))) {
+                why = "its threads have different identities";
+                break;
+            }
+        }
+        rcu_read_unlock();
+    }
+    put_cred(lead);
+    return why;
+}
+
+// 0151
+static void mattx_pack_identity(const struct cred *cred, struct mattx_identity *id)
+{
+    int i, n = min_t(int, cred->group_info->ngroups, MATTX_MAX_GROUPS);
+
+    id->ruid = from_kuid(&init_user_ns, cred->uid);
+    id->euid = from_kuid(&init_user_ns, cred->euid);
+    id->suid = from_kuid(&init_user_ns, cred->suid);
+    id->fsuid = from_kuid(&init_user_ns, cred->fsuid);
+    id->rgid = from_kgid(&init_user_ns, cred->gid);
+    id->egid = from_kgid(&init_user_ns, cred->egid);
+    id->sgid = from_kgid(&init_user_ns, cred->sgid);
+    id->fsgid = from_kgid(&init_user_ns, cred->fsgid);
+    id->ngroups = n;
+    for (i = 0; i < n; i++)
+        id->groups[i] = from_kgid(&init_user_ns, cred->group_info->gid[i]);
+    id->cap_inh = cred->cap_inheritable.val;
+    id->cap_prm = cred->cap_permitted.val;
+    id->cap_eff = cred->cap_effective.val;
+    id->cap_bset = cred->cap_bset.val;
+    id->cap_amb = cred->cap_ambient.val;
+    id->securebits = cred->securebits;
+    id->valid = 1;
+}
+
 static void mattx_pack_cwd(struct task_struct *task, char *out, size_t size)
 {
     struct path pwd;
@@ -2029,6 +2102,17 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
         }
     }
 
+    // 0151: nothing is frozen yet, the process just stays here
+    {
+        const char *why = mattx_identity_refusal(task);
+
+        if (why) {
+            printk_ratelimited(KERN_WARNING "MattX:[EXTRACT] Migration of PID %d (%s) REFUSED: %s, which cannot be carried to another node.\n",
+                               task->pid, task->comm, why);
+            return;
+        }
+    }
+
     max_payload_size = sizeof(struct mattx_migration_req) + (MAX_VMAS * sizeof(struct mattx_vma_info))
                        + (MAX_FILE_VMAS * sizeof(struct mattx_vma_file))       // 0032: file table behind vmas[]
                        + (MAX_CARRY_FDS * sizeof(struct mattx_fd_file))              // 0035: fd table behind the file table
@@ -2075,6 +2159,7 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
     if (cred) {
         req->uid = from_kuid(&init_user_ns, cred->uid);
         req->gid = from_kgid(&init_user_ns, cred->gid);
+        mattx_pack_identity(cred, &req->identity);          // 0151
         put_cred(cred); 
         mattx_dbg("[EXTRACT] Captured Identity -> UID: %u, GID: %u\n", req->uid, req->gid);
     }
