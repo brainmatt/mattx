@@ -130,7 +130,7 @@ shmmove: bin/shmmove.c
 	gcc -O2 -Wall -Wextra -pthread -o bin/shmmove bin/shmmove.c
 
 capmove: bin/capmove.c
-	gcc -O2 -Wall -Wextra -o bin/capmove bin/capmove.c
+	gcc -O2 -Wall -Wextra -pthread -o bin/capmove bin/capmove.c
 
 restartmove: bin/restartmove.c
 	gcc -O2 -Wall -Wextra -o bin/restartmove bin/restartmove.c

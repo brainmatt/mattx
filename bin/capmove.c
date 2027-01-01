@@ -4,6 +4,7 @@
  *   bin/capmove caps [seconds]   a root process that gave up capabilities   (migrate during the countdown)
  *   bin/capmove ids  [seconds]   a root process with another effective user and group, and its own group list
  *   bin/capmove drop [seconds]   a process that gives up root AFTER the migration (migrate, later recall)
+ *   bin/capmove threads [seconds]   a multi-threaded process that gave up root (0150): every thread must stay nobody
  *
  * caps and ids change the identity, take a snapshot, wait for the migration and compare. drop migrates as root, then
  * becomes nobody on the remote node: a bind() to a privileged port on a socket that lives at home must be refused, and
@@ -16,6 +17,7 @@
 #include <linux/capability.h>
 #include <linux/securebits.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +41,7 @@ struct identity {
 };
 
 static int fails, stepno;
+static const char *who = "";    /* threads mode: which thread the step is about */
 
 static void die(const char *what) { printf("FATAL %s: %s\n", what, strerror(errno)); exit(2); }
 
@@ -69,7 +72,7 @@ static void snapshot(struct identity *id)
 
 static void check(int ok, const char *what, const char *want, const char *got)
 {
-    printf("%s  %2d  %s", ok ? "PASS" : "FAIL", ++stepno, what);
+    printf("%s  %2d  %s%s", ok ? "PASS" : "FAIL", ++stepno, who, what);
     if (!ok)
         printf("  (expected %s, got %s)", want, got);
     printf("\n");
@@ -148,6 +151,20 @@ static void drop_capabilities(void)
         die("capset(drop)");
 }
 
+/* the second thread of the threads mode: it takes its own snapshot when the main thread asks for it */
+static volatile int look, looked;
+static struct identity thread_identity;
+
+static void *second_thread(void *arg)
+{
+    (void)arg;
+    while (!look)
+        usleep(100000);
+    snapshot(&thread_identity);
+    looked = 1;
+    return NULL;
+}
+
 /* a Ghost FD is a proxy file of MattX; on the home node the link reads socket:[inode] */
 static int is_ghost(int fd)
 {
@@ -172,11 +189,12 @@ int main(int argc, char **argv)
     const char *mode = argc > 1 ? argv[1] : "";
     int seconds = argc > 2 ? atoi(argv[2]) : 20;
     int caps = !strcmp(mode, "caps"), ids = !strcmp(mode, "ids"), drop = !strcmp(mode, "drop");
+    int threads = !strcmp(mode, "threads");
     int sock, ghost;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
-    if (!caps && !ids && !drop) {
-        fprintf(stderr, "usage: %s caps|ids|drop [seconds]\n", argv[0]);
+    if (!caps && !ids && !drop && !threads) {
+        fprintf(stderr, "usage: %s caps|ids|drop|threads [seconds]\n", argv[0]);
         return 2;
     }
     if (geteuid() != 0) {
@@ -196,7 +214,32 @@ int main(int argc, char **argv)
         drop_capabilities();
     }
 
-    if (caps || ids) {
+    if (threads) {
+        struct identity before, after;
+        pthread_t t;
+
+        /* the thread first: glibc changes the identity of all threads, as in any server that drops root */
+        if (pthread_create(&t, NULL, second_thread, NULL))
+            die("pthread_create");
+        if (setgroups(0, NULL) || setresgid(NOBODY, NOBODY, NOBODY) || setresuid(NOBODY, NOBODY, NOBODY))
+            die("becoming nobody");
+        snapshot(&before);
+        countdown("Migrate", seconds);
+        ghost = is_ghost(sock);
+        printf("running on %s\n", ghost ? "the remote node (Ghost FD)" : "the HOME node: this run says nothing about MattX");
+        snapshot(&after);
+        look = 1;
+        for (int i = 0; i < 100 && !looked; i++)
+            usleep(100000);
+        if (!looked) {
+            printf("FATAL the second thread does not answer\n");
+            return 2;
+        }
+        who = "main thread: ";
+        compare(&before, &after);
+        who = "second thread: ";
+        compare(&before, &thread_identity);
+    } else if (caps || ids) {
         struct identity before, after;
 
         snapshot(&before);
