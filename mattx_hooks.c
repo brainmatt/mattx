@@ -1201,6 +1201,8 @@ struct unlink_kretprobe_data {
     int flags;
     bool armed;                     // the entry handler took the call (the inner path was sabotaged)
     bool legacy_unlinkat;           // the call was unlinkat()
+    unsigned long di;               // 0147: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe unlinkat_kprobe;
@@ -1228,6 +1230,8 @@ static int entry_handler_unlinkat(struct kretprobe_instance *ri, struct pt_regs 
     data->pathname = (const char __user *)sys_regs->si;
     data->flags = (int)sys_regs->dx;
     data->legacy_unlinkat = true;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->si = 0; // Sabotage inner pathname!
 
@@ -1244,6 +1248,8 @@ static int entry_handler_unlink(struct kretprobe_instance *ri, struct pt_regs *r
     data->dfd = AT_FDCWD;
     data->pathname = (const char __user *)sys_regs->di;
     data->flags = 0;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0;
 
@@ -1260,6 +1266,8 @@ static int entry_handler_rmdir(struct kretprobe_instance *ri, struct pt_regs *re
     data->dfd = AT_FDCWD;
     data->pathname = (const char __user *)sys_regs->di;
     data->flags = AT_REMOVEDIR;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0;
 
@@ -1444,6 +1452,9 @@ static int ret_handler_unlink(struct kretprobe_instance *ri, struct pt_regs *reg
     int i;
 
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0147: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     if (real_task_work_add) {
         struct mattx_unlinkat_tw *tw;
@@ -1507,6 +1518,8 @@ struct mkdir_kretprobe_data {
     int dfd;
     umode_t mode;
     bool armed;                     // the entry handler took the call (the inner path was sabotaged)
+    unsigned long di;               // 0147: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe mkdirat_kprobe;
@@ -1531,6 +1544,8 @@ static int entry_handler_mkdirat(struct kretprobe_instance *ri, struct pt_regs *
     data->dfd = (int)sys_regs->di;
     data->pathname = (const char __user *)sys_regs->si;
     data->mode = (umode_t)sys_regs->dx;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->si = 0; // Sabotage inner pathname!
 
@@ -1546,6 +1561,8 @@ static int entry_handler_mkdir(struct kretprobe_instance *ri, struct pt_regs *re
     data->dfd = AT_FDCWD;
     data->pathname = (const char __user *)sys_regs->di;
     data->mode = (umode_t)sys_regs->si;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0;
 
@@ -1652,6 +1669,9 @@ static int ret_handler_mkdir(struct kretprobe_instance *ri, struct pt_regs *regs
     int i;
 
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0147: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -1708,6 +1728,8 @@ struct rename_kretprobe_data {
     int newdfd;
     unsigned int flags;
     bool armed;                     // the entry handler took the call (the old name was sabotaged)
+    unsigned long di;               // 0147: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe renameat2_kprobe;
@@ -1735,6 +1757,8 @@ static int entry_handler_renameat2(struct kretprobe_instance *ri, struct pt_regs
     data->newdfd = (int)sys_regs->dx;
     data->newpath = (const char __user *)sys_regs->r10;
     data->flags = (unsigned int)sys_regs->r8;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->si = 0; // Sabotage inner old name!
 
@@ -1752,6 +1776,8 @@ static int entry_handler_renameat(struct kretprobe_instance *ri, struct pt_regs 
     data->newdfd = (int)sys_regs->dx;
     data->newpath = (const char __user *)sys_regs->r10;
     data->flags = 0;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->si = 0;
 
@@ -1769,6 +1795,8 @@ static int entry_handler_rename(struct kretprobe_instance *ri, struct pt_regs *r
     data->newdfd = AT_FDCWD;
     data->newpath = (const char __user *)sys_regs->si;
     data->flags = 0;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0;
 
@@ -1904,6 +1932,9 @@ static int ret_handler_rename(struct kretprobe_instance *ri, struct pt_regs *reg
     int i;
 
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0147: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -1962,6 +1993,8 @@ struct link_kretprobe_data {
     int newdfd;
     unsigned int flags;
     bool armed;                     // the entry handler took the call (the old name was sabotaged)
+    unsigned long di;               // 0147: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe linkat_kprobe;
@@ -1988,6 +2021,8 @@ static int entry_handler_linkat(struct kretprobe_instance *ri, struct pt_regs *r
     data->newdfd = (int)sys_regs->dx;
     data->newpath = (const char __user *)sys_regs->r10;
     data->flags = (unsigned int)sys_regs->r8;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->si = 0; // Sabotage inner old name!
 
@@ -2005,6 +2040,8 @@ static int entry_handler_link(struct kretprobe_instance *ri, struct pt_regs *reg
     data->newdfd = AT_FDCWD;
     data->newpath = (const char __user *)sys_regs->si;
     data->flags = 0;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0;
 
@@ -2140,6 +2177,9 @@ static int ret_handler_link(struct kretprobe_instance *ri, struct pt_regs *regs)
     int i;
 
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0147: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -2196,6 +2236,8 @@ struct symlink_kretprobe_data {
     const char __user *linkpath;
     int newdfd;
     bool armed;                     // the entry handler took the call (the target was sabotaged)
+    unsigned long di;               // 0147: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe symlinkat_kprobe;
@@ -2220,6 +2262,8 @@ static int entry_handler_symlinkat(struct kretprobe_instance *ri, struct pt_regs
     data->target = (const char __user *)sys_regs->di;
     data->newdfd = (int)sys_regs->si;
     data->linkpath = (const char __user *)sys_regs->dx;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0; // Sabotage inner target!
 
@@ -2235,6 +2279,8 @@ static int entry_handler_symlink(struct kretprobe_instance *ri, struct pt_regs *
     data->target = (const char __user *)sys_regs->di;
     data->newdfd = AT_FDCWD;
     data->linkpath = (const char __user *)sys_regs->si;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0;
 
@@ -2361,6 +2407,9 @@ static int ret_handler_symlink(struct kretprobe_instance *ri, struct pt_regs *re
     int i;
 
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0147: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -2416,6 +2465,8 @@ struct chmod_kretprobe_data {
     unsigned int mode;
     unsigned int flags;
     bool armed;                     // the entry handler took the call (the path was sabotaged)
+    unsigned long di;               // 0148: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe fchmodat2_kprobe;
@@ -2443,6 +2494,8 @@ static int entry_handler_fchmodat2(struct kretprobe_instance *ri, struct pt_regs
     data->mode = (unsigned int)sys_regs->dx;
     data->flags = (unsigned int)sys_regs->r10;
     if (!data->path) return 0;      // NULL: the native call returns the kernel's own -EFAULT
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->si = 0; // Sabotage inner path!
     if (data->flags & AT_EMPTY_PATH)
@@ -2462,6 +2515,8 @@ static int entry_handler_fchmodat(struct kretprobe_instance *ri, struct pt_regs 
     data->mode = (unsigned int)sys_regs->dx;
     data->flags = 0;
     if (!data->path) return 0;      // NULL: the native call returns the kernel's own -EFAULT
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->si = 0; // Sabotage inner path!
 
@@ -2479,6 +2534,8 @@ static int entry_handler_chmod(struct kretprobe_instance *ri, struct pt_regs *re
     data->mode = (unsigned int)sys_regs->si;
     data->flags = 0;
     if (!data->path) return 0;      // NULL: the native call returns the kernel's own -EFAULT
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0; // Sabotage inner path!
 
@@ -2589,6 +2646,9 @@ static int ret_handler_chmod(struct kretprobe_instance *ri, struct pt_regs *regs
     int i;
 
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0148: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -2646,6 +2706,8 @@ struct chown_kretprobe_data {
     unsigned int gid;
     unsigned int flags;
     bool armed;                     // the entry handler took the call (the path was sabotaged)
+    unsigned long di;               // 0148: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe fchownat_kprobe;
@@ -2674,6 +2736,8 @@ static int entry_handler_fchownat(struct kretprobe_instance *ri, struct pt_regs 
     data->gid = (unsigned int)sys_regs->r10;
     data->flags = (unsigned int)sys_regs->r8;
     if (!data->path) return 0;      // NULL: the native call returns the kernel's own -EFAULT
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->si = 0; // Sabotage inner path!
     if (data->flags & AT_EMPTY_PATH)
@@ -2694,6 +2758,8 @@ static int entry_handler_chown(struct kretprobe_instance *ri, struct pt_regs *re
     data->gid = (unsigned int)sys_regs->dx;
     data->flags = 0;
     if (!data->path) return 0;      // NULL: the native call returns the kernel's own -EFAULT
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0; // Sabotage inner path!
 
@@ -2712,6 +2778,8 @@ static int entry_handler_lchown(struct kretprobe_instance *ri, struct pt_regs *r
     data->gid = (unsigned int)sys_regs->dx;
     data->flags = AT_SYMLINK_NOFOLLOW;
     if (!data->path) return 0;      // NULL: the native call returns the kernel's own -EFAULT
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0; // Sabotage inner path!
 
@@ -2824,6 +2892,9 @@ static int ret_handler_chown(struct kretprobe_instance *ri, struct pt_regs *regs
     int i;
 
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0148: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -2878,6 +2949,8 @@ struct truncate_kretprobe_data {
     const char __user *path;
     long length;
     bool armed;                     // the entry handler took the call (the path was sabotaged)
+    unsigned long di;               // 0148: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe truncate_kprobe;
@@ -2901,6 +2974,8 @@ static int entry_handler_truncate(struct kretprobe_instance *ri, struct pt_regs 
     data->path = (const char __user *)sys_regs->di;
     data->length = (long)sys_regs->si;
     if (!data->path) return 0;      // NULL: the native call returns the kernel's own -EFAULT
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0; // Sabotage inner path!
 
@@ -3000,6 +3075,9 @@ static int ret_handler_truncate(struct kretprobe_instance *ri, struct pt_regs *r
     int i;
 
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0148: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -3055,6 +3133,8 @@ struct utimensat_kretprobe_data {
     const void __user *times;
     unsigned int flags;
     bool armed;                     // the entry handler took the call (the path was sabotaged)
+    unsigned long di;               // 0148: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe utimensat_kprobe;
@@ -3082,6 +3162,8 @@ static int entry_handler_utimensat(struct kretprobe_instance *ri, struct pt_regs
     // utimensat(fd, NULL, ..) is futimens(): the FD itself, not ours (a Ghost FD goes through SYS_FSETATTR); and NULL is
     // the kernel's own -EFAULT for the rest
     if (!data->path) return 0;
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     // A NULL path would turn the sabotaged call into futimens() of the dirfd: so the dirfd goes bad too (-EBADF, harmless)
     sys_regs->si = 0;
@@ -3202,6 +3284,9 @@ static int ret_handler_utimensat(struct kretprobe_instance *ri, struct pt_regs *
     int i;
 
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0148: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -3257,6 +3342,8 @@ struct chdir_kretprobe_data {
 
     bool armed;                     // the entry handler took the call (the path was sabotaged)
     bool mirror;                    // 0094, MattXFS mode: native chdir(), then the Deputy follows
+    unsigned long di;               // 0148: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe chdir_kprobe;
@@ -3386,6 +3473,8 @@ static int entry_handler_chdir(struct kretprobe_instance *ri, struct pt_regs *re
 
     data->path = (const char __user *)sys_regs->di;
     if (!data->path) return 0;      // NULL: the native call returns the kernel's own -EFAULT
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = 0; // Sabotage inner path!
 
@@ -3486,6 +3575,9 @@ static int ret_handler_chdir(struct kretprobe_instance *ri, struct pt_regs *regs
     if (data->mirror && regs_return_value(regs) == 0)
         mattx_cwd_mirror_queue();
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0148: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -3537,6 +3629,8 @@ struct fchdir_kretprobe_data {
     int fd;
     bool armed;                     // the entry handler took the call (the FD was sabotaged)
     bool mirror;                    // 0094, MattXFS mode: native fchdir(), then the Deputy follows
+    unsigned long di;               // 0148: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe fchdir_kprobe;
@@ -3563,6 +3657,8 @@ static int entry_handler_fchdir(struct kretprobe_instance *ri, struct pt_regs *r
 
     data->fd = (int)sys_regs->di;
     if (data->fd < 0) return 0;     // the native call returns the kernel's own -EBADF
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->di = (unsigned long)(long)-1; // Sabotage inner FD!
 
@@ -3649,6 +3745,9 @@ static int ret_handler_fchdir(struct kretprobe_instance *ri, struct pt_regs *reg
     if (data->mirror && regs_return_value(regs) == 0)
         mattx_cwd_mirror_queue();
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0148: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
@@ -3700,6 +3799,8 @@ struct getcwd_kretprobe_data {
     char __user *buf;
     unsigned long size;
     bool armed;                     // the entry handler took the call (the size was sabotaged)
+    unsigned long di;               // 0148: the two registers as the application passed them (F1)
+    unsigned long si;
 };
 
 static struct kretprobe getcwd_kprobe;
@@ -3723,6 +3824,8 @@ static int entry_handler_getcwd(struct kretprobe_instance *ri, struct pt_regs *r
     data->buf = (char __user *)sys_regs->di;
     data->size = sys_regs->si;
     if (!data->buf || !data->size) return 0;    // the native call returns the kernel's own -EFAULT / -ERANGE
+    data->di = sys_regs->di;
+    data->si = sys_regs->si;
     data->armed = true;
     sys_regs->si = 0; // Sabotage inner size!
 
@@ -3814,6 +3917,9 @@ static int ret_handler_getcwd(struct kretprobe_instance *ri, struct pt_regs *reg
     int i;
 
     if (!data->armed) return 0;                 // not ours: the native result flows back
+    // 0148: put them back on every path: an interrupted call is restarted with the user registers (F1)
+    task_pt_regs(current)->di = data->di;
+    task_pt_regs(current)->si = data->si;
 
     spin_lock(&guest_lock);
     for (i = 0; i < guest_count; i++) {
