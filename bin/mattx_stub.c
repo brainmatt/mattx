@@ -524,7 +524,9 @@ int main() {
     while (!received_req && retries > 0) {
         int err = nl_recvmsgs_default(sock);
         if (err < 0) {
-            stub_msg(stderr, 3, "MattX-Stub: Error receiving netlink message: %d\n", err);
+            // 0145: a note, not an error: the blueprint normally arrives all the same (the FATAL below stays an error)
+            stub_msg(stderr, 6, "MattX-Stub: note: netlink receive returned %d (%s), harmless if the blueprint follows\n",
+                     err, nl_geterror(err));
         }
         retries--;
     }

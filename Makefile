@@ -213,7 +213,7 @@ thrsocktest: bin/thrsocktest.c
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
-	rm -f bin/migtest bin/migtest2 bin/migtest3 bin/migtest4 bin/servertestpoll bin/servertestselect bin/mattx-stub sbin/mattx-discd bin/dfsatest bin/epolltest bin/threadtest bin/threadtest2 bin/threadtest_nofork bin/dsmtest bin/dsmstresstest bin/dsmstresstest-debug bin/dsmimagetest bin/dsmreadwritetest bin/dsmimagetest-v1 bin/pipestorm bin/mmaptest bin/preadtest bin/rebindtest bin/recvflagstest bin/thrsocktest bin/pollwormhole bin/epollmove bin/dupmove bin/efdmove bin/sockmove bin/shmdtmove bin/shmctlmove bin/identmove bin/cwdmove bin/contmove bin/namemove bin/optmove bin/ctlmove bin/limmove bin/prctlmove bin/fstatfsmove bin/protmove bin/libmove bin/dirmove bin/statmove bin/pathmove bin/shmmove bin/shmnsmove
+	rm -f bin/migtest bin/migtest2 bin/migtest3 bin/migtest4 bin/servertestpoll bin/servertestselect bin/mattx-stub sbin/mattx-discd bin/dfsatest bin/epolltest bin/threadtest bin/threadtest2 bin/threadtest_nofork bin/dsmtest bin/dsmstresstest bin/dsmstresstest-debug bin/dsmimagetest bin/dsmreadwritetest bin/dsmimagetest-v1 bin/pipestorm bin/mmaptest bin/preadtest bin/rebindtest bin/recvflagstest bin/thrsocktest bin/pollwormhole bin/epollmove bin/dupmove bin/efdmove bin/sockmove bin/shmdtmove bin/shmctlmove bin/identmove bin/cwdmove bin/contmove bin/namemove bin/optmove bin/ctlmove bin/limmove bin/prctlmove bin/fstatfsmove bin/protmove bin/libmove bin/dirmove bin/statmove bin/pathmove bin/shmmove bin/shmnsmove bin/restartmove
 	rm -f mattxfs/Module.symvers
 
 install:
