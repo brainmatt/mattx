@@ -190,6 +190,13 @@ MattX maintains strict tracking of exported "Deputies" and remote "Surrogates." 
 
 ---
 
+## 📦 Packages (deb / rpm)
+
+`make deb` or `make rpm` builds installable packages into `dist/`, with the kernel modules handled by DKMS. See
+[docs/PACKAGING.md](./docs/PACKAGING.md).
+
+---
+
 ## ⚙️ Configuration (`/etc/mattx.conf`)
 
 MattX is designed to be "Zero-Config" via UDP Multicast auto-discovery, but it offers powerful toggles for cluster administrators:

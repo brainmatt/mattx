@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+#DEBHELPER#
+if [ "$1" = configure ]; then
+    # a unit in /etc from an earlier "make install" wins over the packaged one
+    if [ -e /etc/systemd/system/mattx.service ]; then
+        echo "MattX: WARNING: /etc/systemd/system/mattx.service (from 'make install') hides the packaged service. Run 'make uninstall' in the source tree, or remove that file."
+    fi
+    if [ -z "$2" ]; then
+        echo "MattX: set INTERFACE in /etc/mattx.conf, then: systemctl enable --now mattx"
+    fi
+fi

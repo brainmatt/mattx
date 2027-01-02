@@ -1,0 +1,19 @@
+# DKMS configuration of MattX (filled in by "make install-dkms")
+PACKAGE_NAME="mattx"
+PACKAGE_VERSION="@VERSION@"
+
+BUILT_MODULE_NAME[0]="mattx"
+DEST_MODULE_LOCATION[0]="/updates/dkms"
+BUILT_MODULE_NAME[1]="mattxfs"
+BUILT_MODULE_LOCATION[1]="mattxfs/"
+DEST_MODULE_LOCATION[1]="/updates/dkms"
+
+MAKE[0]="make KVER=${kernelver} KDIR=${kernel_source_dir} MATTX_STUB_PATH=@STUB@ module"
+CLEAN="make KVER=${kernelver} KDIR=${kernel_source_dir} module-clean"
+
+# MattX hooks kernel internals: only the tested kernel series are built. On any other kernel DKMS skips MattX
+# instead of failing the kernel update.
+BUILD_EXCLUSIVE_KERNEL="^(6\.12|7\.0)\."
+BUILD_EXCLUSIVE_ARCH="x86_64"
+
+AUTOINSTALL="yes"

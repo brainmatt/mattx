@@ -23,22 +23,28 @@
 #
 
 MATTX_KVER=$(uname -r)
-MATTX_MOD_PATH="/usr/local/lib/modules/$MATTX_KVER/mattx.ko"
-MATTXFS_MOD_PATH="/usr/local/lib/modules/$MATTX_KVER/mattxfs.ko"
+# "make install" copies the modules here. The packages set this to "": DKMS installs them, modprobe finds them.
+MATTX_MOD_DIR="/usr/local/lib/modules/$MATTX_KVER"
 MATTX_CONF_PATH="/etc/mattx.conf"
 MATTX_DAEMON_PATH="/usr/local/sbin/mattx-discd"
 MATTX_PROC_ADMIN="/proc/mattx/admin"
 MATTX_PROC_GUESTS="/proc/mattx/guests"
 
+have_module() {
+    if [ -n "$MATTX_MOD_DIR" ]; then [ -f "$MATTX_MOD_DIR/$1.ko" ]; else modinfo "$1" >/dev/null 2>&1; fi
+}
+
+load_module() {
+    if [ -n "$MATTX_MOD_DIR" ]; then insmod "$MATTX_MOD_DIR/$1.ko"; else modprobe "$1"; fi
+}
+
 check_files() {
-    if [ ! -f "$MATTX_MOD_PATH" ]; then
-        echo "MattX [ERROR]: Kernel module not found at $MATTX_MOD_PATH"
-        exit 1
-    fi
-    if [ ! -f "$MATTXFS_MOD_PATH" ]; then
-        echo "MattX [ERROR]: MattXFS kernel module not found at $MATTXFS_MOD_PATH"
-        exit 1
-    fi
+    for module in mattx mattxfs; do
+        if ! have_module $module; then
+            echo "MattX [ERROR]: Kernel module $module not found for kernel $MATTX_KVER (packages: see 'dkms status')"
+            exit 1
+        fi
+    done
     if [ ! -f "$MATTX_CONF_PATH" ]; then
         echo "MattX [ERROR]: Configuration file not found at $MATTX_CONF_PATH"
         exit 1
@@ -58,8 +64,8 @@ start() {
     if lsmod | grep -q "^mattx "; then
         echo "MattX [INFO]: Kernel module is already loaded."
     else
-        echo "MattX [INFO]: Loading kernel module ($MATTX_MOD_PATH)..."
-        insmod "$MATTX_MOD_PATH"
+        echo "MattX [INFO]: Loading kernel module..."
+        load_module mattx
         if [ $? -ne 0 ]; then
             echo "MattX [FATAL]: Failed to load kernel module!"
             exit 1
@@ -90,7 +96,7 @@ start() {
             echo "MattX [INFO]: MattXFS kernel module is already loaded."
         else
             echo "MattX [INFO]: Loading MattXFS kernel module..."
-            insmod "$MATTXFS_MOD_PATH"
+            load_module mattxfs
             if [ $? -ne 0 ]; then
                 echo "MattX [FATAL]: Failed to load kernel module!"
                 exit 1

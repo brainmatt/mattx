@@ -1,0 +1,29 @@
+Source: mattx
+Section: admin
+Priority: optional
+Maintainer: Matthias Rechenburg <mrechenburg@t-online.de>
+Build-Depends: debhelper-compat (= 13), gcc, make, pkg-config, libnl-3-dev, libnl-genl-3-dev
+Standards-Version: 4.6.2
+Homepage: https://github.com/brainmatt/mattx
+Rules-Requires-Root: no
+
+Package: mattx
+Architecture: amd64
+Depends: mattx-dkms (= ${binary:Version}), kmod, procps, ${shlibs:Depends}, ${misc:Depends}
+Description: Single System Image cluster (MattX)
+ Service, discovery daemon, admin tool and configuration of MattX, a cluster
+ that migrates running processes between Linux machines.
+
+Package: mattx-dkms
+Architecture: all
+Depends: dkms, ${misc:Depends}
+Recommends: linux-headers-amd64 | linux-headers-generic
+Description: Kernel modules of MattX (DKMS source)
+ Source of the mattx and mattxfs kernel modules. DKMS builds them for each
+ supported kernel that is installed (6.12 and 7.0).
+
+Package: mattx-tests
+Architecture: amd64
+Depends: mattx (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
+Description: Test tools for a MattX cluster
+ The programs used to test a MattX cluster, in /usr/libexec/mattx/tests.

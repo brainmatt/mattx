@@ -24,10 +24,19 @@
 # --- Kernel Module Build Config ---
 ccflags-y += -Wno-error=date-time
 
+# One version number for everything: the VERSION file. $(src) is set in the kbuild pass, empty outside of it.
+MATTX_VERSION := $(shell sed -n 's/^MattX Version: *//p' $(or $(src),.)/VERSION)
+ccflags-y += -DMATTX_VERSION='"$(MATTX_VERSION)"'
+# The stub the module starts. Packages install it elsewhere: make MATTX_STUB_PATH=/usr/libexec/mattx/mattx-stub
+ifneq ($(MATTX_STUB_PATH),)
+ccflags-y += -DMATTX_STUB_PATH='"$(MATTX_STUB_PATH)"'
+endif
+
 # 7.0.x: pte_uffd_wp() was renamed to pte_uffd() (backported into Ubuntu 7.0.0-48 while the version stays 7.0):
 # probe the headers of the kernel we build against, never guess by version. $(srctree) is the REAL source tree of
 # kbuild (Ubuntu splits it from the -generic build dir). Override: make MATTX_PTE_UFFD=new (or old).
-MATTX_KDIR_PROBE := /lib/modules/$(shell uname -r)/build
+MATTX_KREL := $(or $(KERNELRELEASE),$(shell uname -r))
+MATTX_KDIR_PROBE := /lib/modules/$(MATTX_KREL)/build
 MATTX_UFFD_FILES := $(srctree)/include/asm-generic/pgtable_uffd.h $(srctree)/arch/x86/include/asm/pgtable.h \
                     $(MATTX_KDIR_PROBE)/include/asm-generic/pgtable_uffd.h $(MATTX_KDIR_PROBE)/arch/x86/include/asm/pgtable.h \
                     $(MATTX_KDIR_PROBE)/source/include/asm-generic/pgtable_uffd.h $(MATTX_KDIR_PROBE)/source/arch/x86/include/asm/pgtable.h
@@ -40,7 +49,7 @@ else ifneq ($(MATTX_UFFD_NEW),)
 ccflags-y += -DMATTX_HAVE_PTE_UFFD
 else ifeq ($(MATTX_UFFD_OLD),)
 # neither name found in the headers we can read: kernels 7.x are past the rename
-ifeq ($(shell uname -r | cut -d. -f1),7)
+ifeq ($(firstword $(subst ., ,$(MATTX_KREL))),7)
 $(info MattX: pte_uffd/pte_uffd_wp not found in the kernel headers, assuming the new name pte_uffd (MATTX_PTE_UFFD=old to override))
 ccflags-y += -DMATTX_HAVE_PTE_UFFD
 endif
@@ -48,15 +57,25 @@ endif
 obj-m += mattx.o
 mattx-objs := mattx_main.o mattx_comm.o mattx_sched.o mattx_migr.o mattx_proc.o mattx_hooks.o mattx_import.o mattx_guest.o mattx_fileio.o mattx_gpoll.o mattx_epmove.o mattx_efdmove.o mattx_sockmove.o
 
-KDIR := /lib/modules/$(shell uname -r)/build
-KVER := $(shell uname -r)
+# Build for another kernel than the running one: make KVER=<release> [KDIR=<build dir>] module
+KVER ?= $(shell uname -r)
+KDIR ?= /lib/modules/$(KVER)/build
 PWD := $(shell pwd)
 
 # --- User-Space Build Config ---
 CFLAGS_USER := -fPIE -pie -Wall -O2 $(shell pkg-config --cflags libnl-3.0 libnl-genl-3.0)
 LDFLAGS_USER := $(shell pkg-config --libs libnl-3.0 libnl-genl-3.0)
 
-all: module daemon stub migtest migtest2 migtest3 migtest4 servertestpoll servertestselect dfsatest epolltest threadtest threadtest2 threadtest_nofork dsmtest dsmstresstest dsmstresstest-debug dsmimagetest dsmimagetest-v1 dsmreadwritetest pipestorm mmaptest preadtest rebindtest recvflagstest thrsocktest pollwormhole epollmove dupmove efdmove sockmove shmdtmove shmctlmove identmove cwdmove contmove namemove optmove ctlmove limmove prctlmove fstatfsmove protmove libmove dirmove statmove pathmove shmmove shmnsmove restartmove capmove abortmove
+TEST_TOOLS := migtest migtest2 migtest3 migtest4 servertestpoll servertestselect dfsatest epolltest threadtest \
+    threadtest2 threadtest_nofork dsmtest dsmstresstest dsmstresstest-debug dsmimagetest dsmimagetest-v1 \
+    dsmreadwritetest pipestorm mmaptest preadtest rebindtest recvflagstest thrsocktest pollwormhole epollmove \
+    dupmove efdmove sockmove shmdtmove shmctlmove identmove cwdmove contmove namemove optmove ctlmove limmove \
+    prctlmove fstatfsmove protmove libmove dirmove statmove pathmove shmmove shmnsmove restartmove capmove \
+    abortmove
+
+all: module daemon stub $(TEST_TOOLS)
+
+tools: $(TEST_TOOLS)
 
 module:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules
@@ -217,10 +236,58 @@ thrsocktest: bin/thrsocktest.c
 	gcc -O2 -Wall -pthread -o bin/thrsocktest bin/thrsocktest.c
 
 
+module-clean:
+	$(MAKE) -C $(KDIR) M=$(PWD) clean
+	$(MAKE) -C $(KDIR) M=$(PWD)/mattxfs clean
+	rm -f mattxfs/Module.symvers
+
 clean:
+	rm -rf build dist
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
 	rm -f bin/migtest bin/migtest2 bin/migtest3 bin/migtest4 bin/servertestpoll bin/servertestselect bin/mattx-stub sbin/mattx-discd bin/dfsatest bin/epolltest bin/threadtest bin/threadtest2 bin/threadtest_nofork bin/dsmtest bin/dsmstresstest bin/dsmstresstest-debug bin/dsmimagetest bin/dsmreadwritetest bin/dsmimagetest-v1 bin/pipestorm bin/mmaptest bin/preadtest bin/rebindtest bin/recvflagstest bin/thrsocktest bin/pollwormhole bin/epollmove bin/dupmove bin/efdmove bin/sockmove bin/shmdtmove bin/shmctlmove bin/identmove bin/cwdmove bin/contmove bin/namemove bin/optmove bin/ctlmove bin/limmove bin/prctlmove bin/fstatfsmove bin/protmove bin/libmove bin/dirmove bin/statmove bin/pathmove bin/shmmove bin/shmnsmove bin/restartmove bin/capmove bin/abortmove
 	rm -f mattxfs/Module.symvers
+
+# --- Staged install for the packages (distribution paths, never /usr/local; no sudo) ---
+DESTDIR ?=
+BINDIR ?= /usr/bin
+SBINDIR ?= /usr/sbin
+LIBEXECDIR ?= /usr/libexec
+UNITDIR ?= /usr/lib/systemd/system
+SYSCONFDIR ?= /etc
+MATTX_LIBEXEC = $(LIBEXECDIR)/mattx
+# the DKMS version carries the package release, so that an upgrade never removes what it has just added
+PKGREL ?= 1
+DKMS_SRC = /usr/src/mattx-$(MATTX_VERSION)-$(PKGREL)
+DKMS_FILES = Makefile VERSION LICENSE mattxfs/Makefile mattxfs/mattxfs.c $(wildcard *.c *.h)
+
+install-files: daemon stub
+	install -D -m 755 bin/mattx-stub $(DESTDIR)$(MATTX_LIBEXEC)/mattx-stub
+	install -D -m 755 sbin/mattx-discd $(DESTDIR)$(SBINDIR)/mattx-discd
+	install -D -m 755 bin/mattx-admin $(DESTDIR)$(BINDIR)/mattx-admin
+	install -D -m 644 etc/mattx.conf $(DESTDIR)$(SYSCONFDIR)/mattx.conf
+	install -D -m 755 init/mattx $(DESTDIR)$(MATTX_LIBEXEC)/mattx-service
+	sed -i -e 's|^MATTX_MOD_DIR=.*|MATTX_MOD_DIR=""|' \
+	    -e 's|^MATTX_DAEMON_PATH=.*|MATTX_DAEMON_PATH="$(SBINDIR)/mattx-discd"|' \
+	    -e 's|^MATTX_CONF_PATH=.*|MATTX_CONF_PATH="$(SYSCONFDIR)/mattx.conf"|' $(DESTDIR)$(MATTX_LIBEXEC)/mattx-service
+	install -D -m 644 init/mattx.service $(DESTDIR)$(UNITDIR)/mattx.service
+	sed -i -e 's|/usr/local/etc/init.d/mattx |$(MATTX_LIBEXEC)/mattx-service |' $(DESTDIR)$(UNITDIR)/mattx.service
+
+install-tests: $(TEST_TOOLS)
+	install -d $(DESTDIR)$(MATTX_LIBEXEC)/tests
+	install -m 755 $(addprefix bin/,$(TEST_TOOLS)) $(DESTDIR)$(MATTX_LIBEXEC)/tests/
+
+install-dkms:
+	for f in $(DKMS_FILES); do install -D -m 644 $$f $(DESTDIR)$(DKMS_SRC)/$$f || exit 1; done
+	sed -e 's|@VERSION@|$(MATTX_VERSION)-$(PKGREL)|' -e 's|@STUB@|$(MATTX_LIBEXEC)/mattx-stub|' \
+	    packaging/dkms.conf.in > $(DESTDIR)$(DKMS_SRC)/dkms.conf
+	chmod 644 $(DESTDIR)$(DKMS_SRC)/dkms.conf
+
+# --- Packages: the results are in dist/ ---
+deb:
+	packaging/build-deb.sh $(MATTX_VERSION) $(PKGREL)
+
+rpm:
+	packaging/build-rpm.sh $(MATTX_VERSION) $(PKGREL)
 
 install:
 	sudo rm -f /usr/local/bin/migtest

@@ -23,7 +23,8 @@
 
 obj-m += mattxfs.o
 
-KDIR := /lib/modules/$(shell uname -r)/build
+KVER ?= $(shell uname -r)
+KDIR ?= /lib/modules/$(KVER)/build
 # Use absolute path for the current directory
 MY_DIR := $(shell pwd)
 

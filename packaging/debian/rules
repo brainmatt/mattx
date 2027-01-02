@@ -1,0 +1,21 @@
+#!/usr/bin/make -f
+PKGREL ?= 1
+
+%:
+	dh $@
+
+override_dh_auto_clean:
+
+override_dh_auto_build:
+	$(MAKE) daemon stub tools
+
+override_dh_auto_test:
+
+override_dh_auto_install:
+	$(MAKE) install-files DESTDIR=$(CURDIR)/debian/mattx PKGREL=$(PKGREL)
+	$(MAKE) install-tests DESTDIR=$(CURDIR)/debian/mattx-tests PKGREL=$(PKGREL)
+	$(MAKE) install-dkms DESTDIR=$(CURDIR)/debian/mattx-dkms PKGREL=$(PKGREL)
+
+# installing must not start anything: /etc/mattx.conf has to be edited first, and an upgrade must not throw out guests
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --no-stop-on-upgrade

@@ -1,0 +1,110 @@
+#!/bin/bash
+# pkgcheck: are the MattX packages in dist/ what a user needs? (issue #99)
+#
+#   scripts/pkgcheck [--kdir KERNEL_BUILD_DIR --kver RELEASE] [dist-dir]
+#
+# Checks the deb and rpm files without installing them. With --kdir it also builds the DKMS source of each format
+# for that kernel, which need not be the running one. Needs dpkg-deb for debs, rpm and rpm2cpio + cpio for rpms.
+KDIR="" KVER=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --kdir) KDIR=$2; shift 2 ;;
+        --kver) KVER=$2; shift 2 ;;
+        *) break ;;
+    esac
+done
+TOP=$(cd "$(dirname "$0")/.." && pwd)
+DIST=${1:-$TOP/dist}
+VERSION=$(sed -n 's/^MattX Version: *//p' "$TOP/VERSION")
+STUB=/usr/libexec/mattx/mattx-stub
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+PASS=0 FAIL=0 SKIP=0
+
+ok()   { echo "PASS  $*"; PASS=$((PASS+1)); }
+bad()  { echo "FAIL  $*"; FAIL=$((FAIL+1)); }
+skip() { echo "SKIP  $*"; SKIP=$((SKIP+1)); }
+check() { local what=$1; shift; if "$@" >/dev/null 2>&1; then ok "$what"; else bad "$what"; fi; }
+
+# one unpacked tree per package: $TMP/<fmt>/<name>/{root,scripts}
+unpack_deb() {
+    local name=$1 file
+    file=$(ls "$DIST"/${name}_*.deb 2>/dev/null | head -n 1)
+    [ -n "$file" ] || return 1
+    mkdir -p "$TMP/deb/$name/root" "$TMP/deb/$name/scripts"
+    dpkg-deb -x "$file" "$TMP/deb/$name/root" && dpkg-deb -e "$file" "$TMP/deb/$name/scripts"
+}
+unpack_rpm() {
+    local name=$1 file
+    file=$(ls "$DIST"/${name}-[0-9]*.rpm 2>/dev/null | grep -v '\.src\.rpm$' | head -n 1)
+    [ -n "$file" ] || return 1
+    mkdir -p "$TMP/rpm/$name/root" "$TMP/rpm/$name/scripts"
+    (cd "$TMP/rpm/$name/root" && rpm2cpio "$file" | cpio -idm --quiet) || return 1
+    rpm -qp --scripts "$file" > "$TMP/rpm/$name/scripts/all" 2>/dev/null
+    rpm -qpc "$file" > "$TMP/rpm/$name/scripts/conffiles" 2>/dev/null
+}
+
+check_format() {
+    local fmt=$1 p
+    echo "=== $fmt"
+    for p in mattx mattx-dkms mattx-tests; do
+        if unpack_$fmt $p; then ok "$fmt: package $p exists"; else bad "$fmt: package $p exists"; return; fi
+    done
+    local m=$TMP/$fmt/mattx/root d=$TMP/$fmt/mattx-dkms/root t=$TMP/$fmt/mattx-tests/root
+
+    check "$fmt: $STUB"                          test -x "$m$STUB"
+    check "$fmt: /usr/sbin/mattx-discd"          test -x "$m/usr/sbin/mattx-discd"
+    check "$fmt: /usr/bin/mattx-admin"           test -x "$m/usr/bin/mattx-admin"
+    check "$fmt: service script"                 test -x "$m/usr/libexec/mattx/mattx-service"
+    check "$fmt: systemd unit"                   test -f "$m/usr/lib/systemd/system/mattx.service"
+    check "$fmt: /etc/mattx.conf"                test -f "$m/etc/mattx.conf"
+    check "$fmt: /etc/mattx.conf is a config file (an upgrade keeps it)" \
+        grep -qx /etc/mattx.conf "$TMP/$fmt/mattx/scripts/conffiles"
+    check "$fmt: test tools"                     test -x "$t/usr/libexec/mattx/tests/restartmove"
+
+    if find "$m" "$d" "$t" -path '*/usr/local*' | grep -q .; then bad "$fmt: nothing under /usr/local"; else ok "$fmt: nothing under /usr/local"; fi
+    if grep -q '/usr/local' "$m/usr/lib/systemd/system/mattx.service" "$m/usr/libexec/mattx/mattx-service" 2>/dev/null; then
+        bad "$fmt: unit and service script do not point to /usr/local"
+    else
+        ok "$fmt: unit and service script do not point to /usr/local"
+    fi
+    local cmd missing=""
+    for cmd in $(sed -n 's/^Exec[A-Za-z]*=\([^ ]*\).*/\1/p' "$m/usr/lib/systemd/system/mattx.service" 2>/dev/null); do
+        [ -x "$m$cmd" ] || missing="$missing $cmd"
+    done
+    if [ -z "$missing" ] && [ -f "$m/usr/lib/systemd/system/mattx.service" ]; then ok "$fmt: every Exec line of the unit exists"; else bad "$fmt: every Exec line of the unit exists:$missing"; fi
+
+    # debhelper's "was-enabled" block only restores what the user had enabled before: not counted
+    if cat "$TMP/$fmt/mattx/scripts"/* 2>/dev/null | sed '/was-enabled/,/fi$/d' \
+            | grep -vE '^[[:space:]]*#|echo' \
+            | grep -qE 'systemctl +(--[a-z-]+ +)*(enable|start|restart)|deb-systemd-(helper +enable|invoke +(start|restart))'; then
+        bad "$fmt: installing does not enable or start the service"
+    else
+        ok "$fmt: installing does not enable or start the service"
+    fi
+
+    local src=$d/usr/src/mattx-$VERSION-1
+    check "$fmt: DKMS source with dkms.conf"     test -f "$src/dkms.conf"
+    check "$fmt: DKMS source has mattxfs and VERSION" test -f "$src/mattxfs/mattxfs.c" -a -f "$src/VERSION"
+    if [ -z "$KDIR" ]; then skip "$fmt: module build (give --kdir and --kver)"; return; fi
+    [ -f "$src/dkms.conf" ] || return
+    local b=$TMP/$fmt/build log=$TMP/$fmt/build.log
+    cp -a "$src" "$b"
+    # the MAKE line of dkms.conf, with the two variables DKMS sets
+    local make_line
+    make_line=$(cd "$b" && kernelver=$KVER kernel_source_dir=$KDIR && . ./dkms.conf && echo "${MAKE[0]}")
+    if (cd "$b" && eval "$make_line") > "$log" 2>&1 && [ -f "$b/mattx.ko" ] && [ -f "$b/mattxfs/mattxfs.ko" ]; then
+        ok "$fmt: mattx.ko and mattxfs.ko build for $KVER"
+    else
+        bad "$fmt: mattx.ko and mattxfs.ko build for $KVER"; grep -E 'error|Error' "$log" | head -n 5
+        return
+    fi
+    check "$fmt: mattx.ko starts $STUB"          grep -qaF "$STUB" "$b/mattx.ko"
+    check "$fmt: mattx.ko is built for $KVER"    grep -qaF "vermagic=$KVER" "$b/mattx.ko"
+}
+
+echo "MattX $VERSION packages in $DIST"
+if command -v dpkg-deb >/dev/null; then check_format deb; else skip "deb: no dpkg-deb here"; fi
+if command -v rpm >/dev/null && command -v rpm2cpio >/dev/null && command -v cpio >/dev/null; then check_format rpm; else skip "rpm: rpm, rpm2cpio or cpio missing"; fi
+echo "pkgcheck: $PASS passed, $FAIL failed, $SKIP skipped"
+[ $FAIL -eq 0 ]

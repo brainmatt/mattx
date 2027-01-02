@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+#DEBHELPER#
+# dkms brings this helper: it adds the source and builds it for every installed kernel that has headers
+if [ "$1" = configure ]; then
+    /usr/lib/dkms/common.postinst mattx @DKMSVER@ "" "" "$2"
+fi

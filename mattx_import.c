@@ -87,7 +87,10 @@ static int skipped_prot_none_pages = 0;
 #define MATTX_MAX_GUARDS 1024
 static struct { unsigned long start, len; } incoming_guards[MATTX_MAX_GUARDS];
 static int incoming_guard_count = 0;
-static char *stub_argv[] = { "/usr/local/bin/mattx-stub", NULL };
+#ifndef MATTX_STUB_PATH
+#define MATTX_STUB_PATH "/usr/local/bin/mattx-stub"     // "make install"; the packages set their own (Makefile)
+#endif
+static char *stub_argv[] = { MATTX_STUB_PATH, NULL };
 static char *stub_envp[] = { "HOME=/", "PATH=/sbin:/bin:/usr/sbin:/usr/bin", NULL };
 
 // Incoming migrations are handled one at a time. pending_migration, hijacked_stub_task and
