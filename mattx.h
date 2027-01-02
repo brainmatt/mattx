@@ -353,7 +353,14 @@ enum mattx_msg_type {
     MATTX_MSG_GUARD_PAGE,     // 0113: a page of the migration that is a guard region (struct mattx_page_header, no data)
     MATTX_MSG_SYS_STATXAT_REQ,   // 0126: statx() by path of a Surrogate (kprobe mode), ticket based
     MATTX_MSG_SYS_STATXAT_REPLY,
+    MATTX_MSG_MIGRATE_ABORT,  // 0153: target -> home: the import failed, the process stays at home
 };
+
+// 0153
+struct mattx_migrate_abort {
+    u32 orig_pid;
+    char why[96];
+} __attribute__((packed));
 
 struct mattx_header {
     u32 magic; 
@@ -3118,6 +3125,7 @@ void mattx_sched_init_handlers(void);
 void mattx_import_init_handlers(void);
 void mattx_import_queue_stop(void);     // incoming-migration worker: stop waiting
 void mattx_import_queue_destroy(void);  // after the receiver threads are gone
+void mattx_import_abort(const char *why);   // 0153: give up the incoming migration and tell the home node
 void mattx_migr_queue_stop(void);       // outgoing-migration worker: stop waiting
 void mattx_migr_queue_destroy(void);
 void mattx_migr_init_handlers(void);

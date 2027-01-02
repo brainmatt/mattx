@@ -96,7 +96,13 @@ static char *stub_envp[] = { "HOME=/", "PATH=/sbin:/bin:/usr/sbin:/usr/bin", NUL
 // handlers only queue; the worker runs one, then waits until its DONE handler has cleaned up the
 // slot (or a timeout) before it takes the next. The source does not send data before it has seen
 // READY, which is only sent from a started item, so a waiting migration just waits for READY.
-#define MATTX_IN_HANDSHAKE_TIMEOUT_MS 120000
+// 0153: the timeout counts the time with NOTHING arriving, not the time of the whole migration: every page starts it
+// again. A big process needs many minutes; the old limit on the total dropped it half way through.
+#define MATTX_IN_IDLE_TIMEOUT_MS 120000
+static unsigned long mig_in_last;       // 0153: jiffies of the last page (or of the start)
+static bool mig_in_finishing;           // 0153: DONE arrived, the slot is being completed: never time it out
+static bool mig_in_is_return;           // 0153: pending_migration is a recall, not a forward migration
+static DEFINE_MUTEX(mig_in_lock);       // 0153: one abort at a time
 static struct workqueue_struct *mig_in_wq;
 static DECLARE_COMPLETION(mig_in_done);
 static bool mig_in_stopping;
@@ -116,14 +122,26 @@ static void mig_in_work(struct work_struct *work) {
 
     if (!READ_ONCE(mig_in_stopping)) {
         reinit_completion(&mig_in_done);
+        WRITE_ONCE(mig_in_finishing, false);
+        WRITE_ONCE(mig_in_last, jiffies);
         it->fn(it->link, &it->hdr, it->payload);
-        if (pending_migration && !READ_ONCE(mig_in_stopping) &&
-            !wait_for_completion_timeout(&mig_in_done, msecs_to_jiffies(MATTX_IN_HANDSHAKE_TIMEOUT_MS))) {
-            printk(KERN_ERR "MattX:[IMPORT] The incoming migration from Node %d did not finish within %d s, dropping it.\n",
-                   pending_source_node, MATTX_IN_HANDSHAKE_TIMEOUT_MS / 1000);
-            if (hijacked_stub_task) { put_task_struct(hijacked_stub_task); hijacked_stub_task = NULL; }
-            if (pending_migration) { kvfree(pending_migration); pending_migration = NULL; }
-            pending_source_node = -1;
+        while (pending_migration && !READ_ONCE(mig_in_stopping)) {
+            unsigned long limit = msecs_to_jiffies(MATTX_IN_IDLE_TIMEOUT_MS);
+            unsigned long idle = jiffies - READ_ONCE(mig_in_last);
+
+            if (wait_for_completion_timeout(&mig_in_done, idle < limit ? limit - idle : limit))
+                break;
+            if (READ_ONCE(mig_in_finishing) || time_before(jiffies, READ_ONCE(mig_in_last) + limit))
+                continue;
+            printk(KERN_ERR "MattX:[IMPORT] Nothing arrived from Node %d for %d s, dropping the incoming migration.\n",
+                   pending_source_node, MATTX_IN_IDLE_TIMEOUT_MS / 1000);
+            if (!mig_in_is_return) {
+                mattx_import_abort("the target got no data for 120 s");
+            } else {
+                if (hijacked_stub_task) { put_task_struct(hijacked_stub_task); hijacked_stub_task = NULL; }
+                if (pending_migration) { kvfree(pending_migration); pending_migration = NULL; }
+                pending_source_node = -1;
+            }
         }
     }
     kvfree(it->payload);
@@ -161,11 +179,47 @@ void mattx_import_queue_destroy(void) {
     }
 }
 
+// 0153
+static void mattx_send_migrate_abort(int node, u32 orig_pid, const char *why)
+{
+    struct mattx_migrate_abort msg = { .orig_pid = orig_pid };
+
+    strscpy(msg.why, why, sizeof(msg.why));
+    if (node >= 0 && cluster_map[node])
+        mattx_comm_send(cluster_map[node], MATTX_MSG_MIGRATE_ABORT, &msg, sizeof(msg));
+}
+
+/*
+ * 0153: a forward migration cannot be completed here. The home node is told (it still holds the process, frozen), the
+ * stub is removed and the slot is freed for the next migration. MUST NOT be called once the Surrogate runs: the home
+ * node wakes the original, and there would be two of them.
+ */
+void mattx_import_abort(const char *why)
+{
+    mutex_lock(&mig_in_lock);
+    if (pending_migration && !mig_in_is_return) {
+        printk(KERN_ERR "MattX:[IMPORT] Migration of PID %u from Node %d ABORTED: %s.\n",
+               pending_migration->orig_pid, pending_source_node, why);
+        mattx_send_migrate_abort(pending_source_node, pending_migration->orig_pid, why);
+        if (hijacked_stub_task) {
+            send_sig(SIGKILL, hijacked_stub_task, 0);
+            put_task_struct(hijacked_stub_task);
+            hijacked_stub_task = NULL;
+        }
+        kvfree(pending_migration);
+        pending_migration = NULL;
+        pending_source_node = -1;
+        complete(&mig_in_done);
+    }
+    mutex_unlock(&mig_in_lock);
+}
+
 static void do_handle_migrate_req(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     if (payload) {
         struct mattx_migration_req *req = (struct mattx_migration_req *)payload;
         
         pending_source_node = hdr->sender_id;
+        mig_in_is_return = false;       // 0153
         injected_pages_count = 0;
         skipped_prot_none_pages = 0;
         incoming_guard_count = 0;
@@ -196,11 +250,14 @@ static void do_handle_migrate_req(struct mattx_link *link, struct mattx_header *
             }
         } else {
             printk(KERN_ERR "MattX:[IMPORT] FATAL: Failed to allocate memory for blueprint!\n");
+            mattx_send_migrate_abort(hdr->sender_id, req->orig_pid, "no memory for the blueprint on the target");  // 0153
             return;
         }
 
-        if (call_usermodehelper(stub_argv[0], stub_argv, stub_envp, UMH_NO_WAIT) != 0) {
+        // 0153: wait for the exec (not for the stub to end), so that a missing or broken mattx-stub is seen
+        if (call_usermodehelper(stub_argv[0], stub_argv, stub_envp, UMH_WAIT_EXEC) != 0) {
             printk(KERN_ERR "MattX:[IMPORT] Failed to spawn surrogate!\n");
+            mattx_import_abort("the target cannot start mattx-stub");
         }
     }
 }
@@ -229,6 +286,7 @@ static bool mattx_zero_already(struct task_struct *task, unsigned long addr, con
 }
 
 static void handle_page_transfer(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+    WRITE_ONCE(mig_in_last, jiffies);   // 0153
     if (payload && pending_migration && hijacked_stub_task) {
         struct mattx_page_header *ph = (struct mattx_page_header *)payload;
         void *data = (char *)payload + sizeof(struct mattx_page_header);
@@ -470,6 +528,7 @@ static void handle_guard_page(struct mattx_link *link, struct mattx_header *hdr,
 {
     struct mattx_page_header *ph = payload;
 
+    WRITE_ONCE(mig_in_last, jiffies);   // 0153
     if (!payload || hdr->length < sizeof(*ph) || !pending_migration || !hijacked_stub_task)
         return;
     if (incoming_guard_count &&
@@ -678,7 +737,8 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
     if (skipped_prot_none_pages)
         mattx_dbg("[IMPORT] %d pages skipped because the target VMA is PROT_NONE\n", skipped_prot_none_pages);
     
-    if (hijacked_stub_task && pending_migration) {
+    if (hijacked_stub_task && pending_migration && !(READ_ONCE(hijacked_stub_task->flags) & PF_EXITING)) {
+        WRITE_ONCE(mig_in_finishing, true);     // 0153
         int retries = 50;
         unsigned char rip_buf[8] = {0}; 
         struct file **fake_files; 
@@ -1079,6 +1139,8 @@ static void handle_migrate_done(struct mattx_link *link, struct mattx_header *hd
         pending_migration = NULL;
         pending_source_node = -1;
         complete(&mig_in_done);     // the worker may take the next queued migration
+    } else {
+        mattx_import_abort("the stub on the target is gone");      // 0153: nothing has run here yet
     }
 }
 
@@ -1141,6 +1203,7 @@ static void do_handle_return_blueprint(struct mattx_link *link, struct mattx_hea
         mattx_dbg("[IMPORT] Received RETURN Blueprint for Deputy PID %u. Saving to pending...\n", req->orig_pid);
         
         pending_source_node = hdr->sender_id;
+        mig_in_is_return = true;        // 0153
         injected_pages_count = 0;
         skipped_prot_none_pages = 0;        
         incoming_guard_count = 0;
@@ -1414,6 +1477,7 @@ static void handle_return_done(struct mattx_link *link, struct mattx_header *hdr
         mattx_dbg("[IMPORT] %d pages skipped because the target VMA is PROT_NONE\n", skipped_prot_none_pages);
 
     if (hijacked_stub_task && pending_migration) {
+        WRITE_ONCE(mig_in_finishing, true);     // 0153
 
     // The Deputy has been frozen since the forward migration; its registers are overwritten below, which is only
     // safe while EVERY thread is really stopped (the forward path waits for this as well). Never write pt_regs of

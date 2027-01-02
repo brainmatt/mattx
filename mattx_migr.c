@@ -797,6 +797,11 @@ static bool is_returning = false;
 #define MATTX_PUMP_STALL_MS            30000    // no page could be sent for this long: the pump gives up
 static struct workqueue_struct *mig_out_wq;
 static DECLARE_COMPLETION(mig_out_ready);
+// 0153: which forward migration the target may still cancel. The mutex makes "cancel" and "registered as exported"
+// exclude each other: a cancel either stops the migration in flight or undoes the registration, never neither.
+static DEFINE_MUTEX(mig_out_abort_lock);
+static pid_t mig_out_pid;
+static bool mig_out_aborted;
 static bool mig_out_inflight;   // a blueprint was sent and the migration is not finished (or dropped) yet
 static bool mig_out_stopping;
 
@@ -2418,6 +2423,9 @@ static void mattx_do_capture_and_send_state(struct task_struct *task, int target
     if (cluster_map[target_node]) {
         int send_ret;
         mattx_dbg("[MIGRATE] Sending blueprint to Node %d. Waiting for READY signal...\n", target_node);
+        mutex_lock(&mig_out_abort_lock);        // 0153
+        mig_out_pid = task->pid;
+        mutex_unlock(&mig_out_abort_lock);
         mig_out_inflight = true;
         send_ret = mattx_comm_send(cluster_map[target_node], MATTX_MSG_MIGRATE_REQ, req, actual_payload_size);
         if (send_ret < 0) {
@@ -2931,6 +2939,10 @@ int mattx_send_vma_data(void) {
                 abort_why = "the link to the target is gone (or the module is unloading)";
                 goto pump_abort;
             }
+            if (unlikely(!is_returning && READ_ONCE(mig_out_aborted))) {                          // 0153
+                abort_why = "the target cancelled the migration";
+                goto pump_abort;
+            }
             if (unlikely(time_after(jiffies, last_progress + msecs_to_jiffies(MATTX_PUMP_STALL_MS)))) {
                 abort_why = "no page could be sent for 30 s (the target does not take data)";
                 goto pump_abort;
@@ -3015,11 +3027,20 @@ int mattx_send_vma_data(void) {
         send_sig(SIGKILL, migrating_task, 0);
 
     } else {
+        // 0153: registered BEFORE DONE goes out, so that a quick cancel finds the entry
+        mutex_lock(&mig_out_abort_lock);
+        if (mig_out_aborted) {
+            mutex_unlock(&mig_out_abort_lock);
+            abort_why = "the target cancelled the migration";
+            goto pump_abort;
+        }
+        add_export_process(migrating_task->pid, migrating_target_node);
+        mig_out_pid = 0;
+        mutex_unlock(&mig_out_abort_lock);
+        mattx_dbg("[REGISTRY] PID %d registered as Exported to Node %d.\n", migrating_task->pid, migrating_target_node);
+
         mattx_dbg("[MIGRATE] Data pipeline complete. Sending DONE signal.\n");
         mattx_comm_send(cluster_map[migrating_target_node], MATTX_MSG_MIGRATE_DONE, NULL, 0);
-        
-        add_export_process(migrating_task->pid, migrating_target_node);
-        mattx_dbg("[REGISTRY] PID %d registered as Exported to Node %d.\n", migrating_task->pid, migrating_target_node);
     }
     
     // 0057: migrating_task / local_migration_req are released by the migration worker (mig_out_free_state())
@@ -3077,6 +3098,10 @@ static void mig_out_fn(struct work_struct *work) {
     if (!READ_ONCE(mig_out_stopping)) {
         reinit_completion(&mig_out_ready);
         mig_out_inflight = false;
+        mutex_lock(&mig_out_abort_lock);                    // 0153
+        mig_out_pid = 0;
+        mig_out_aborted = false;
+        mutex_unlock(&mig_out_abort_lock);
         WRITE_ONCE(mattx_moving_tgid, m->task->tgid);       // 0095
         if (m->ret)
             mattx_do_capture_and_return_state(m->task, m->orig_pid, m->target);
@@ -3093,6 +3118,9 @@ static void mig_out_fn(struct work_struct *work) {
         } else if (READ_ONCE(mig_out_stopping)) {
             mig_out_inflight = false;
             mig_out_drop(m, "module is unloading");
+        } else if (!m->ret && READ_ONCE(mig_out_aborted)) {  // 0153
+            mig_out_inflight = false;
+            mig_out_drop(m, "the target cancelled it");
         } else {
             mattx_dbg("[MIGRATE] READY of Node %d received: the migration worker runs the data pump (the receiver thread stays free)\n", m->target);
             if (mattx_send_vma_data() < 0) {
@@ -3103,6 +3131,9 @@ static void mig_out_fn(struct work_struct *work) {
                 mig_out_free_state();
             }
         }
+        mutex_lock(&mig_out_abort_lock);                    // 0153
+        mig_out_pid = 0;
+        mutex_unlock(&mig_out_abort_lock);
         WRITE_ONCE(mattx_moving_tgid, 0);                   // 0095
     }
     put_task_struct(m->task);
@@ -3276,6 +3307,55 @@ void mattx_trigger_recall(pid_t orig_pid) {
     mattx_comm_send(cluster_map[target_node], MATTX_MSG_RECALL_REQ, &req, sizeof(req));
 }
 
+/*
+ * 0153: the target could not complete a migration. It has not run anything, the process here is only frozen. Accepted
+ * from the target of that migration only.
+ */
+static void handle_migrate_abort(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
+    struct mattx_migrate_abort *msg = payload;
+    struct task_struct *task, *t;
+    bool exported = false;
+    int i;
+
+    if (!payload || hdr->length < sizeof(*msg))
+        return;
+    msg->why[sizeof(msg->why) - 1] = '\0';
+
+    mutex_lock(&mig_out_abort_lock);
+    if (mig_out_pid && mig_out_pid == msg->orig_pid && (int)hdr->sender_id == READ_ONCE(migrating_target_node)) {
+        printk(KERN_ERR "MattX:[MIGRATE] Node %u cancelled the migration of PID %u: %s.\n",
+               hdr->sender_id, msg->orig_pid, msg->why);
+        mig_out_aborted = true;                 // the migration worker drops it and wakes the process
+        complete(&mig_out_ready);
+        mutex_unlock(&mig_out_abort_lock);
+        return;
+    }
+    mutex_unlock(&mig_out_abort_lock);
+
+    // everything was sent already: undo the export
+    spin_lock(&export_lock);
+    for (i = 0; i < export_count; i++) {
+        if (export_registry[i].orig_pid == msg->orig_pid && export_registry[i].target_node == (int)hdr->sender_id) {
+            remove_export_process(i);
+            exported = true;
+            break;
+        }
+    }
+    spin_unlock(&export_lock);
+    if (!exported)
+        return;                                 // dropped already (no READY in time)
+
+    rcu_read_lock();
+    task = pid_task(find_vpid(msg->orig_pid), PIDTYPE_PID);
+    if (task) {
+        printk(KERN_ERR "MattX:[MIGRATE] Node %u cancelled the migration of PID %u: %s. Waking PID %u (and its gang) back up.\n",
+               hdr->sender_id, msg->orig_pid, msg->why, msg->orig_pid);
+        for_each_thread(task, t)
+            mattx_wake(t);
+    }
+    rcu_read_unlock();
+}
+
 static void handle_ready_for_data(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     mattx_dbg("[EXPORT] Received READY signal from Node %u.\n", hdr->sender_id);
     // 0057: the receiver thread never pumps pages: it hands READY to the migration worker, which owns the migration
@@ -3390,6 +3470,7 @@ void mattx_migr_init_handlers(void) {
     mattx_resolve_hidden_symbols();
 
     mattx_register_handler(MATTX_MSG_READY_FOR_DATA, handle_ready_for_data);
+    mattx_register_handler(MATTX_MSG_MIGRATE_ABORT, handle_migrate_abort);   // 0153
     mattx_recall_wq = alloc_ordered_workqueue("mattx_recall", 0);
     mattx_register_handler(MATTX_MSG_RECALL_REQ, handle_recall_req_queue);
     mattx_dbg(" [EXPORT] Network handlers registered.\n");

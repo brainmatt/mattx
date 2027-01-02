@@ -229,6 +229,9 @@ static int mattx_nl_cmd_hijack_me(struct sk_buff *skb, struct genl_info *info) {
                stub_pid, pending_migration->uid);
         mattx_dbg("[IMPORT] 0065: stub PID %u is not UID %u GID %u yet (stale mattx-stub or setresuid failed)\n",
                   stub_pid, pending_migration->uid, pending_migration->gid);
+        // 0153: only when the stub itself says so: any other process must not be able to cancel the migration
+        if (task_tgid(current) == task_tgid(stub_task))
+            mattx_import_abort("the stub could not take on the identity of the process");
         put_task_struct(stub_task);
         return -EPERM;
     }
