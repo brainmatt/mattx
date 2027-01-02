@@ -109,17 +109,26 @@ mattx_alloc_file_clone_fn real_alloc_file_clone = NULL;
 mattx_do_ftruncate_fn real_do_ftruncate = NULL;
 
 
+/*
+ * 0158: every proxied system call sleeps in a task_work of the calling thread, and the migration freeze and the
+ * transplant use it too. There is no other way any more, so without it the module does not load. Called first in
+ * mattx_init(), before anything is registered.
+ */
+int mattx_resolve_task_work_add(void) {
+    struct kprobe kp = { .symbol_name = "task_work_add" };
+    int rc = register_kprobe(&kp);
+
+    if (rc) {
+        printk(KERN_ERR "MattX: cannot find task_work_add() in this kernel (kprobe error %d): the module is NOT loaded.\n", rc);
+        return -ENOENT;
+    }
+    real_task_work_add = (mattx_task_work_add_fn)kp.addr;
+    unregister_kprobe(&kp);
+    return 0;
+}
+
 static void mattx_resolve_hidden_symbols(void) {
     struct kprobe kp; // Only ONE struct on the stack!
-
-    // 1. task_work_add
-    memset(&kp, 0, sizeof(kp));
-    kp.symbol_name = "task_work_add";
-    if (register_kprobe(&kp) == 0) {
-        real_task_work_add = (mattx_task_work_add_fn)kp.addr;
-        unregister_kprobe(&kp);
-        // mattx_dbg("[MIGR] Hacker Magic: Resolved task_work_add at %p\n", real_task_work_add);
-    }
 
     // 0118: directory descriptors
     memset(&kp, 0, sizeof(kp));
@@ -834,11 +843,6 @@ static bool mattx_task_in_group_stop(struct task_struct *task)
 static void __mattx_freeze_task(struct task_struct *task, bool gang_member) {
     struct mattx_drain_ctx ctx;
     int ret;
-
-    while (is_rpc_pending(task->pid)) {
-        printk_once(KERN_INFO "MattX:[DRAIN] Waiting for RPC Wormhole to close for PID %d...\n", task->pid);
-        msleep(50);
-    }
 
     // The SIGCONT RICOCHET: the Mother is frozen first and its SIGSTOP stops the WHOLE gang. Waking a thread that is
     // stopped like that (the SIGCONT below, to let it run its drain callback) wakes the whole thread group, the frozen

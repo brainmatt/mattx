@@ -348,6 +348,10 @@ EXPORT_SYMBOL(mattx_get_active_nodes);
 static int __init mattx_init(void) { 
     int rc;
 
+    // 0158
+    rc = mattx_resolve_task_work_add();
+    if (rc) return rc;
+
     // 3. Proceed with normal initialization
     rc = genl_register_family(&mattx_genl_family);
     if (rc) return rc;

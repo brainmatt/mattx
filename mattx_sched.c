@@ -306,8 +306,6 @@ restart_guest_loop:
                 // -1: unknown (the kprobe saw nothing and the zombie is gone): the Deputy then gets SIGKILL
                 int dead_status = guest_registry[i].exit_status_valid ? guest_registry[i].exit_status : -1;
                 if (zombie_status != -1) dead_status = zombie_status;
-                void *buf1 = guest_registry[i].rpc_read_buf;
-                void *buf2 = guest_registry[i].rpc_statx_buf;
                 bool is_migrating = guest_registry[i].is_migrating; 
                 bool recall_committed = guest_registry[i].recall_committed;     // 0036c
                 
@@ -331,9 +329,6 @@ restart_guest_loop:
                 }
                 kfree(dead_maps);
 
-                if (buf1) kfree(buf1);
-                if (buf2) kfree(buf2);
-                
                 // --- THE RECALL SHIELD ---
                 // 0036c: a Surrogate that died in the middle of a recall BEFORE its blueprint was on its way home did not
                 // return anything: the Deputy is still stopped and needs its funeral, like after any other death.

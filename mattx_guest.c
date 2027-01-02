@@ -590,13 +590,6 @@ void add_guest_process(pid_t local_pid, u32 orig_pid, int home_node) {
         guest_registry[guest_count].own_count = 0;
         guest_registry[guest_count].file_ranges = NULL;     // 0115: recorded by mattx_guest_record_file_maps()
         guest_registry[guest_count].file_range_count = 0;
-        guest_registry[guest_count].rpc_wq = NULL;
-        guest_registry[guest_count].rpc_done = false;
-        guest_registry[guest_count].rpc_read_buf = NULL;
-        guest_registry[guest_count].rpc_read_bytes = 0;
-        guest_registry[guest_count].rpc_lseek_res = 0;
-        guest_registry[guest_count].rpc_statx_buf = NULL;
-        guest_registry[guest_count].rpc_fsync_res = 0;
 
         // Init DSM Map ---
         guest_registry[guest_count].dsm_count = 0;
@@ -859,25 +852,16 @@ static void handle_kill_surrogate(struct mattx_link *link, struct mattx_header *
         struct mattx_process_exit *kill_msg = (struct mattx_process_exit *)payload;
         pid_t local_stub_pid = -1;
         int i;
-        void *buf1 = NULL;
-        void *buf2 = NULL;
 
         spin_lock(&guest_lock);
         for (i = 0; i < guest_count; i++) {
             if (guest_registry[i].orig_pid == kill_msg->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
                 local_stub_pid = guest_registry[i].local_pid;
-                // Extract the buffers to prevent memory leaks!
-                buf1 = guest_registry[i].rpc_read_buf;
-                buf2 = guest_registry[i].rpc_statx_buf;
                 remove_guest_process(i);
                 break;
             }
         }
         spin_unlock(&guest_lock); // DROP THE LOCK!
-
-        // Safely free the memory outside the spinlock!
-        if (buf1) kfree(buf1);
-        if (buf2) kfree(buf2);
 
         if (local_stub_pid != -1) {
             struct task_struct *surrogate = NULL;
@@ -893,20 +877,6 @@ static void handle_kill_surrogate(struct mattx_link *link, struct mattx_header *
             }
         }
     }
-}
-
-bool is_rpc_pending(pid_t pid) {
-    bool pending = false;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == pid) {
-            // If rpc_wq is not NULL, the process is currently waiting for Node 1!
-            pending = (guest_registry[i].rpc_wq != NULL);
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
-    return pending;
 }
 
 void mattx_guest_init_handlers(void) {

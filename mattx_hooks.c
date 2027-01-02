@@ -50,784 +50,6 @@ static struct kretprobe openat_kprobe;
 
 
 
-static void mattx_rpc_worker(struct work_struct *work) {
-    struct mattx_rpc_work *rpc = container_of(work, struct mattx_rpc_work, work);
-    int i;
-    int remote_fd = -1;
-    
-    if (rpc->is_unlink) {
-        struct mattx_sys_unlink_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.req_id = 0; // 0 means this is a Kprobe request, not a VFS request!
-        strscpy_pad(req.path, rpc->filename, sizeof(req.path));
-
-        mattx_dbg("[RPC] Worker started for PID %d. Sending UNLINK_REQ to Node %d...\n", rpc->local_pid, rpc->home_node);
-        if (cluster_map[rpc->home_node]) {
-            mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_UNLINK_REQ, &req, sizeof(req));
-        }        
-    } else if (rpc->is_socket) {
-        struct mattx_sys_socket_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.domain = rpc->domain;
-        req.type = rpc->type;
-        req.protocol = rpc->protocol;
-
-        mattx_dbg("[RPC] Worker started for PID %d. Sending SOCKET_REQ to Node %d...\n", rpc->local_pid, rpc->home_node);
-        if (cluster_map[rpc->home_node]) {
-            mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_SOCKET_REQ, &req, sizeof(req));
-        }
-
-
-    // EPOLL_CTL WORKER ---
-    } else if (rpc->is_epoll_ctl) {
-        struct mattx_sys_epoll_ctl_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.epfd = rpc->remote_fd;
-        req.op = rpc->epoll_op;
-        req.fd = rpc->new_local_fd;
-
-        if (rpc->epoll_op == EPOLL_CTL_ADD || rpc->epoll_op == EPOLL_CTL_MOD) {
-            struct task_struct *s = NULL;
-            rcu_read_lock();
-            s = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID);
-            if (s) get_task_struct(s);
-            rcu_read_unlock();
-
-            if (s) {
-                if (access_process_vm(s, (unsigned long)rpc->epoll_events_ptr, &req.event, sizeof(struct epoll_event), FOLL_FORCE) != sizeof(struct epoll_event)) {
-                    mattx_dbg("[RPC] Warning: Failed to read epoll_event from Surrogate!\n");
-                }
-                put_task_struct(s);
-            }
-        }
-
-        if (cluster_map[rpc->home_node]) {
-            mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_EPOLL_CTL_REQ, &req, sizeof(req));
-        }
-
-    // EPOLL_WAIT WORKER ---
-    } else if (rpc->is_epoll_wait) {
-        struct mattx_sys_epoll_wait_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.epfd = rpc->remote_fd;
-        req.maxevents = rpc->epoll_maxevents;
-        req.timeout = rpc->timeout_ms;
-
-        if (cluster_map[rpc->home_node]) {
-            mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_EPOLL_WAIT_REQ, &req, sizeof(req));
-        }
-
-    } else if (rpc->is_connect) {
-        struct mattx_sys_connect_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.fd = rpc->remote_fd;
-        req.addrlen = rpc->addrlen;
-        memcpy(&req.addr, &rpc->addr, rpc->addrlen);
-
-        mattx_dbg("[RPC] Worker started for PID %d. Sending CONNECT_REQ to Node %d...\n", rpc->local_pid, rpc->home_node);
-        if (cluster_map[rpc->home_node]) {
-            mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_CONNECT_REQ, &req, sizeof(req));
-        }
-    } else if (rpc->is_bind) {
-        struct mattx_sys_bind_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.fd = rpc->remote_fd;
-        req.addrlen = rpc->addrlen;
-        memcpy(&req.addr, &rpc->addr, rpc->addrlen);
-
-        mattx_dbg("[RPC] Worker started for PID %d. Sending BIND_REQ to Node %d...\n", rpc->local_pid, rpc->home_node);
-        if (cluster_map[rpc->home_node]) {
-            mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_BIND_REQ, &req, sizeof(req));
-        }
-    } else if (rpc->is_listen) {
-        struct mattx_sys_listen_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.fd = rpc->remote_fd;
-        req.backlog = rpc->backlog;
-
-        mattx_dbg("[RPC] Worker started for PID %d. Sending LISTEN_REQ to Node %d...\n", rpc->local_pid, rpc->home_node);
-        if (cluster_map[rpc->home_node]) {
-            mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_LISTEN_REQ, &req, sizeof(req));
-        }
-
-    // SENDTO WORKER ---
-    } else if (rpc->is_sendto) {
-        size_t to_send = min_t(size_t, rpc->len, 4096);
-        size_t payload_size = sizeof(struct mattx_sys_send_req) + to_send;
-        void *payload_buf = kzalloc(payload_size, GFP_KERNEL);   // zeroed: req_id 0 = legacy request
-        
-        if (payload_buf) {
-            struct mattx_sys_send_req *req = (struct mattx_sys_send_req *)payload_buf;
-            req->orig_pid = rpc->orig_pid;
-            req->fd = rpc->remote_fd;
-            req->flags = rpc->flags;
-            req->len = to_send;
-            
-            // FIX: Use access_process_vm to read Surrogate memory from the Kworker!
-            struct task_struct *s = NULL;
-            rcu_read_lock();
-            s = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID);
-            if (s) get_task_struct(s);
-            rcu_read_unlock();
-            
-            if (s) {
-                if (access_process_vm(s, (unsigned long)rpc->buff, req->data, to_send, FOLL_FORCE) == to_send) {
-                    mattx_dbg("[RPC] Worker sending SEND_REQ to Node %d...\n", rpc->home_node);
-                    if (cluster_map[rpc->home_node]) {
-                        mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_SEND_REQ, payload_buf, payload_size);
-                    }
-                }
-                put_task_struct(s);
-            }
-            kfree(payload_buf);
-        }
-    // RECVFROM WORKER ---
-    } else if (rpc->is_recvfrom) {
-        struct mattx_sys_recv_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.fd = rpc->remote_fd;
-        req.flags = rpc->flags;
-        req.size = min_t(size_t, rpc->size, 4096);
-        
-        mattx_dbg("[RPC] Worker sending RECV_REQ to Node %d...\n", rpc->home_node);
-        if (cluster_map[rpc->home_node]) {
-            mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_RECV_REQ, &req, sizeof(req));
-        }
-
-    } else if (rpc->is_accept) {
-        struct mattx_sys_accept_req req;
-        memset(&req, 0, sizeof(req));
-        req.orig_pid = rpc->orig_pid;
-        req.fd = rpc->remote_fd;
-        req.flags = rpc->flags;
-
-        mattx_dbg("[RPC] Worker started for PID %d. Sending ACCEPT_REQ to Node %d...\n", rpc->local_pid, rpc->home_node);
-        if (cluster_map[rpc->home_node]) {
-            mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_ACCEPT_REQ, &req, sizeof(req));
-        }
-
-
-    // SENDMSG WORKER ---
-    } else if (rpc->is_sendmsg) {
-        struct user_msghdr msg; 
-        struct task_struct *s = NULL; rcu_read_lock(); s = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID); if (s) get_task_struct(s); rcu_read_unlock();
-        
-        mattx_dbg("[MSG_DEBUG] Starting SENDMSG flattening for PID %d\n", rpc->local_pid);
-        
-        if (s) {
-            if (access_process_vm(s, (unsigned long)rpc->msg_ptr, &msg, sizeof(msg), FOLL_FORCE) == sizeof(msg)) {
-                mattx_dbg("[MSG_DEBUG] Successfully read user_msghdr. iovlen: %zu\n", (size_t)msg.msg_iovlen);
-                
-                struct iovec *iovs = kmalloc_array(msg.msg_iovlen, sizeof(struct iovec), GFP_KERNEL);
-                if (iovs) {
-                    if (access_process_vm(s, (unsigned long)msg.msg_iov, iovs, msg.msg_iovlen * sizeof(struct iovec), FOLL_FORCE) > 0) {
-                        mattx_dbg("[MSG_DEBUG] Successfully read iovec array.\n");
-                        
-                        size_t total_len = 0;
-                        for (int i = 0; i < msg.msg_iovlen; i++) total_len += iovs[i].iov_len;
-                        size_t to_send = min_t(size_t, total_len, 4096);
-                        mattx_dbg("[MSG_DEBUG] Total data length to send: %zu (capped at %zu)\n", total_len, to_send);
-                        
-                        size_t req_size = sizeof(struct mattx_sys_sendmsg_req) + to_send;
-                        struct mattx_sys_sendmsg_req *req = kzalloc(req_size, GFP_KERNEL);
-                        if (req) {
-                            req->orig_pid = rpc->orig_pid; req->fd = rpc->remote_fd; req->flags = rpc->flags;
-                            
-                            if (msg.msg_name && msg.msg_namelen > 0) {
-                                if (access_process_vm(s, (unsigned long)msg.msg_name, &req->addr, msg.msg_namelen, FOLL_FORCE) == msg.msg_namelen) {
-                                    req->addrlen = msg.msg_namelen;
-                                    mattx_dbg("[MSG_DEBUG] Successfully read msg_name (addrlen: %d)\n", req->addrlen);
-                                } else {
-                                    mattx_dbg("[MSG_DEBUG] ERROR: Failed to read msg_name!\n");
-                                }
-                            }
-                            
-                            size_t copied = 0;
-                            for (int i = 0; i < msg.msg_iovlen && copied < to_send; i++) {
-                                size_t chunk = min_t(size_t, iovs[i].iov_len, to_send - copied);
-                                if (access_process_vm(s, (unsigned long)iovs[i].iov_base, req->data + copied, chunk, FOLL_FORCE) != chunk) {
-                                    mattx_dbg("[MSG_DEBUG] ERROR: Failed to read iov_base at index %d!\n", i);
-                                }
-                                copied += chunk;
-                            }
-                            req->datalen = copied;
-                            mattx_dbg("[MSG_DEBUG] Flattened %zu bytes of data. Sending RPC...\n", copied);
-                            
-                            if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_SENDMSG_REQ, req, req_size);
-                            kfree(req);
-                        } else { mattx_dbg("[MSG_DEBUG] ERROR: Failed to allocate SENDMSG_REQ!\n"); }
-                    } else { mattx_dbg("[MSG_DEBUG] ERROR: Failed to read iovec array from 0x%lx!\n", (unsigned long)msg.msg_iov); }
-                    kfree(iovs);
-                } else { mattx_dbg("[MSG_DEBUG] ERROR: Failed to allocate iovs array!\n"); }
-            } else { mattx_dbg("[MSG_DEBUG] ERROR: Failed to read user_msghdr from 0x%lx!\n", (unsigned long)rpc->msg_ptr); }
-            put_task_struct(s);
-        } else { mattx_dbg("[MSG_DEBUG] ERROR: Surrogate task not found!\n"); }
-
-    // RECVMSG WORKER ---
-    } else if (rpc->is_recvmsg) {
-        struct user_msghdr msg; 
-        struct task_struct *s = NULL; rcu_read_lock(); s = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID); if (s) get_task_struct(s); rcu_read_unlock();
-        
-        mattx_dbg("[MSG_DEBUG] Starting RECVMSG flattening for PID %d\n", rpc->local_pid);
-
-        if (s) {
-            if (access_process_vm(s, (unsigned long)rpc->msg_ptr, &msg, sizeof(msg), FOLL_FORCE) == sizeof(msg)) {
-                struct iovec *iovs = kmalloc_array(msg.msg_iovlen, sizeof(struct iovec), GFP_KERNEL);
-                if (iovs) {
-                    if (access_process_vm(s, (unsigned long)msg.msg_iov, iovs, msg.msg_iovlen * sizeof(struct iovec), FOLL_FORCE) > 0) {
-                        size_t total_len = 0;
-                        for (int i = 0; i < msg.msg_iovlen; i++) total_len += iovs[i].iov_len;
-                        
-                        mattx_dbg("[MSG_DEBUG] RECVMSG expects up to %zu bytes across %zu iovecs.\n", total_len, (size_t)msg.msg_iovlen);
-
-                        struct mattx_sys_recvmsg_req req;
-                        memset(&req, 0, sizeof(req));
-                        req.orig_pid = rpc->orig_pid; req.fd = rpc->remote_fd; req.flags = rpc->flags;
-                        req.addrlen = msg.msg_namelen;
-                        req.datalen = min_t(size_t, total_len, 4096);
-                        
-                        mattx_dbg("[MSG_DEBUG] Sending RECVMSG_REQ to Node %d...\n", rpc->home_node);
-                        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_RECVMSG_REQ, &req, sizeof(req));
-                    } else { mattx_dbg("[MSG_DEBUG] ERROR: Failed to read RECVMSG iovec array!\n"); }
-                    kfree(iovs);
-                }
-            } else { mattx_dbg("[MSG_DEBUG] ERROR: Failed to read RECVMSG user_msghdr!\n"); }
-            put_task_struct(s);
-        }
-
-
-    } else if (rpc->is_pipe2) {
-        struct mattx_sys_pipe2_req req = { .orig_pid = rpc->orig_pid, .flags = rpc->pipe2_flags, .req_id = 0 };   // 0066: req_id 0 = legacy
-        if (cluster_map[rpc->home_node]) mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_PIPE2_REQ, &req, sizeof(req));
-
-    // --- DSM WORKERS ---
-
-
-
-    // OPEN WORKER (DEFAULT FALLBACK)
-    } else {
-        size_t plen = strnlen(rpc->filename, sizeof(rpc->filename) - 1) + 1;     // incl. the NUL (255 bytes at most here)
-        struct mattx_sys_open_req *req = kzalloc(sizeof(*req) + plen, GFP_KERNEL);
-
-        if (!req) {
-            printk(KERN_ERR "MattX:[RPC] OPEN_REQ (legacy) of PID %u: out of memory\n", rpc->orig_pid);
-        } else {
-            req->orig_pid = rpc->orig_pid;
-            req->dirfd = AT_FDCWD;
-            req->pathlen = plen;
-            memcpy(req->filename, rpc->filename, plen - 1);
-            req->flags = rpc->flags;
-            req->mode = rpc->mode;
-
-            mattx_dbg("[RPC] Worker started for PID %d. Sending OPEN_REQ to Node %d...\n", rpc->local_pid, rpc->home_node);
-            if (cluster_map[rpc->home_node]) {
-                mattx_comm_send(cluster_map[rpc->home_node], MATTX_MSG_SYS_OPEN_REQ, req, sizeof(*req) + plen);
-            }
-            kfree(req);
-        }
-    }
-
-
-    // The Ghost Exorcist
-    bool done = false;
-    bool is_alive = true; // Track if our Surrogate still exists!
-    bool aborted = false; // Track if we were interrupted by a Migration!
-
-    while (!done && is_alive) {
-        msleep(100);
-        
-        bool found = false;
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                found = true;
-                done = guest_registry[i].rpc_done;
-                if (done) remote_fd = guest_registry[i].rpc_remote_fd;
-                
-                // --- THE TIME MACHINE FIX ---
-                // If a Return Migration was triggered, we MUST abort the RPC!
-                if (guest_registry[i].is_migrating) {
-                    aborted = true;
-                    done = true;
-                    guest_registry[i].rpc_done = true; // Clear the pending flag!
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
-        
-        // If we looped through the whole registry and didn't find our PID,
-        // it means the Assassin killed it during a migration!
-        if (!found) {
-            is_alive = false;
-        }
-    }
-
-    // If the Surrogate was assassinated, we just quietly exit and free our memory!
-    if (!is_alive) {
-        mattx_dbg("[RPC] Surrogate %d disappeared! Kworker aborting cleanly.\n", rpc->local_pid);
-        kfree(rpc);
-        return; 
-    }
-
-    struct task_struct *surrogate = NULL;
-    rcu_read_lock();
-    surrogate = pid_task(find_vpid(rpc->local_pid), PIDTYPE_PID);
-    if (surrogate) get_task_struct(surrogate);
-    rcu_read_unlock();
-
-    if (surrogate) {
-        // --- THE QUANTUM RACE CONDITION FIX (V2: With Dead-Task Protection) ---
-        int wait_loops = 0;
-        bool is_stopped = false;
-        
-        while (1) {
-            if (task_is_stopped_or_traced(surrogate)) {
-                is_stopped = true;
-                break;
-            }
-            // If the task is exiting, or its stack was already freed, ABORT!
-            if ((surrogate->flags & PF_EXITING) || !surrogate->stack) {
-                mattx_dbg("[RPC] Surrogate %d is exiting or dead. Aborting illusion.\n", rpc->local_pid);
-                break;
-            }
-            msleep(1); // Sleep 1 millisecond
-            wait_loops++;
-            if (wait_loops > 2000) {
-                mattx_dbg("[RPC] WARNING: Surrogate %d took too long to stop!\n", rpc->local_pid);
-                break; // 2 second timeout
-            }
-        }
-        
-        // ONLY apply the illusion if the task is safely stopped and has a stack!
-        if (is_stopped && surrogate->stack) {
-            
-            // If we aborted due to migration, inject -EINTR and skip the rest!
-            if (aborted) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                if (regs) regs->ax = -EINTR; // Interrupted System Call
-                mattx_dbg("[RPC] Migration initiated! Aborted RPC for Surrogate %d\n", rpc->local_pid);
-
-            // NOW it is safe to apply the Illusion!
-            // --- Group ALL FD-Operating Syscalls together! ---
-            } else if (rpc->is_unlink || rpc->is_connect || rpc->is_bind || rpc->is_listen || rpc->is_sendto) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -1;
-                bool success = false;
-
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        // We reused rpc_fsync_res to store the generic integer reply from VM1
-                        error = guest_registry[i].rpc_fsync_res; 
-                        success = true;
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                if (success) {
-                    // Shove the return code (e.g., 0) directly into RAX! No Fake FDs allocated!
-                    regs->ax = error;
-                    mattx_dbg("[RPC] Illusion Complete! Networking syscall returned %d to Surrogate %d\n", error, rpc->local_pid);
-                } else {
-                    regs->ax = -EBADF;
-                }
-
-            // RECVFROM AWAKENING ---
-            } else if (rpc->is_recvfrom) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                ssize_t ret_bytes = -1;
-                void *read_buf = NULL;
-
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        ret_bytes = guest_registry[i].rpc_read_bytes;
-                        read_buf = guest_registry[i].rpc_read_buf;
-                        guest_registry[i].rpc_read_buf = NULL;
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                if (ret_bytes > 0 && read_buf) {
-                    // FIX: Use access_process_vm!
-                    if (access_process_vm(surrogate, (unsigned long)rpc->buff, read_buf, ret_bytes, FOLL_WRITE | FOLL_FORCE) != ret_bytes) {
-                        ret_bytes = -EFAULT;
-                    }
-                }
-                
-                if (read_buf) kfree(read_buf);
-                
-                if (regs) {
-                    regs->ax = ret_bytes;
-                    mattx_dbg("[RPC] Illusion Complete! recvfrom returned %zd\n", ret_bytes);
-                }
-
-            // ACCEPT AWAKENING
-            } else if (rpc->is_accept) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int local_fd = -1;
-                
-                // If remote_fd is >= 0, VM1 successfully accepted a connection!
-                if (remote_fd >= 0) {
-                    struct mattx_fake_fd_info *fd_info = kmalloc(sizeof(*fd_info), GFP_KERNEL);
-                    if (fd_info) {
-                        fd_info->home_node = rpc->home_node;
-                        fd_info->orig_pid = rpc->orig_pid;
-                        fd_info->remote_fd = remote_fd;
-                        
-                        struct file *fake_file = anon_inode_getfile("mattx_vfs_proxy", &mattx_fops, fd_info, O_RDWR);
-                        mattx_proxy_allow_positional(fake_file);
-                        
-                        if (!IS_ERR(fake_file) && surrogate->files) {
-                            spin_lock(&surrogate->files->file_lock);
-                            struct fdtable *fdt = files_fdtable(surrogate->files);
-                            for (int j = 3; j < fdt->max_fds; j++) {
-                                if (!rcu_dereference_raw(fdt->fd[j])) {
-                                    rcu_assign_pointer(fdt->fd[j], fake_file);
-                                    __set_bit(j, fdt->open_fds);
-                                    if (rpc->flags & O_CLOEXEC) __set_bit(j, fdt->close_on_exec);   // 0055: legacy accept4(SOCK_CLOEXEC)
-                                    else __clear_bit(j, fdt->close_on_exec);
-                                    local_fd = j;
-                                    break;
-                                }
-                            }
-                            spin_unlock(&surrogate->files->file_lock);
-                            
-                            if (local_fd >= 0) {
-                                regs->ax = local_fd; // Return the new Local FD!
-
-                                // Copy the client's IP address back to user-space if requested
-                                if (rpc->buff && rpc->size) {
-                                    int __user *ulen = (int __user *)rpc->size;
-                                    int len, g_idx;
-                                    void *addr_buf = NULL;
-                                    int addr_len = 0;
-
-                                    spin_lock(&guest_lock);
-                                    for (g_idx = 0; g_idx < guest_count; g_idx++) {
-                                        if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[g_idx].local_pid)) {
-                                            addr_len = guest_registry[g_idx].rpc_fsync_res;
-                                            addr_buf = guest_registry[g_idx].rpc_read_buf;
-                                            guest_registry[g_idx].rpc_read_buf = NULL; 
-                                            break;
-                                        }
-                                    }
-                                    spin_unlock(&guest_lock);
-
-                                    // Ensure addr_len is > 0 before copying!
-                                    if (addr_buf && addr_len > 0 && get_user(len, ulen) == 0) {
-                                        len = min_t(int, len, addr_len);
-                                        if (copy_to_user(rpc->buff, addr_buf, len)) {
-                                            printk(KERN_WARNING "MattX:[RPC] Failed to copy sockaddr to user!\n");
-                                        } else {
-                                            put_user(len, ulen); 
-                                        }
-                                    }
-                                    if (addr_buf) kfree(addr_buf);
-                                }
-
-                                mattx_dbg("[RPC] Illusion Complete! Mapped New Remote FD %d to Local FD %d\n", remote_fd, local_fd);
-                            } else {
-                                fput(fake_file);
-                                regs->ax = -EMFILE;
-                            }
-                        } else {
-                            kfree(fd_info);
-                            regs->ax = -ENFILE;
-                        }
-                    }
-                } else {
-                    // VM1 returned an error (e.g., -EAGAIN for non-blocking sockets)
-                    regs->ax = remote_fd; 
-                }            
-
-
-
-
-            // --- EPOLL_CTL AWAKENING ---
-            } else if (rpc->is_epoll_ctl) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR; // Default to clean interruption!
-
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) {
-                            error = guest_registry[i].rpc_fsync_res; 
-                        }
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                // Inject the result back into the Surrogate's Brain!
-                if (regs) regs->ax = error;
-
-            // --- EPOLL_WAIT AWAKENING ---
-            } else if (rpc->is_epoll_wait) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int retval = -EINTR; // Default to clean interruption!
-                void *read_buf = NULL;
-
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) {
-                            retval = guest_registry[i].rpc_fsync_res; 
-                            read_buf = guest_registry[i].rpc_read_buf; 
-                        }
-                        guest_registry[i].rpc_read_buf = NULL;
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                if (retval > 0 && read_buf) {
-                    size_t copy_size = retval * sizeof(struct epoll_event);
-                    // Safely inject the events into user-space memory!
-                    if (access_process_vm(surrogate, (unsigned long)rpc->epoll_events_ptr, read_buf, copy_size, FOLL_WRITE | FOLL_FORCE) != copy_size) {
-                        retval = -EFAULT;
-                    }
-                }
-                
-                if (read_buf) kfree(read_buf);
-                
-                // Inject the result back into the Surrogate's Brain!
-                if (regs) regs->ax = retval;
-
-            // --- SENDMSG AWAKENING ---
-            } else if (rpc->is_sendmsg) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int error = -EINTR;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) error = guest_registry[i].rpc_fsync_res; 
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-                if (regs) regs->ax = error;
-
-            // --- RECVMSG AWAKENING ---
-            } else if (rpc->is_recvmsg) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int retval = -EINTR;
-                void *read_buf = NULL;
-                struct sockaddr_storage addr;
-                int addrlen = 0;
-
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) {
-                            retval = guest_registry[i].rpc_fsync_res; 
-                            read_buf = guest_registry[i].rpc_read_buf; 
-                            if (read_buf && retval > 0) {
-                                // Extract the sockaddr from the end of the buffer!
-                                memcpy(&addr, (char *)read_buf + retval, sizeof(struct sockaddr_storage));
-                                memcpy(&addrlen, (char *)read_buf + retval + sizeof(struct sockaddr_storage), sizeof(int));
-                            }
-                        }
-                        guest_registry[i].rpc_read_buf = NULL;
-                        break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                if (retval > 0 && read_buf) {
-                    // --- FIXED: Use user_msghdr to match the user-space layout! ---
-                    struct user_msghdr msg; 
-                    if (access_process_vm(surrogate, (unsigned long)rpc->msg_ptr, &msg, sizeof(msg), FOLL_FORCE) == sizeof(msg)) {
-                        
-                        // Un-flatten the data back into the iovecs!
-                        struct iovec *iovs = kmalloc_array(msg.msg_iovlen, sizeof(struct iovec), GFP_KERNEL);
-                        if (iovs && access_process_vm(surrogate, (unsigned long)msg.msg_iov, iovs, msg.msg_iovlen * sizeof(struct iovec), FOLL_FORCE) > 0) {
-                            size_t copied = 0;
-                            for (int j = 0; j < msg.msg_iovlen && copied < retval; j++) {
-                                size_t chunk = min_t(size_t, iovs[j].iov_len, retval - copied);
-                                access_process_vm(surrogate, (unsigned long)iovs[j].iov_base, (char *)read_buf + copied, chunk, FOLL_WRITE | FOLL_FORCE);
-                                copied += chunk;
-                            }
-                        }
-                        if (iovs) kfree(iovs);
-
-                        // Inject the sockaddr back!
-                        if (msg.msg_name && addrlen > 0) {
-                            access_process_vm(surrogate, (unsigned long)msg.msg_name, &addr, addrlen, FOLL_WRITE | FOLL_FORCE);
-                            msg.msg_namelen = addrlen;
-                            access_process_vm(surrogate, (unsigned long)rpc->msg_ptr, &msg, sizeof(msg), FOLL_WRITE | FOLL_FORCE);
-                        }
-                    }
-                }
-                if (read_buf) kfree(read_buf);
-                if (regs) regs->ax = retval;
-                
-
-            // --- META AWAKENING ---
-            // --- PIPE2 AWAKENING (THE TWIN INJECTOR) ---
-            } else if (rpc->is_pipe2) {
-                struct pt_regs *regs = task_pt_regs(surrogate); int error = -EINTR; void *read_buf = NULL;
-                spin_lock(&guest_lock);
-                for (i = 0; i < guest_count; i++) {
-                    if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                        if (guest_registry[i].rpc_done) { error = guest_registry[i].rpc_fsync_res; read_buf = guest_registry[i].rpc_read_buf; }
-                        guest_registry[i].rpc_read_buf = NULL; break;
-                    }
-                }
-                spin_unlock(&guest_lock);
-
-                if (error == 0 && read_buf) {
-                    int *remote_fds = (int *)read_buf;
-                    int local_fds[2] = {-1, -1};
-                    
-                    // Inject BOTH FDs into the Surrogate's table!
-                    if (surrogate->files) {
-                        spin_lock(&surrogate->files->file_lock);
-                        struct fdtable *fdt = files_fdtable(surrogate->files);
-                        int injected = 0;
-                        for (int j = 3; j < fdt->max_fds && injected < 2; j++) {
-                            if (!rcu_dereference_raw(fdt->fd[j])) {
-                                struct mattx_fake_fd_info *fd_info = kmalloc(sizeof(*fd_info), GFP_ATOMIC);
-                                if (fd_info) {
-                                    fd_info->home_node = rpc->home_node; fd_info->orig_pid = rpc->orig_pid; fd_info->remote_fd = remote_fds[injected];
-                                    struct file *fake_file = anon_inode_getfile("mattx_pipe_proxy", &mattx_fops, fd_info, O_RDWR);
-                                    if (!IS_ERR(fake_file)) {
-                                        rcu_assign_pointer(fdt->fd[j], fake_file);
-                                        __set_bit(j, fdt->open_fds);
-                                        if (rpc->pipe2_flags & O_CLOEXEC) __set_bit(j, fdt->close_on_exec);
-                                        else __clear_bit(j, fdt->close_on_exec);
-                                        local_fds[injected] = j;
-                                        injected++;
-                                    } else { kfree(fd_info); }
-                                }
-                            }
-                        }
-                        spin_unlock(&surrogate->files->file_lock);
-                        
-                        if (injected == 2) {
-                            // Write the two local FDs into the user's pipefd[2] array!
-                            if (access_process_vm(surrogate, (unsigned long)rpc->pipe2_pipefd, local_fds, sizeof(local_fds), FOLL_WRITE | FOLL_FORCE) == sizeof(local_fds)) {
-                                error = 0;
-                                mattx_dbg("[RPC] Twin Injector Complete! Mapped Remote FDs [%d, %d] to Local FDs [%d, %d]\n", remote_fds[0], remote_fds[1], local_fds[0], local_fds[1]);
-                            } else { error = -EFAULT; }
-                        } else { error = -EMFILE; }
-                    } else { error = -EBADF; }
-                }
-                if (read_buf) {
-                    kfree(read_buf);
-                }
-                if (regs) {
-                    regs->ax = error;
-                }
-
-            // --- DSM AWAKENING ---
-            // --- FD-Creating Syscalls (open, socket) fall through here! ---
-            } else if (remote_fd >= 0) {
-                struct pt_regs *regs = task_pt_regs(surrogate);
-                int local_fd = regs ? regs->ax : -1; 
-
-                mattx_dbg("[DEBUG] Remote FD from VM1: %d. Local regs->ax: %d\n", remote_fd, local_fd);
-
-                if (local_fd < 0) {
-                    mattx_dbg("[DEBUG] Local syscall failed (expected)! Searching for a free FD slot...\n");
-                    
-                    if (surrogate->files) {
-                        spin_lock(&surrogate->files->file_lock);
-                        struct fdtable *fdt = files_fdtable(surrogate->files);
-                        int fd;
-                        for (fd = 3; fd < fdt->max_fds; fd++) {
-                            if (!rcu_dereference_raw(fdt->fd[fd])) {
-                                local_fd = fd;
-                                __set_bit(fd, fdt->open_fds);
-                                // 0055: the sabotaged local syscall left no slot behind; carry O_CLOEXEC / SOCK_CLOEXEC over
-                                if (rpc->is_socket ? (rpc->type & SOCK_CLOEXEC) : (rpc->flags & O_CLOEXEC))
-                                    __set_bit(fd, fdt->close_on_exec);
-                                else
-                                    __clear_bit(fd, fdt->close_on_exec);
-                                break;
-                            }
-                        }
-                        spin_unlock(&surrogate->files->file_lock);
-                    }
-                }
-
-                if (local_fd >= 0) {
-                    struct mattx_fake_fd_info *fd_info = kmalloc(sizeof(*fd_info), GFP_KERNEL);
-                    if (fd_info) {
-                        fd_info->home_node = rpc->home_node;
-                        fd_info->orig_pid = rpc->orig_pid;
-                        fd_info->remote_fd = remote_fd;
-                        
-                        // Use the original flags (filtered to file access modes) to create the fake file
-                        struct file *fake_file = anon_inode_getfile("mattx_vfs_proxy", &mattx_fops, fd_info, rpc->flags & O_ACCMODE);
-                        mattx_proxy_allow_positional(fake_file);
-                        struct file *old_file = NULL;
-
-                        if (!IS_ERR(fake_file) && surrogate->files) {
-                            // Inject our custom inode_operations so we can catch fstat/getattr!
-                            mattx_ghost_install_iops(fake_file);
-
-                            spin_lock(&surrogate->files->file_lock);
-                            struct fdtable *fdt = files_fdtable(surrogate->files);
-                            
-                            if (local_fd < fdt->max_fds) {
-                                old_file = rcu_dereference_raw(fdt->fd[local_fd]);
-                                rcu_assign_pointer(fdt->fd[local_fd], fake_file);
-                            }
-                            spin_unlock(&surrogate->files->file_lock);
-                            
-                            if (old_file) fput(old_file); 
-                            
-                            // --- RESTORED: Hijack the return value! ---
-                            regs->ax = local_fd; 
-                            
-                            mattx_dbg("[RPC] Illusion Complete! Mapped Remote FD %d to Local FD %d\n", remote_fd, local_fd);
-                        } else {
-                            if (!IS_ERR(fake_file)) fput(fake_file);
-                            kfree(fd_info);
-                        }
-                    }
-                }
-            }
-
-            // The Migration Lock Check ---
-            bool safe_to_wake = true;
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (mattx_pid_shares_tgid_with_guest(rpc->local_pid, guest_registry[i].local_pid)) {
-                    if (guest_registry[i].is_migrating) {
-                        safe_to_wake = false;
-                    }
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            if (safe_to_wake) {
-                mattx_dbg("[RPC] Worker finished for PID %d. Waking Surrogate...\n", rpc->local_pid);
-                mattx_wake(surrogate);
-            } else {
-                mattx_dbg("[RPC] Worker finished, but Surrogate %d is migrating! Leaving it frozen.\n", rpc->local_pid);
-            }
-        }
-        put_task_struct(surrogate);
-    }
-
-    kfree(rpc);
-}
-
 // --- UNIVERSAL GHOST FD DETECTOR ---
 // Only a Ghost file stands for something at home. Every other fd (a socketpair(), a pipe(), a closed number, the
 // native epoll instance a migration brought along) belongs to this kernel: 0083.
@@ -1074,7 +296,6 @@ out:
 static int ret_handler_openat(struct kretprobe_instance *ri, struct pt_regs *regs) {
     pid_t my_pid = current->pid;
     struct kretprobe_data *data = (struct kretprobe_data *)ri->data;
-    char filename[256] = {0};
     int home_node = -1;
     u32 orig_pid = 0;
     int i;
@@ -1127,56 +348,6 @@ static int ret_handler_openat(struct kretprobe_instance *ri, struct pt_regs *reg
         }
         return 0;
     }
-
-    // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the rpc worker
-    // polls the per-guest slot). The home node answers with req_id 0 then.
-
-    if (strncpy_from_user(filename, data->filename_ptr, sizeof(filename) - 1) > 0) {
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].local_pid == current->tgid) {
-                home_node = guest_registry[i].home_node;
-                orig_pid = guest_registry[i].orig_pid;
-                guest_registry[i].rpc_done = false; 
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
-
-        if (home_node != -1) {
-            if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) return 0;
-
-            if (!config_migrate_file_io) {
-                // Local Breakout! 🏎️
-                // User disabled File I/O Wormhole routing. Let the Surrogate execute
-                // openat locally on the remote node's native filesystem!
-                return 0;
-            }
-
-            // --- THE ATOMIC SHIELD ---
-            // If the process is dying (SIGKILL) or exiting, DO NOT freeze it!
-            // Freezing a dying process inside a Kretprobe causes a "scheduling while atomic" BUG!
-            if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) {
-                mattx_dbg("[HOOK] Surrogate %s is dying. Aborting RPC.\n", current->comm);
-                return 0;
-            }
-
-            struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-            if (rpc) {
-                INIT_WORK(&rpc->work, mattx_rpc_worker);
-                rpc->local_pid = my_pid;
-                rpc->orig_pid = orig_pid;
-                rpc->home_node = home_node;
-                rpc->flags = data->flags;
-                rpc->mode = data->mode;
-                strscpy_pad(rpc->filename, filename, sizeof(rpc->filename));
-
-                mattx_dbg("[HOOK] Intercepted open('%s'). Freezing Surrogate %d...\n", filename, my_pid);
-                send_sig(SIGSTOP, current, 0);
-                schedule_work(&rpc->work);
-            }
-        }
-    }
     return 0;
 }
 
@@ -1195,15 +366,13 @@ static int ret_handler_openat(struct kretprobe_instance *ri, struct pt_regs *reg
  * unlinkat(AT_FDCWD, p, AT_REMOVEDIR). The three entry handlers save what the application passed and sabotage the
  * inner path; the shared return handler queues a task_work (the open() pattern: only this thread sleeps, on its own
  * ticket, and the result goes into the saved registers) that sends ONE request, SYS_UNLINKAT, to the home node, where
- * the real unlinkat() runs as the Deputy. The old way (freeze the group, per-guest slot) stays only as the fallback of
- * unlinkat when the task_work resolver is missing; unlink and rmdir are then left native.
+ * the real unlinkat() runs as the Deputy.
  */
 struct unlink_kretprobe_data {
     const char __user *pathname;
     int dfd;
     int flags;
     bool armed;                     // the entry handler took the call (the inner path was sabotaged)
-    bool legacy_unlinkat;           // the call was unlinkat()
     unsigned long di;               // 0147: the two registers as the application passed them (F1)
     unsigned long si;
 };
@@ -1216,7 +385,6 @@ static struct kretprobe rmdir_kprobe;
 static bool mattx_unlink_entry_wanted(struct unlink_kretprobe_data *data)
 {
     data->armed = false;
-    data->legacy_unlinkat = false;
     if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
@@ -1232,7 +400,6 @@ static int entry_handler_unlinkat(struct kretprobe_instance *ri, struct pt_regs 
     data->dfd = (int)sys_regs->di;
     data->pathname = (const char __user *)sys_regs->si;
     data->flags = (int)sys_regs->dx;
-    data->legacy_unlinkat = true;
     data->di = sys_regs->di;
     data->si = sys_regs->si;
     data->armed = true;
@@ -1398,56 +565,6 @@ out:
     kfree(tw);
 }
 
-static int mattx_unlinkat_legacy_ret(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
-    struct unlink_kretprobe_data *data = (struct unlink_kretprobe_data *)ri->data;
-    char filename[256] = {0};
-    int home_node = -1;
-    u32 orig_pid = 0;
-    int i;
-
-    if (!is_guest_process(current->tgid)) return 0;    // 0156
-    if (config_mattxfs_enabled) return 0; // Bypass!
-
-    if (strncpy_from_user(filename, data->pathname, sizeof(filename) - 1) > 0) {
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].local_pid == current->tgid) {
-                home_node = guest_registry[i].home_node;
-                orig_pid = guest_registry[i].orig_pid;
-                guest_registry[i].rpc_done = false; 
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
-
-        if (home_node != -1) {
-            // --- THE ATOMIC SHIELD ---
-            // If the process is dying (SIGKILL) or exiting, DO NOT freeze it!
-            // Freezing a dying process inside a Kretprobe causes a "scheduling while atomic" BUG!
-            if (fatal_signal_pending(current) || (current->flags & PF_EXITING)) {
-                mattx_dbg("[HOOK] Surrogate %s is dying. Aborting RPC.\n", current->comm);
-                return 0;
-            }
-
-            struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-            if (rpc) {
-                INIT_WORK(&rpc->work, mattx_rpc_worker);
-                rpc->local_pid = my_pid;
-                rpc->orig_pid = orig_pid;
-                rpc->home_node = home_node;
-                rpc->is_unlink = true;
-                strscpy_pad(rpc->filename, filename, sizeof(rpc->filename));
-
-                mattx_dbg("[HOOK] Intercepted unlinkat('%s'). Freezing Surrogate %d...\n", filename, my_pid);
-                send_sig(SIGSTOP, current, 0);
-                schedule_work(&rpc->work);
-            }
-        }
-    }
-    return 0;
-}
-
 static int ret_handler_unlink(struct kretprobe_instance *ri, struct pt_regs *regs) {
     struct unlink_kretprobe_data *data = (struct unlink_kretprobe_data *)ri->data;
     int home_node = -1;
@@ -1502,9 +619,6 @@ static int ret_handler_unlink(struct kretprobe_instance *ri, struct pt_regs *reg
         return 0;
     }
 
-    // No task_work resolver: unlinkat() keeps the old way (freeze the group, the rpc worker polls the per-guest slot)
-    if (data->legacy_unlinkat)
-        return mattx_unlinkat_legacy_ret(ri, regs);
     return 0;
 }
 
@@ -4165,38 +3279,6 @@ static int ret_handler_socket(struct kretprobe_instance *ri, struct pt_regs *reg
             }
             return 0;
         }
-
-        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the rpc
-        // worker polls the per-guest slot). The home node answers with req_id 0 then.
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid;
-            rpc->orig_pid = orig_pid;
-            rpc->home_node = home_node;
-            
-            rpc->is_socket = true;
-            rpc->domain = data->domain;
-            rpc->type = data->type;
-            rpc->protocol = data->protocol;
-
-            // Fake an O_RDWR open so mattx_vfs_proxy is fully featured
-            rpc->flags = O_RDWR;
-
-            mattx_dbg("[HOOK] Intercepted socket(domain=%d). Freezing Surrogate %d and escaping to Workqueue (fallback)...\n", data->domain, my_pid);
-            
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
-        }
     }
 
     return 0;
@@ -4364,35 +3446,6 @@ static int ret_handler_connect(struct kretprobe_instance *ri, struct pt_regs *re
             }
             return 0;
         }
-
-        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the
-        // rpc worker polls the per-guest slot). The home node answers with req_id 0 then.
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC);
-        if (rpc) {
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid;
-            rpc->orig_pid = orig_pid;
-            rpc->home_node = home_node;
-
-            rpc->is_connect = true;
-            rpc->remote_fd = data->remote_fd;
-            rpc->addrlen = data->addrlen;
-            memcpy(&rpc->addr, &data->addr, data->addrlen);
-
-            mattx_dbg("[HOOK] Intercepted connect(fd=%d). Freezing Surrogate %d and escaping to Workqueue (fallback)...\n", data->fd, my_pid);
-
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
-        }
     }
 
     return 0;
@@ -4547,34 +3600,6 @@ static int ret_handler_bind(struct kretprobe_instance *ri, struct pt_regs *regs)
             }
             return 0;
         }
-
-        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the rpc
-        // worker polls the per-guest slot). The home node answers with req_id 0 then.
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid;
-            rpc->orig_pid = orig_pid;
-            rpc->home_node = home_node;
-            
-            rpc->is_bind = true;
-            rpc->remote_fd = data->remote_fd;
-            rpc->addrlen = data->addrlen;
-            memcpy(&rpc->addr, &data->addr, data->addrlen);
-
-            mattx_dbg("[HOOK] Intercepted bind(fd=%d). Freezing Surrogate %d (fallback)...\n", data->fd, my_pid);
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
-        }
     }
 
     return 0;
@@ -4725,33 +3750,6 @@ static int ret_handler_listen(struct kretprobe_instance *ri, struct pt_regs *reg
                 regs->ax = -ENOMEM;         // not the sabotaged -EBADF
             }
             return 0;
-        }
-
-        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the rpc
-        // worker polls the per-guest slot). The home node answers with req_id 0 then.
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid;
-            rpc->orig_pid = orig_pid;
-            rpc->home_node = home_node;
-            
-            rpc->is_listen = true;
-            rpc->remote_fd = data->remote_fd;
-            rpc->backlog = data->backlog;
-
-            mattx_dbg("[HOOK] Intercepted listen(fd=%d). Freezing Surrogate %d (fallback)...\n", data->fd, my_pid);
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
         }
     }
 
@@ -4986,35 +3984,6 @@ static int ret_handler_sendto(struct kretprobe_instance *ri, struct pt_regs *reg
                 regs->ax = -ENOMEM;         // not the sabotaged -EBADF
             }
             return 0;
-        }
-
-        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the rpc
-        // worker polls the per-guest slot). The home node answers with req_id 0 then.
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC);
-        if (rpc) {
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid;
-            rpc->orig_pid = orig_pid;
-            rpc->home_node = home_node;
-            
-            rpc->is_sendto = true;
-            rpc->remote_fd = data->remote_fd;
-            rpc->buff = data->buff;
-            rpc->len = data->len;
-            rpc->flags = data->flags;
-
-            mattx_dbg("[HOOK] Intercepted sendto(fd=%d). Freezing Surrogate %d (fallback)...\n", data->fd, my_pid);
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
         }
     }
 
@@ -5271,37 +4240,6 @@ static int ret_handler_recvfrom(struct kretprobe_instance *ri, struct pt_regs *r
             }
             return 0;
         }
-
-        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the
-        // rpc worker polls the per-guest slot). The home node answers with req_id 0 then.
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC);
-        if (rpc) {
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid;
-            rpc->orig_pid = orig_pid;
-            rpc->home_node = home_node;
-
-            rpc->is_recvfrom = true;
-            rpc->remote_fd = data->remote_fd;
-            rpc->buff = data->ubuf;
-            rpc->size = data->size;
-            rpc->flags = data->flags;
-            if (data->uaddr)
-                mattx_dbg("[HOOK] recvfrom(src_addr) on the SIGSTOP fallback path: the source address is not delivered (0054b covers the task_work path)\n");
-
-            mattx_dbg("[HOOK] Intercepted recvfrom(fd=%d). Freezing Surrogate %d (fallback)...\n", data->fd, my_pid);
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
-        }
     }
 
     return 0;
@@ -5536,37 +4474,6 @@ static int ret_handler_accept(struct kretprobe_instance *ri, struct pt_regs *reg
                 regs->ax = -ENOMEM;         // not the sabotaged -EBADF
             }
             return 0;
-        }
-
-        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the
-        // rpc worker polls the per-guest slot). The home node answers with req_id 0 then.
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC);
-        if (rpc) {
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = my_pid;
-            rpc->orig_pid = orig_pid;
-            rpc->home_node = home_node;
-
-            rpc->is_accept = true;
-            rpc->remote_fd = data->remote_fd;
-            rpc->flags = data->flags;
-
-            // We save the user-space pointers so we can copy the client IP later!
-            rpc->buff = data->upeer_sockaddr;
-            rpc->size = (size_t)data->upeer_addrlen;
-
-            mattx_dbg("[HOOK] Intercepted accept(fd=%d). Freezing Surrogate %d (fallback)...\n", data->fd, my_pid);
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
         }
     }
 
@@ -5929,37 +4836,6 @@ static int ret_handler_epoll_ctl(struct kretprobe_instance *ri, struct pt_regs *
             }
             return 0;
         }
-
-        // Fallback if the task_work resolver is missing: the old SIGSTOP + rpc worker way
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid;
-            rpc->orig_pid = orig_pid;
-            rpc->home_node = home_node;
-            
-            rpc->is_epoll_ctl = true;
-            rpc->remote_fd = data->epfd;
-            rpc->epoll_op = data->op;
-            rpc->new_local_fd = data->fd; 
-            rpc->epoll_events_ptr = data->event_ptr; 
-
-            // --- THE RIP DRIFT FIX ---
-            // Use standard EINTR so the kernel doesn't rewind the Instruction Pointer!
-            regs->ax = -EINTR;
-
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
-        }
     }
     return 0;
 }
@@ -6007,8 +4883,7 @@ static int entry_handler_epoll_wait(struct kretprobe_instance *ri, struct pt_reg
  * task_work on the calling thread, which runs in process context on the way back to user
  * space: there the thread sends the request and sleeps on its own completion until the reply
  * for exactly this request arrives. All other threads keep running. The reply carries a
- * request id because several threads can be waiting at the same time (the shared per-guest
- * rpc_done slot the other hooks use cannot represent that).
+ * request id because several threads can be waiting at the same time.
  */
 struct mattx_epoll_wait_tw {
     struct callback_head cb;
@@ -7227,10 +6102,7 @@ static int ret_handler_msg(struct kretprobe_instance *ri, struct pt_regs *regs) 
     spin_unlock(&guest_lock);
 
     if (home_node != -1) {
-        // --- FIXED: Use strstr to safely identify the syscall! ---
-        bool is_sendmsg = strstr(get_kretprobe(ri)->kp.symbol_name, "sendmsg") != NULL;
-
-        if (is_sendmsg && real_task_work_add) {
+        if (real_task_work_add) {
             struct mattx_sendmsg_tw *tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
             if (tw) {
                 init_task_work(&tw->cb, mattx_sendmsg_tw_fn);
@@ -7248,38 +6120,6 @@ static int ret_handler_msg(struct kretprobe_instance *ri, struct pt_regs *regs) 
                     kfree(tw);
             }
             return 0;
-        }
-
-        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the rpc
-        // worker polls the per-guest slot). The home node answers with req_id 0 then.
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            spin_lock(&guest_lock);
-            for (int i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            
-            if (is_sendmsg) rpc->is_sendmsg = true;
-            else rpc->is_recvmsg = true;
-
-            rpc->remote_fd = data->remote_fd;
-            rpc->msg_ptr = data->msg;
-            rpc->flags = data->flags;
-
-            // --- FIXED: The Silent Ninja speaks! ---
-            mattx_dbg("[HOOK] Intercepted %s(fd=%d). Freezing Surrogate %d (fallback)...\n",
-                   rpc->is_sendmsg ? "sendmsg" : "recvmsg", data->fd, current->pid);
-
-            regs->ax = -EINTR;
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
         }
     }
     return 0;
@@ -7692,35 +6532,6 @@ static int ret_handler_recvmsg(struct kretprobe_instance *ri, struct pt_regs *re
                     kfree(tw);
             }
             return 0;
-        }
-
-        // Fallback if the task_work resolver is missing: the old way (freeze the whole group, the
-        // rpc worker polls the per-guest slot). The home node answers with req_id 0 then.
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC);
-        if (rpc) {
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].local_pid == current->tgid) {
-                    guest_registry[i].rpc_done = false;
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
-
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid;
-            rpc->orig_pid = orig_pid;
-            rpc->home_node = home_node;
-
-            rpc->is_recvmsg = true;
-            rpc->remote_fd = data->remote_fd;
-            rpc->msg_ptr = (struct msghdr __user *)data->msg;
-            rpc->flags = data->flags;
-
-            mattx_dbg("[HOOK] Intercepted recvmsg(fd=%d). Freezing Surrogate %d (fallback)...\n", data->fd, current->pid);
-            regs->ax = -EINTR;
-            send_sig(SIGSTOP, current, 0);
-            schedule_work(&rpc->work);
         }
     }
     return 0;
@@ -8577,7 +7388,7 @@ static int ret_handler_uname(struct kretprobe_instance *ri, struct pt_regs *regs
     for (i = 0; i < guest_count; i++) {
         if (guest_registry[i].local_pid == current->tgid) {
             home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid;
-            guest_registry[i].rpc_done = false; break;
+            break;
         }
     }
     spin_unlock(&guest_lock);
@@ -10595,7 +9406,7 @@ static int ret_handler_getdents64(struct kretprobe_instance *ri, struct pt_regs 
  * waits on its own ticket and writes the result into the thread's registers. Before, the legacy path (SIGSTOP + a worker that
  * polls every 100 ms) left the raw -EFAULT / a hard -EINTR in the registers when a recall caught the call in flight, and the
  * home node kept two orphaned pipe FDs. Now an interrupted call answers -ERESTARTSYS (restarted by the kernel) and a reply
- * nobody waits for closes both ends at the home node. The legacy path stays for real_task_work_add == NULL.
+ * nobody waits for closes both ends at the home node.
  */
 struct mattx_pipe2_tw {
     struct callback_head cb;
@@ -10745,7 +9556,7 @@ static int ret_handler_pipe2(struct kretprobe_instance *ri, struct pt_regs *regs
     struct pipe2_kretprobe_data *data = (struct pipe2_kretprobe_data *)ri->data;
 
     // The entry hook replaced pipefd (rdi) in the user registers (the sabotage). Put the application's arguments back on
-    // EVERY path out of here (legacy fallback, no home node, dying task): a restart of the call (-ERESTARTSYS) or the
+    // EVERY path out of here (no home node, dying task): a restart of the call (-ERESTARTSYS) or the
     // application looking at its registers afterwards must see its own pointer, not NULL.
     if (data->sabotaged) {
         task_pt_regs(current)->di = (unsigned long)data->pipefd;
@@ -10758,7 +9569,7 @@ static int ret_handler_pipe2(struct kretprobe_instance *ri, struct pt_regs *regs
     int home_node = -1; u32 orig_pid = 0;
     spin_lock(&guest_lock);
     for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].local_pid == current->tgid) { home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid; guest_registry[i].rpc_done = false; break; }
+        if (guest_registry[i].local_pid == current->tgid) { home_node = guest_registry[i].home_node; orig_pid = guest_registry[i].orig_pid; break; }
     }
     spin_unlock(&guest_lock);
 
@@ -10784,16 +9595,6 @@ static int ret_handler_pipe2(struct kretprobe_instance *ri, struct pt_regs *regs
             regs->ax = -EAGAIN;
         }
         return 0;
-    }
-
-    if (home_node != -1) {
-        struct mattx_rpc_work *rpc = kzalloc(sizeof(*rpc), GFP_ATOMIC); 
-        if (rpc) {
-            INIT_WORK(&rpc->work, mattx_rpc_worker);
-            rpc->local_pid = current->pid; rpc->orig_pid = orig_pid; rpc->home_node = home_node;
-            rpc->is_pipe2 = true; rpc->pipe2_pipefd = data->pipefd; rpc->pipe2_flags = data->flags;
-            send_sig(SIGSTOP, current, 0); schedule_work(&rpc->work);
-        }
     }
     return 0;
 }

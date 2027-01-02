@@ -674,7 +674,7 @@ struct mattx_sys_open_req {
     u32 orig_pid;
     int flags;
     int mode;
-    u32 req_id;                 // ticket id (issue #67, P2); 0: legacy request, answered through the per-guest slot
+    u32 req_id;                 // ticket id (issue #67, P2); 0 is no longer sent
     s32 dirfd;                  // AT_FDCWD: a relative path starts at the Deputy's cwd (a directory fd: see openat)
     u32 pathlen;                // bytes of filename[] including the NUL: 1 .. PATH_MAX
     char filename[];            // NUL terminated, must stay the LAST member
@@ -722,7 +722,7 @@ struct mattx_sys_lseek_req {
     u32 fd;
     loff_t offset;
     int whence;
-    u32 req_id;                 // 0063: ticket id (the thread that asked waits on its own ticket); 0: legacy request, answered through the per-guest slot
+    u32 req_id;                 // 0063: ticket id (the thread that asked waits on its own ticket); 0 is no longer sent
 };
 
 struct mattx_sys_lseek_reply {
@@ -737,7 +737,7 @@ struct mattx_sys_statx_req {
     u32 fd;
     u32 mask;
     u32 flags;
-    u32 req_id;                 // 0063: ticket id (the thread that asked waits on its own ticket); 0: legacy request, answered through the per-guest slot
+    u32 req_id;                 // 0063: ticket id (the thread that asked waits on its own ticket); 0 is no longer sent
 };
 
 struct mattx_sys_statx_reply {
@@ -769,7 +769,7 @@ struct mattx_sys_fsync_req {
     loff_t start;
     loff_t end;
     int datasync;
-    u32 req_id;                 // ticket id (issue #67, P2); 0: legacy request, answered through the per-guest slot
+    u32 req_id;                 // ticket id (issue #67, P2); 0 is no longer sent
 };
 
 struct mattx_sys_fsync_reply {
@@ -1327,7 +1327,6 @@ struct mattx_sys_epoll_ctl_req {
     u32 req_id; // ticket id of the waiting thread (0 = legacy SIGSTOP path)
 };
 
-// The first two members are the layout handle_sys_generic_int_reply reads (legacy path)
 struct mattx_sys_epoll_ctl_reply {
     u32 orig_pid;
     int error;
@@ -1905,116 +1904,14 @@ static inline void mattx_proxy_allow_positional(struct file *f)
         f->f_mode |= FMODE_PREAD | FMODE_PWRITE;
 }
 
-struct mattx_rpc_work {
+struct mattx_rpc_work {                 // home node: one epoll_wait() waiter on the wait workqueue
     struct work_struct work;
-    pid_t local_pid;
     u32 orig_pid;
-    int home_node;
-    
-    // For OPEN
-    char filename[256];
-    int flags;
-    int mode;
-
-    // For STATX
-    bool is_statx;
-    int remote_fd;
-    u32 mask;
-    struct statx __user *statx_buffer;
-
-    // For DUP
-    int new_local_fd; // -1 if just dup()
-    
-    // For UNLINK
-    bool is_unlink; // For the Kprobe worker
-
-    // For LSEEK
-    bool is_lseek;
-    loff_t offset;
-    int whence;
-
-    // For FSYNC
-    bool is_fsync;
-    loff_t fsync_start;
-    loff_t fsync_end;
-    int datasync;
-
-    // For SOCKET
-    bool is_socket;
-    int domain;
-    int type;
-    int protocol;
-
-    // For CONNECT / BIND
-    bool is_connect;
-    bool is_bind;
-    struct sockaddr_storage addr;
-    int addrlen;
-
-    // For LISTEN
-    bool is_listen;
-    int backlog;
-
-    // --- Send/Recv Workqueue Fields ---
-    bool is_sendto;
-    bool is_recvfrom;
-    void __user *buff;
-    size_t len;
-    size_t size;    
-
-    // For ACCEPT
-    bool is_accept;
-
-    int nfds;
-    int timeout;
-    int timeout_ms;     // the home side epoll_wait waiter
-
-    // For EPOLL_CTL ---
-    bool is_epoll_ctl;
-    int epoll_op;
-    struct epoll_event epoll_ev;
-
-    // For EPOLL_WAIT ---
-    bool is_epoll_wait;
+    int home_node;                      // the node the reply goes to
+    int remote_fd;                      // the epoll instance in the Deputy's table
+    int timeout_ms;
     int epoll_maxevents;
-    void __user *epoll_events_ptr;
-    u32 epoll_req_id; // home-node side: echoed back in the reply
-
-
-    // For SENDMSG & RECVMSG ---
-    bool is_sendmsg;
-    bool is_recvmsg;
-    struct msghdr __user *msg_ptr;
-
-
-    // For PRLIMIT64
-
-
-
-    // For META FETCHERS (Microstep 2.2)
-    bool is_statfs, is_newfstatat, is_faccessat2, is_readlink, is_readlinkat;
-    int meta_dfd, meta_flags, meta_mode;
-    size_t meta_bufsiz;
-    char meta_path[256];
-    void __user *meta_buf_ptr;
-
-
-    // For PIPE2
-    bool is_pipe2;
-    int pipe2_flags;
-    void __user *pipe2_pipefd;
-
-    // For DSM Control Plane ---
-    bool is_shmget;
-    bool is_shmctl;
-    bool is_shmdt;
-    bool is_shmat;
-    int shm_key;
-    size_t shm_size;
-    int shm_flg;
-    int shm_id;
-    int shm_cmd;
-    unsigned long shm_addr;
+    u32 epoll_req_id;                   // echoed back in the reply
 };
 
 struct mattx_link {
@@ -2063,14 +1960,6 @@ struct mattx_guest_info {
     u32 orig_pid;
     int home_node;
     u32 ipc_ns;             // 0137: IPC namespace of the process at home; (home_node, ipc_ns, shmid) names a segment
-    wait_queue_head_t *rpc_wq;
-    int rpc_remote_fd;
-    bool rpc_done;
-    void *rpc_read_buf;
-    ssize_t rpc_read_bytes;
-    loff_t rpc_lseek_res;
-    struct statx *rpc_statx_buf;
-    int rpc_fsync_res;
     bool is_migrating; // The Migration Lock!
     // 0036c (issue #83): the RETURN blueprint of a recall is on its way home (set just before it is sent). A Surrogate
     // that dies after this point is the normal end of a recall (the Deputy is resumed with the blueprint). One that
@@ -3061,8 +2950,6 @@ int mattx_send_vma_data(void);   // 0057: 0 = done, <0 = aborted (the migration 
 void mattx_freeze_task_safely(struct task_struct *task); // Expose the Freezer!
 
 bool is_guest_process(pid_t pid);
-bool is_rpc_pending(pid_t pid); // Check if a Wormhole is open!
-bool check_rpc_done(pid_t pid);
 
 // --- Clock-Offset Fixup Table (mattx_guest.c) ---------------------------
 // Registered once at Awakening (both forward Surrogate wake-up in
@@ -3124,6 +3011,7 @@ void mattx_hooks_exit(void);
 void mattx_sched_init_handlers(void);
 void mattx_import_init_handlers(void);
 void mattx_import_queue_stop(void);     // incoming-migration worker: stop waiting
+int mattx_resolve_task_work_add(void);    // 0158: -ENOENT: the module must not load
 void mattx_import_queue_destroy(void);  // after the receiver threads are gone
 void mattx_import_abort(const char *why);   // 0153: give up the incoming migration and tell the home node
 void mattx_migr_queue_stop(void);       // outgoing-migration worker: stop waiting

@@ -825,19 +825,6 @@ EXPORT_SYMBOL(mattx_vfs_open_node);
 // Forward declaration for the universal remote file fetcher
 static struct file *mattx_get_remote_file(u32 orig_pid, int remote_fd);
 
-// Helper to safely check if the RPC is done while we are sleeping
-bool check_rpc_done(pid_t pid) {
-    bool done = false;
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (mattx_pid_shares_tgid_with_guest(pid, guest_registry[i].local_pid)) {
-            done = guest_registry[i].rpc_done;
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
-    return done;
-}
 
 // Identity Spoofing Helpers ---
 static const struct cred *mattx_override_creds(u32 uid, u32 gid, struct cred **new_cred_out) {
@@ -2568,7 +2555,6 @@ static void mattx_read_kworker(struct work_struct *work) {
     struct mattx_link *link;
     bool abandoned = false;
     // 0034: up to MATTX_SYS_READ_MAX for a regular file, 4096 for a file with ->poll (decided below, once the file is known).
-    // The legacy rpc worker (the (fallback) path of read) still asks for 4096.
     size_t count = min_t(size_t, req->count, MATTX_SYS_READ_MAX);
     ssize_t ret = -EBADF;
     int i;
@@ -2680,7 +2666,6 @@ static void handle_sys_read_req(struct mattx_link *link, struct mattx_header *hd
 
 static void handle_sys_read_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply (read(2) SIGSTOP fallback, no task_work): it still goes through the per-guest slot below.
     if (payload && hdr->length >= sizeof(struct mattx_sys_read_reply) &&
         ((struct mattx_sys_read_reply *)payload)->req_id) {
         struct mattx_sys_read_reply *reply = (struct mattx_sys_read_reply *)payload;
@@ -2696,40 +2681,6 @@ static void handle_sys_read_reply(struct mattx_link *link, struct mattx_header *
                                    reply->data, retval > 0 ? retval : 0))
             mattx_dbg("[RPC] READ_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
-    }
-
-    if (payload) {
-        struct mattx_sys_read_reply *reply = (struct mattx_sys_read_reply *)payload;
-        int i;
-
-        mattx_dbg("[RPC] Received READ_REPLY for Orig PID %u. Bytes read: %zd\n", reply->orig_pid, reply->bytes_read);
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                
-                guest_registry[i].rpc_read_bytes = reply->bytes_read;
-                
-                if (reply->bytes_read > 0) {
-                    guest_registry[i].rpc_read_buf = kmalloc(reply->bytes_read, GFP_ATOMIC);
-                    if (guest_registry[i].rpc_read_buf) {
-                        memcpy(guest_registry[i].rpc_read_buf, reply->data, reply->bytes_read);
-                    } else {
-                        guest_registry[i].rpc_read_bytes = -ENOMEM;
-                    }
-                } else {
-                    guest_registry[i].rpc_read_buf = NULL;
-                }
-
-                guest_registry[i].rpc_done = true;
-                
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
     }
 }
 
@@ -3986,7 +3937,6 @@ static void handle_sys_connect_req(struct mattx_link *link, struct mattx_header 
 static void handle_sys_lseek_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     if (payload) {
         struct mattx_sys_lseek_reply *reply = (struct mattx_sys_lseek_reply *)payload;
-        int i;
 
         mattx_dbg("[RPC] Received LSEEK_REPLY for Orig PID %u req %u. Result: %lld\n", reply->orig_pid, reply->req_id, reply->result_offset);
 
@@ -3996,28 +3946,12 @@ static void handle_sys_lseek_reply(struct mattx_link *link, struct mattx_header 
                 mattx_dbg("[RPC] LSEEK_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
             return;
         }
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                
-                guest_registry[i].rpc_lseek_res = reply->result_offset;
-                guest_registry[i].rpc_done = true;
-                
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
     }
 }
 
 static void handle_sys_statx_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     if (payload) {
         struct mattx_sys_statx_reply *reply = (struct mattx_sys_statx_reply *)payload;
-        int i;
 
         mattx_dbg("[RPC] Received STATX_REPLY for Orig PID %u req %u. Error: %d\n", reply->orig_pid, reply->req_id, reply->error);
 
@@ -4037,35 +3971,11 @@ static void handle_sys_statx_reply(struct mattx_link *link, struct mattx_header 
                 mattx_dbg("[RPC] STATX_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
             return;
         }
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                
-                if (reply->error == 0) {
-                    guest_registry[i].rpc_statx_buf = kmalloc(sizeof(struct statx), GFP_ATOMIC);
-                    if (guest_registry[i].rpc_statx_buf) {
-                        memcpy(guest_registry[i].rpc_statx_buf, &reply->statx_buf, sizeof(struct statx));
-                    }
-                } else {
-                    guest_registry[i].rpc_statx_buf = NULL;
-                }
-                
-                guest_registry[i].rpc_done = true;
-                
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
     }
 }
 
 static void handle_sys_dup_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot below.
     if (payload && hdr->length >= sizeof(struct mattx_sys_dup_reply) &&
         ((struct mattx_sys_dup_reply *)payload)->req_id) {
         struct mattx_sys_dup_reply *reply = (struct mattx_sys_dup_reply *)payload;
@@ -4085,33 +3995,11 @@ static void handle_sys_dup_reply(struct mattx_link *link, struct mattx_header *h
         }
         return;
     }
-
-    if (payload) {
-        struct mattx_sys_dup_reply *reply = (struct mattx_sys_dup_reply *)payload;
-        int i;
-
-        mattx_dbg("[RPC] Received DUP_REPLY for Orig PID %u. New Remote FD: %d\n", reply->orig_pid, reply->new_remote_fd);
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                guest_registry[i].rpc_remote_fd = reply->new_remote_fd;
-                guest_registry[i].rpc_done = true;
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
-    }
 }
 
 // Surrogate side: a reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-// req_id 0 is the legacy reply (fallback without task_work): it goes through the per-guest slot.
 static void handle_sys_fsync_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_fsync_reply *reply = (struct mattx_sys_fsync_reply *)payload;
-    int i;
 
     if (!payload || hdr->length < sizeof(*reply)) return;
 
@@ -4122,24 +4010,10 @@ static void handle_sys_fsync_reply(struct mattx_link *link, struct mattx_header 
             mattx_dbg("[RPC] FSYNC_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
     }
-
-    spin_lock(&guest_lock);
-    for (i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error;
-            guest_registry[i].rpc_done = true;
-            if (guest_registry[i].rpc_wq) {
-                wake_up_interruptible(guest_registry[i].rpc_wq);
-            }
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
 }
 
 static void handle_sys_socket_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot below.
     if (payload && hdr->length >= sizeof(struct mattx_sys_socket_reply) &&
         ((struct mattx_sys_socket_reply *)payload)->req_id) {
         struct mattx_sys_socket_reply *reply = (struct mattx_sys_socket_reply *)payload;
@@ -4160,31 +4034,10 @@ static void handle_sys_socket_reply(struct mattx_link *link, struct mattx_header
         }
         return;
     }
-
-    if (payload) {
-        struct mattx_sys_socket_reply *reply = (struct mattx_sys_socket_reply *)payload;
-        int i;
-
-        mattx_dbg("[RPC] Received SOCKET_REPLY for Orig PID %u. Remote FD: %d\n", reply->orig_pid, reply->remote_fd);
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                guest_registry[i].rpc_remote_fd = reply->remote_fd;
-                guest_registry[i].rpc_done = true;
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
-    }
 }
 
 static void handle_sys_connect_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot below.
     if (payload && hdr->length >= sizeof(struct mattx_sys_connect_reply) &&
         ((struct mattx_sys_connect_reply *)payload)->req_id) {
         struct mattx_sys_connect_reply *reply = (struct mattx_sys_connect_reply *)payload;
@@ -4194,27 +4047,6 @@ static void handle_sys_connect_reply(struct mattx_link *link, struct mattx_heade
         if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, reply->error, NULL, 0))
             mattx_dbg("[RPC] CONNECT_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
-    }
-
-    if (payload) {
-        struct mattx_sys_connect_reply *reply = (struct mattx_sys_connect_reply *)payload;
-        int i;
-
-        mattx_dbg("[RPC] Received CONNECT_REPLY for Orig PID %u. Error: %d\n", reply->orig_pid, reply->error);
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                // We reuse rpc_fsync_res to store generic error codes for now to save space
-                guest_registry[i].rpc_fsync_res = reply->error;
-                guest_registry[i].rpc_done = true;
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
     }
 }
 
@@ -4286,34 +4118,8 @@ static void handle_sys_listen_req(struct mattx_link *link, struct mattx_header *
 
 
 
-static void handle_sys_generic_int_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
-    // We can reuse this logic for bind, listen, connect, fsync since they all return an integer
-    // The payload structs happen to have 'orig_pid' and 'error' in the exact same memory layout
-    if (payload) {
-        struct mattx_sys_connect_reply *reply = (struct mattx_sys_connect_reply *)payload;
-        int i;
-
-        mattx_dbg("[RPC] Received Integer REPLY (Err: %d) for Orig PID %u\n", reply->error, reply->orig_pid);
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                guest_registry[i].rpc_fsync_res = reply->error;
-                guest_registry[i].rpc_done = true;
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
-    }
-}
-
-
 static void handle_sys_bind_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot of the generic int reply.
     if (payload && hdr->length >= sizeof(struct mattx_sys_bind_reply) &&
         ((struct mattx_sys_bind_reply *)payload)->req_id) {
         struct mattx_sys_bind_reply *reply = (struct mattx_sys_bind_reply *)payload;
@@ -4324,13 +4130,10 @@ static void handle_sys_bind_reply(struct mattx_link *link, struct mattx_header *
             mattx_dbg("[RPC] BIND_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
     }
-
-    handle_sys_generic_int_reply(link, hdr, payload);
 }
 
 static void handle_sys_listen_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot of the generic int reply.
     if (payload && hdr->length >= sizeof(struct mattx_sys_listen_reply) &&
         ((struct mattx_sys_listen_reply *)payload)->req_id) {
         struct mattx_sys_listen_reply *reply = (struct mattx_sys_listen_reply *)payload;
@@ -4341,13 +4144,10 @@ static void handle_sys_listen_reply(struct mattx_link *link, struct mattx_header
             mattx_dbg("[RPC] LISTEN_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
     }
-
-    handle_sys_generic_int_reply(link, hdr, payload);
 }
 
 static void handle_sys_epoll_ctl_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot of the generic int reply.
     if (payload && hdr->length >= sizeof(struct mattx_sys_epoll_ctl_reply) &&
         ((struct mattx_sys_epoll_ctl_reply *)payload)->req_id) {
         struct mattx_sys_epoll_ctl_reply *reply = (struct mattx_sys_epoll_ctl_reply *)payload;
@@ -4357,8 +4157,6 @@ static void handle_sys_epoll_ctl_reply(struct mattx_link *link, struct mattx_hea
             mattx_dbg("[RPC] EPOLL_CTL_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
     }
-
-    handle_sys_generic_int_reply(link, hdr, payload);
 }
 
 // === DATA PLANE: SENDTO ===
@@ -4443,11 +4241,9 @@ static void handle_sys_send_req(struct mattx_link *link, struct mattx_header *hd
 }
 
 // Surrogate side: a reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-// req_id 0 is the legacy reply (fallback without task_work): it goes through the per-guest slot.
 static void handle_sys_send_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_send_reply *reply = payload;
     ssize_t result;
-    int i;
 
     if (!payload || hdr->length < sizeof(*reply)) return;
     result = (reply->bytes_sent >= 0) ? reply->bytes_sent : reply->error;
@@ -4459,18 +4255,6 @@ static void handle_sys_send_reply(struct mattx_link *link, struct mattx_header *
             mattx_dbg("[RPC] SEND_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
     }
-
-    spin_lock(&guest_lock);
-    for (i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = result;
-            guest_registry[i].rpc_done = true;
-            if (guest_registry[i].rpc_wq)
-                wake_up_interruptible(guest_registry[i].rpc_wq);
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
 }
 
 
@@ -4716,7 +4500,6 @@ static void handle_sys_recv_req(struct mattx_link *link, struct mattx_header *hd
 
 static void handle_sys_recv_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot below.
     if (payload && hdr->length >= sizeof(struct mattx_sys_recv_reply) &&
         ((struct mattx_sys_recv_reply *)payload)->req_id) {
         struct mattx_sys_recv_reply *reply = (struct mattx_sys_recv_reply *)payload;
@@ -4752,40 +4535,6 @@ static void handle_sys_recv_reply(struct mattx_link *link, struct mattx_header *
         if (!done)
             mattx_dbg("[RPC] RECV_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
-    }
-
-    if (payload) {
-        struct mattx_sys_recv_reply *reply = (struct mattx_sys_recv_reply *)payload;
-        int i;
-
-        mattx_dbg("[RPC] Received RECV_REPLY for Orig PID %u. Bytes recv: %zd\n", reply->orig_pid, reply->bytes_recv);
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                
-                guest_registry[i].rpc_read_bytes = reply->bytes_recv; 
-                
-                if (reply->bytes_recv > 0) {
-                    guest_registry[i].rpc_read_buf = kmalloc(reply->bytes_recv, GFP_ATOMIC);
-                    if (guest_registry[i].rpc_read_buf) {
-                        memcpy(guest_registry[i].rpc_read_buf, reply->data, reply->bytes_recv);
-                    } else {
-                        guest_registry[i].rpc_read_bytes = -ENOMEM;
-                    }
-                } else {
-                    guest_registry[i].rpc_read_buf = NULL;
-                }
-
-                guest_registry[i].rpc_done = true;
-                
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
     }
 }
 
@@ -4967,7 +4716,6 @@ static void handle_sys_accept_req(struct mattx_link *link, struct mattx_header *
 
 static void handle_sys_accept_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot below.
     if (payload && hdr->length >= sizeof(struct mattx_sys_accept_reply) &&
         ((struct mattx_sys_accept_reply *)payload)->req_id) {
         struct mattx_sys_accept_reply *reply = (struct mattx_sys_accept_reply *)payload;
@@ -4988,43 +4736,6 @@ static void handle_sys_accept_reply(struct mattx_link *link, struct mattx_header
             }
         }
         return;
-    }
-
-    if (payload) {
-        struct mattx_sys_accept_reply *reply = (struct mattx_sys_accept_reply *)payload;
-        int i;
-
-        mattx_dbg("[RPC] Received ACCEPT_REPLY for Orig PID %u. New Remote FD: %d\n", reply->orig_pid, reply->remote_fd);
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-
-                if (reply->error == 0) {
-                    guest_registry[i].rpc_remote_fd = reply->remote_fd;
-                    
-                    // FIXED: Only allocate if addrlen is valid and sane!
-                    if (reply->addrlen > 0 && reply->addrlen <= sizeof(struct sockaddr_storage)) {
-                        guest_registry[i].rpc_read_buf = kmalloc(reply->addrlen, GFP_ATOMIC);
-                        if (guest_registry[i].rpc_read_buf) {
-                            memcpy(guest_registry[i].rpc_read_buf, &reply->addr, reply->addrlen);
-                            guest_registry[i].rpc_fsync_res = reply->addrlen; 
-                        } else {
-                            guest_registry[i].rpc_fsync_res = 0;
-                        }
-                    } else {
-                        guest_registry[i].rpc_fsync_res = 0;
-                    }
-                }
-                
-                guest_registry[i].rpc_done = true;
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
     }
 }
 
@@ -5280,7 +4991,6 @@ static void handle_sys_poll_req(struct mattx_link *link, struct mattx_header *hd
 
 static void handle_sys_poll_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply (the SIGSTOP fallback of poll, select and pselect6): it goes through the slot below.
     if (payload && hdr->length >= sizeof(struct mattx_sys_poll_reply) &&
         ((struct mattx_sys_poll_reply *)payload)->req_id) {
         struct mattx_sys_poll_reply *reply = (struct mattx_sys_poll_reply *)payload;
@@ -5293,34 +5003,6 @@ static void handle_sys_poll_reply(struct mattx_link *link, struct mattx_header *
         if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, retval, reply->fds, dlen))
             mattx_dbg("[RPC] POLL_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
-    }
-
-    if (payload) {
-        struct mattx_sys_poll_reply *reply = (struct mattx_sys_poll_reply *)payload;
-        int i;
-
-        mattx_dbg("[RPC] Received POLL_REPLY for Orig PID %u. Ready FDs: %d\n", reply->orig_pid, reply->retval);
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                
-                guest_registry[i].rpc_fsync_res = reply->retval; // Store the return value
-                
-                // Allocate a buffer to hold the updated array and pass it to the worker
-                guest_registry[i].rpc_read_buf = kmalloc(sizeof(struct mattx_sys_poll_reply), GFP_ATOMIC);
-                if (guest_registry[i].rpc_read_buf) {
-                    memcpy(guest_registry[i].rpc_read_buf, reply, sizeof(struct mattx_sys_poll_reply));
-                }
-                
-                guest_registry[i].rpc_done = true;
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
     }
 }
 
@@ -5455,7 +5137,6 @@ static void handle_sys_epoll_create_req(struct mattx_link *link, struct mattx_he
 
 static void handle_sys_epoll_create_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot below.
     if (payload && hdr->length >= sizeof(struct mattx_sys_epoll_create_reply) &&
         ((struct mattx_sys_epoll_create_reply *)payload)->req_id) {
         struct mattx_sys_epoll_create_reply *reply = payload;
@@ -5473,22 +5154,6 @@ static void handle_sys_epoll_create_reply(struct mattx_link *link, struct mattx_
             }
         }
         return;
-    }
-
-    if (payload) {
-        struct mattx_sys_epoll_create_reply *reply = payload;
-        int i;
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                guest_registry[i].rpc_remote_fd = reply->remote_fd; // Actually save the FD!
-                guest_registry[i].rpc_fsync_res = reply->error;
-                guest_registry[i].rpc_done = true;
-                if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq);
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
     }
 }
 
@@ -6348,10 +6013,8 @@ static void handle_sys_open_req(struct mattx_link *link, struct mattx_header *hd
 }
 
 // Surrogate side: a reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-// req_id 0 is the legacy reply (fallback without task_work): it goes through the per-guest slot.
 static void handle_sys_open_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     struct mattx_sys_open_reply *reply = (struct mattx_sys_open_reply *)payload;
-    int i;
 
     if (!payload || hdr->length < sizeof(*reply)) return;
 
@@ -6372,19 +6035,6 @@ static void handle_sys_open_reply(struct mattx_link *link, struct mattx_header *
         }
         return;
     }
-
-    spin_lock(&guest_lock);
-    for (i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_remote_fd = reply->remote_fd;
-            guest_registry[i].rpc_done = true;
-            if (guest_registry[i].rpc_wq) {
-                wake_up_interruptible(guest_registry[i].rpc_wq);
-            }
-            break;
-        }
-    }
-    spin_unlock(&guest_lock);
 }
 
 
@@ -7342,11 +6992,9 @@ static void handle_sys_sendmsg_req(struct mattx_link *link, struct mattx_header 
 
 
 // Surrogate side: a reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-// req_id 0 is the legacy reply (fallback without task_work): it goes through the per-guest slot.
 static void handle_sys_sendmsg_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     if (payload && hdr->length >= sizeof(struct mattx_sys_sendmsg_reply)) {
         struct mattx_sys_sendmsg_reply *reply = payload;
-        int i;
 
         mattx_dbg("[RPC] Received SENDMSG_REPLY for Orig PID %u req %u. Bytes sent: %zd\n", reply->orig_pid, reply->req_id, reply->bytes_sent);
 
@@ -7357,21 +7005,6 @@ static void handle_sys_sendmsg_reply(struct mattx_link *link, struct mattx_heade
                 mattx_dbg("[RPC] SENDMSG_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
             return;
         }
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                // Store the result (bytes sent if successful, or the negative error code)
-                guest_registry[i].rpc_fsync_res = (reply->bytes_sent >= 0) ? reply->bytes_sent : reply->error;
-                guest_registry[i].rpc_done = true;
-                
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
     }
 }
 
@@ -7597,7 +7230,6 @@ static void handle_sys_recvmsg_req(struct mattx_link *link, struct mattx_header 
 
 static void handle_sys_recvmsg_reply(struct mattx_link *link, struct mattx_header *hdr, void *payload) {
     // A reply that carries a ticket id belongs to exactly one waiting thread (mattx_ticket_*).
-    // req_id 0 is the legacy reply of the SIGSTOP fallback path: it goes through the slot below.
     if (payload && hdr->length >= sizeof(struct mattx_sys_recvmsg_reply) &&
         ((struct mattx_sys_recvmsg_reply *)payload)->req_id) {
         struct mattx_sys_recvmsg_reply *reply = (struct mattx_sys_recvmsg_reply *)payload;
@@ -7613,53 +7245,6 @@ static void handle_sys_recvmsg_reply(struct mattx_link *link, struct mattx_heade
         if (!mattx_ticket_complete(hdr->sender_id, reply->orig_pid, reply->req_id, retval, &reply->addrlen, metalen + n))
             mattx_dbg("[RPC] RECVMSG_REPLY req %u: nobody waits for it any more, dropped\n", reply->req_id);
         return;
-    }
-
-    if (payload) {
-        struct mattx_sys_recvmsg_reply *reply = payload;
-        int i;
-
-        mattx_dbg("[RPC] Received RECVMSG_REPLY for Orig PID %u. Bytes recv: %zd\n", reply->orig_pid, reply->bytes_recv);
-
-        spin_lock(&guest_lock);
-        for (i = 0; i < guest_count; i++) {
-            if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                
-                int retval = (reply->bytes_recv >= 0) ? reply->bytes_recv : reply->error;
-                guest_registry[i].rpc_fsync_res = retval;
-                
-                if (retval > 0) {
-                    // --- THE MEMORY PACKING TRICK ---
-                    // We allocate one contiguous block for: [DATA] + [SOCKADDR] + [ADDRLEN]
-                    size_t buf_size = retval + sizeof(struct sockaddr_storage) + sizeof(int);
-                    guest_registry[i].rpc_read_buf = kmalloc(buf_size, GFP_ATOMIC);
-                    
-                    if (guest_registry[i].rpc_read_buf) {
-                        char *ptr = (char *)guest_registry[i].rpc_read_buf;
-                        
-                        // 1. Copy the flattened data payload
-                        memcpy(ptr, reply->data, retval);
-                        ptr += retval;
-                        
-                        // 2. Copy the sockaddr struct
-                        memcpy(ptr, &reply->addr, sizeof(struct sockaddr_storage));
-                        ptr += sizeof(struct sockaddr_storage);
-                        
-                        // 3. Copy the addrlen integer
-                        memcpy(ptr, &reply->addrlen, sizeof(int));
-                    }
-                } else {
-                    guest_registry[i].rpc_read_buf = NULL;
-                }
-
-                guest_registry[i].rpc_done = true;
-                if (guest_registry[i].rpc_wq) {
-                    wake_up_interruptible(guest_registry[i].rpc_wq);
-                }
-                break;
-            }
-        }
-        spin_unlock(&guest_lock);
     }
 }
 
@@ -9355,22 +8940,6 @@ static void handle_sys_pipe2_reply(struct mattx_link *link, struct mattx_header 
         }
         return;
     }
-
-    spin_lock(&guest_lock);
-    for (int i = 0; i < guest_count; i++) {
-        if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-            guest_registry[i].rpc_fsync_res = reply->error;
-            if (reply->error == 0) {
-                guest_registry[i].rpc_read_buf = kmalloc(8, GFP_ATOMIC); // 2 ints
-                if (guest_registry[i].rpc_read_buf) {
-                    int *fds = (int *)guest_registry[i].rpc_read_buf;
-                    fds[0] = reply->fd0; fds[1] = reply->fd1;
-                }
-            }
-            guest_registry[i].rpc_done = true; if (guest_registry[i].rpc_wq) wake_up_interruptible(guest_registry[i].rpc_wq); break;
-        }
-    }
-    spin_unlock(&guest_lock);
 }
 
 
@@ -13390,22 +12959,6 @@ static void handle_sys_unlink_reply(struct mattx_link *link, struct mattx_header
                 }
             }
             spin_unlock(&vfs_rpc_lock);
-        }
-
-        // 2. Wake up Kprobe (if orig_pid is set)
-        if (reply->orig_pid != 0) {
-            spin_lock(&guest_lock);
-            for (i = 0; i < guest_count; i++) {
-                if (guest_registry[i].orig_pid == reply->orig_pid && guest_registry[i].home_node == hdr->sender_id) {
-                    guest_registry[i].rpc_fsync_res = reply->error;
-                    guest_registry[i].rpc_done = true;
-                    if (guest_registry[i].rpc_wq) {
-                        wake_up_interruptible(guest_registry[i].rpc_wq);
-                    }
-                    break;
-                }
-            }
-            spin_unlock(&guest_lock);
         }
     }
 }
