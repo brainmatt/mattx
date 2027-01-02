@@ -119,6 +119,7 @@ int main(int argc, char **argv)
     int seconds = argc > 1 ? atoi(argv[1]) : 90;
     int p[2], kmsg, logged = 0, lost = 0, paused = 0;
     double end, longest = 0;
+    double arrived = 0;                 /* 0154: when the parent got the last beat, on the PARENT's clock */
     struct beat b, last = { 0, 0 };
     pid_t pid;
     char st;
@@ -167,8 +168,10 @@ int main(int argc, char **argv)
                 paused = 0;
             }
             last = b;
+            arrived = now();
         }
-        if (!paused && last.seq && now() - last.t > 1.0) {
+        /* 0154: never now() - last.t: a migrated child stamps its beats with the clock of the other node */
+        if (!paused && last.seq && now() - arrived > 1.0) {
             printf("      paused ...\n");
             paused = 1;
         }
@@ -176,11 +179,13 @@ int main(int argc, char **argv)
     }
 
     st = state_of(pid);
-    if (last.seq && now() - last.t > longest)
-        longest = now() - last.t;
+    if (last.seq && now() - arrived > longest)
+        longest = now() - arrived;
+    if (st == 'T' && last.seq && now() - arrived < 2.0)
+        printf("the child runs on the other node: the migration SUCCEEDED, the pause times compare two clocks\n");
     printf("longest pause: %.1f s\n", longest);
     step(logged || longest > 1.0, "a migration was attempted (kernel log or a pause)");
-    step(last.seq && now() - last.t < 2.0, "the process is running again");
+    step(last.seq && now() - arrived < 2.0, "the process is running again");
     step(st != 'T' && st != '?', "it runs here on the home node (not a stopped Deputy)");
     step(longest <= PAUSE_LIMIT, "it was never paused for more than 20 s");
     step(!lost, "no heartbeat lost or repeated");

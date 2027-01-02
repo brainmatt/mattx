@@ -136,7 +136,7 @@ abortmove: bin/abortmove.c
 	gcc -O2 -Wall -Wextra -o bin/abortmove bin/abortmove.c
 
 restartmove: bin/restartmove.c
-	gcc -O2 -Wall -Wextra -o bin/restartmove bin/restartmove.c
+	gcc -O2 -Wall -Wextra -pthread -o bin/restartmove bin/restartmove.c
 
 shmnsmove: bin/shmnsmove.c
 	gcc -O2 -Wall -Wextra -o bin/shmnsmove bin/shmnsmove.c

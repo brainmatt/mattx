@@ -16,6 +16,10 @@
  * say SKIP. They too finish before the signal, so only the throwaway delay patch on the home node (1 s in the path
  * kworkers) makes VM2 restart them.
  *
+ *   bin/restartmove thread [seconds=20]   (0155, F2) only the path calls and two openat() calls, all from a SECOND
+ * thread, without signals: a thread that is not hooked runs them on the remote node's own filesystem. Meaningful with
+ * MATTXFS_ENABLED=false only (with MattXFS no hook is involved and everything passes).
+ *
  * The sockets, the inotify instance and every file the path calls work on are created BEFORE the countdown: only then are they Ghost FDs on the remote node (a socketpair() made
  * there is local and never reaches the MattX hooks). The tool says which kind it got. Without migrating, every step
  * passes on a plain Linux kernel.
@@ -23,6 +27,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -324,17 +329,33 @@ static int cwd_is(const char *want)
     return getcwd(buf, sizeof(buf)) && !strcmp(buf, want);
 }
 
+static int threaded;            /* 0155: the calls come from a second thread, no signal is armed */
+
+static void thread_verdict(const char *call, long ret, int err, int ok)
+{
+    printf("%s  %2d  %s from the second thread", ok ? "PASS" : "FAIL", ++stepno, call);
+    if (!ok)
+        printf("  (returned %ld, %s)", ret, ret < 0 ? strerror(err) : "but the home node does not show it");
+    printf("\n");
+    fails += !ok;
+}
+
 /* one call with the signal armed; "done" is checked afterwards, without a signal */
 #define STEP(name, call, done)                                          \
     do {                                                                \
         long ret_;                                                      \
         int err_;                                                       \
                                                                         \
-        arm(NOTHING, -1, 30);                                           \
+        if (!threaded)                                                  \
+            arm(NOTHING, -1, 30);                                       \
         ret_ = (call);                                                  \
         err_ = errno;                                                   \
-        disarm();                                                       \
-        short_verdict(name, 0, ret_, err_, ret_ >= 0 && (done));        \
+        if (threaded) {                                                 \
+            thread_verdict(name, ret_, err_, ret_ >= 0 && (done));      \
+        } else {                                                        \
+            disarm();                                                   \
+            short_verdict(name, 0, ret_, err_, ret_ >= 0 && (done));    \
+        }                                                               \
     } while (0)
 
 static void path_steps(void)
@@ -371,16 +392,46 @@ static void path_steps(void)
     STEP("fchdir", syscall(SYS_fchdir, cdfd), cwd_is(in_dir("fchdir")));
     if (!getcwd(before, sizeof(before)))
         die("getcwd");
-    STEP("getcwd", syscall(SYS_getcwd, after, sizeof(after)), !strcmp(before, after));
+    STEP("getcwd", syscall(SYS_getcwd, after, sizeof(after)),
+         !strcmp(before, after) && !strcmp(after, in_dir("fchdir")));
+}
+
+/* 0155: the descriptor must read the home file; it is closed again */
+static int reads_source(long fd)
+{
+    char buf[16] = { 0 };
+    int ok = fd >= 0 && read((int)fd, buf, 10) == 10 && !memcmp(buf, "0123456789", 10);
+
+    if (fd >= 0)
+        close((int)fd);
+    return ok;
+}
+
+/* 0155 */
+static void *thread_steps(void *arg)
+{
+    long fd;
+
+    (void)arg;
+    STEP("openat, full path", fd = syscall(SYS_openat, AT_FDCWD, in_dir("source"), O_RDONLY), reads_source(fd));
+    STEP("openat below a directory fd", fd = syscall(SYS_openat, dfd, "source", O_RDONLY), reads_source(fd));
+    path_steps();
+    return NULL;
 }
 
 int main(int argc, char **argv)
 {
-    int seconds = argc > 1 ? atoi(argv[1]) : 20;
+    int seconds = 20;
     struct sigaction sa;
     int ghost, tmp;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "thread"))
+            threaded = 1;
+        else
+            seconds = atoi(argv[i]);
+    }
     pair(rx);
     pair(tx);
     in_fd = inotify_init1(0);
@@ -398,22 +449,30 @@ int main(int argc, char **argv)
     printf("running on %s\n", ghost ? "Ghost FDs (migrated)" :
            "LOCAL FDs: not migrated, this run says nothing about the MattX hooks");
 
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_alarm;
-    sa.sa_flags = SA_RESTART | SA_NODEFER;      /* SA_NODEFER: the hang guard must reach a stuck handler too */
-    if (sigaction(SIGALRM, &sa, NULL))
-        die("sigaction");
+    if (threaded) {
+        pthread_t th;
 
-    for (int round = 1; round <= ROUNDS; round++) {
-        receive_step(0, round);
-        receive_step(1, round);
-        send_step(0, round);
-        send_step(1, round);
+        if (pthread_create(&th, NULL, thread_steps, NULL))
+            die("pthread_create");
+        pthread_join(th, NULL);
+    } else {
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_alarm;
+        sa.sa_flags = SA_RESTART | SA_NODEFER;      /* SA_NODEFER: the hang guard must reach a stuck handler too */
+        if (sigaction(SIGALRM, &sa, NULL))
+            die("sigaction");
+
+        for (int round = 1; round <= ROUNDS; round++) {
+            receive_step(0, round);
+            receive_step(1, round);
+            send_step(0, round);
+            send_step(1, round);
+        }
+
+        for (int round = 1; round <= ROUNDS; round++)
+            inotify_steps(round);
+        path_steps();
     }
-
-    for (int round = 1; round <= ROUNDS; round++)
-        inotify_steps(round);
-    path_steps();
 
     path_cleanup();
     unlink(watched);
