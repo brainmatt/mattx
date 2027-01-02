@@ -857,11 +857,14 @@ struct kretprobe_data {
 };
 
 static int entry_handler_openat(struct kretprobe_instance *ri, struct pt_regs *regs) {
-    pid_t my_pid = current->pid;
     struct kretprobe_data *data = (struct kretprobe_data *)ri->data;
 
-    if (!is_guest_process(my_pid)) return 0; 
+    data->filename_ptr = NULL;
+    data->is_hpc_fastpath = false;
+    if (!is_guest_process(current->tgid)) return 0;    // 0157: by process, any of its threads
     if (config_mattxfs_enabled) return 0; 
+    // 0157: Local Breakout: the return handler leaves such a call alone, so the path must not be sabotaged here
+    if (!config_migrate_file_io) return 0;
 
     data->filename_ptr = (const char __user *)regs->si;
     data->dfd = (int)regs->di;
@@ -1076,7 +1079,7 @@ static int ret_handler_openat(struct kretprobe_instance *ri, struct pt_regs *reg
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(my_pid)) return 0;
+    if (!is_guest_process(current->tgid)) return 0;    // 0157
     if (config_mattxfs_enabled) return 0;
 
     // --- THE HPC FAST-PATH BYPASS ---
@@ -1214,7 +1217,7 @@ static bool mattx_unlink_entry_wanted(struct unlink_kretprobe_data *data)
 {
     data->armed = false;
     data->legacy_unlinkat = false;
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     return true;
@@ -1403,7 +1406,7 @@ static int mattx_unlinkat_legacy_ret(struct kretprobe_instance *ri, struct pt_re
     u32 orig_pid = 0;
     int i;
 
-    if (!is_guest_process(my_pid)) return 0;
+    if (!is_guest_process(current->tgid)) return 0;    // 0156
     if (config_mattxfs_enabled) return 0; // Bypass!
 
     if (strncpy_from_user(filename, data->pathname, sizeof(filename) - 1) > 0) {
@@ -1528,7 +1531,7 @@ static struct kretprobe mkdir_kprobe;
 static bool mattx_mkdir_entry_wanted(struct mkdir_kretprobe_data *data)
 {
     data->armed = false;
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
@@ -1739,7 +1742,7 @@ static struct kretprobe rename_kprobe;
 static bool mattx_rename_entry_wanted(struct rename_kretprobe_data *data)
 {
     data->armed = false;
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
@@ -2003,7 +2006,7 @@ static struct kretprobe link_kprobe;
 static bool mattx_link_entry_wanted(struct link_kretprobe_data *data)
 {
     data->armed = false;
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
@@ -2246,7 +2249,7 @@ static struct kretprobe symlink_kprobe;
 static bool mattx_symlink_entry_wanted(struct symlink_kretprobe_data *data)
 {
     data->armed = false;
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
@@ -2476,7 +2479,7 @@ static struct kretprobe chmod_kprobe;
 static bool mattx_chmod_entry_wanted(struct chmod_kretprobe_data *data)
 {
     data->armed = false;
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
@@ -2717,7 +2720,7 @@ static struct kretprobe lchown_kprobe;
 static bool mattx_chown_entry_wanted(struct chown_kretprobe_data *data)
 {
     data->armed = false;
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
@@ -2958,7 +2961,7 @@ static struct kretprobe truncate_kprobe;
 static bool mattx_truncate_entry_wanted(struct truncate_kretprobe_data *data)
 {
     data->armed = false;
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
@@ -3142,7 +3145,7 @@ static struct kretprobe utimensat_kprobe;
 static bool mattx_utimensat_entry_wanted(struct utimensat_kretprobe_data *data)
 {
     data->armed = false;
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
@@ -3459,7 +3462,7 @@ static bool mattx_chdir_entry_wanted(struct chdir_kretprobe_data *data)
         data->mirror = real_task_work_add && is_guest_process(current->tgid);
         return data->mirror;            // true: the return handler must run; nothing is sabotaged
     }
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
     return true;
@@ -3643,7 +3646,7 @@ static bool mattx_fchdir_entry_wanted(struct fchdir_kretprobe_data *data)
         data->mirror = real_task_work_add && is_guest_process(current->tgid);
         return data->mirror;
     }
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
     return true;
@@ -3808,7 +3811,7 @@ static struct kretprobe getcwd_kprobe;
 static bool mattx_getcwd_entry_wanted(struct getcwd_kretprobe_data *data)
 {
     data->armed = false;
-    if (!is_guest_process(current->pid)) return false;
+    if (!is_guest_process(current->tgid)) return false;    // 0156: by process, any of its threads
     if (config_mattxfs_enabled) return false;
     if (!config_migrate_file_io) return false;      // Local Breakout: the native call on the remote node's own filesystem
     if (!real_task_work_add) return false;          // no way to sleep per thread: native
